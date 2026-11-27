@@ -8,6 +8,7 @@
   <a href="https://crates.io/crates/cliproxy"><img src="https://img.shields.io/crates/v/cliproxy" alt="Crates.io"></a>
   <a href="https://github.com/vayungodara/homebrew-tap"><img src="https://img.shields.io/badge/brew-vayungodara%2Ftap%2Fcliproxy--rs-orange" alt="Homebrew"></a>
   <a href="https://github.com/vayungodara/cliproxy-rs/stargazers"><img src="https://img.shields.io/github/stars/vayungodara/cliproxy-rs" alt="Stars"></a>
+  <a href="https://github.com/sponsors/vayungodara"><img src="https://img.shields.io/badge/sponsor-%E2%99%A5-db61a2?logo=githubsponsors" alt="Sponsor"></a>
 </p>
 
 <p align="center">
