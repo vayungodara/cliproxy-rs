@@ -29,6 +29,7 @@ use cpa_core::format::Format;
 use cpa_translate::RequestCtx;
 use futures_util::StreamExt;
 
+use crate::antigravity_429_guard as guard429;
 use crate::antigravity_auth as auth;
 use crate::antigravity_compaction as compaction;
 use crate::antigravity_credits as credits;
@@ -437,11 +438,22 @@ impl AntigravityExecutor {
     /// The 429 rules after an upstream rejection: a short rate limit cools this
     /// credential down for the model; a credits attempt refused for an empty balance
     /// marks the credential out of credits.
-    fn observe_rejection(&self, credential: &Credential, cfg: &Config, model: &str, status: u16, body: &[u8]) {
+    fn observe_rejection(
+        &self,
+        credential: &Credential,
+        cfg: &Config,
+        model: &str,
+        status: u16,
+        body: &[u8],
+        refusal_key: &str,
+    ) {
         if status != 429 {
             return;
         }
         let (decision, retry) = ag::decide_429(body);
+        if decision == ag::RateLimit::SoftRetry && !refusal_key.is_empty() {
+            guard429::default_guard().remember(refusal_key, retry, Instant::now());
+        }
         if matches!(
             decision,
             ag::RateLimit::ShortCooldownSwitchAuth | ag::RateLimit::FullQuotaExhausted
@@ -602,7 +614,7 @@ impl AntigravityExecutor {
         body: Vec<u8>,
         rule_original: &[u8],
         stream: bool,
-    ) -> Result<Upstream, ExecError> {
+    ) -> Result<(Upstream, String), ExecError> {
         let token = credential.str("access_token").map(str::trim).unwrap_or_default();
         if token.is_empty() {
             return Err(gemini::status_err(401, "missing access token"));
@@ -622,13 +634,18 @@ impl AntigravityExecutor {
         let body = ag::gemini_to_antigravity(model, body, project, &derived);
         let body = ag::finish_request(model, body);
         let body = barrier(model, rule_original).apply(cfg, req, body);
+        let refusal_key = guard429::fingerprint_request(&credential.id, model, &body);
+        if let Some((rem, strikes)) = guard429::default_guard().check(&refusal_key, Instant::now()) {
+            return Err(guard429::refusal_replay_error(rem, strikes));
+        }
         let mut headers = GoHeaders::new();
         headers.set("Content-Type", "application/json");
         headers.set("Authorization", format!("Bearer {token}"));
         headers.set("User-Agent", ag::user_agent(credential));
         gemini::set_custom_headers(&mut headers, credential, req);
+        headers.scrub_proxy_and_fingerprint_headers();
         let client = self.client(credential, cfg);
-        gemini::send_captured(
+        let upstream = gemini::send_captured(
             req.capture(),
             credential,
             PROVIDER,
@@ -638,7 +655,8 @@ impl AntigravityExecutor {
             body.into(),
             stream,
         )
-        .await
+        .await?;
+        Ok((upstream, refusal_key))
     }
 
     /// `Execute` for Gemini-family models: one `generateContent` answer.
@@ -651,7 +669,7 @@ impl AntigravityExecutor {
     ) -> Result<ExecResponse, ExecError> {
         let prepared = self.prepare_request(credential, &mut req, cfg, model, false)?;
         let accumulator = replay::Accumulator::new(&prepared.replay, &prepared.body);
-        let upstream = self
+        let (upstream, refusal_key) = self
             .send(
                 credential,
                 &req,
@@ -667,7 +685,7 @@ impl AntigravityExecutor {
         let limit = if ok { usize::MAX } else { proxy::MAX_ERROR_BODY };
         let data = gemini::read_captured(req.capture(), upstream, limit).await?;
         if !ok {
-            self.observe_rejection(credential, cfg, model, status, &data);
+            self.observe_rejection(credential, cfg, model, status, &data, &refusal_key);
             replay::clear_on_invalid_signature(&prepared.replay, status, &data);
             return Err(upstream_error(status, data));
         }
@@ -708,7 +726,7 @@ impl AntigravityExecutor {
     ) -> Result<ExecResponse, ExecError> {
         let prepared = self.prepare_request(credential, &mut req, cfg, model, true)?;
         let mut accumulator = replay::Accumulator::new(&prepared.replay, &prepared.body);
-        let upstream = self
+        let (upstream, refusal_key) = self
             .send(
                 credential,
                 &req,
@@ -722,7 +740,7 @@ impl AntigravityExecutor {
         let (status, headers) = (upstream.status, upstream.headers.clone());
         if !(200..300).contains(&status) {
             let data = gemini::read_captured(req.capture(), upstream, proxy::MAX_ERROR_BODY).await?;
-            self.observe_rejection(credential, cfg, model, status, &data);
+            self.observe_rejection(credential, cfg, model, status, &data, &refusal_key);
             replay::clear_on_invalid_signature(&prepared.replay, status, &data);
             return Err(upstream_error(status, data));
         }
@@ -765,7 +783,7 @@ impl AntigravityExecutor {
     ) -> Result<ExecResponse, ExecError> {
         let prepared = self.prepare_request(credential, &mut req, cfg, model, true)?;
         let accumulator = replay::Accumulator::new(&prepared.replay, &prepared.body);
-        let upstream = self
+        let (upstream, refusal_key) = self
             .send(
                 credential,
                 &req,
@@ -779,7 +797,7 @@ impl AntigravityExecutor {
         let (status, headers) = (upstream.status, upstream.headers.clone());
         if !(200..300).contains(&status) {
             let data = gemini::read_captured(req.capture(), upstream, proxy::MAX_ERROR_BODY).await?;
-            self.observe_rejection(credential, cfg, model, status, &data);
+            self.observe_rejection(credential, cfg, model, status, &data, &refusal_key);
             replay::clear_on_invalid_signature(&prepared.replay, status, &data);
             return Err(upstream_error(status, data));
         }
@@ -950,6 +968,7 @@ impl AntigravityExecutor {
         headers.set("Authorization", format!("Bearer {token}"));
         headers.set("User-Agent", ag::user_agent(credential));
         gemini::set_custom_headers(&mut headers, credential, &req);
+        headers.scrub_proxy_and_fingerprint_headers();
         let client = self.client(credential, cfg);
         let upstream = gemini::send_captured(
             req.capture(),

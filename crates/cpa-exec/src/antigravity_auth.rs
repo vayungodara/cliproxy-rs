@@ -48,7 +48,7 @@ pub const REFRESH_LEAD: chrono::TimeDelta = chrono::TimeDelta::minutes(30);
 const TOKEN_SAFETY_WINDOW: chrono::TimeDelta = chrono::TimeDelta::minutes(5);
 /// `antigravityCredentialAcquisitionTimeout`.
 pub(crate) const ACQUISITION_TIMEOUT: Duration = Duration::from_secs(30);
-const ONBOARD_ATTEMPTS: u32 = 5;
+const ONBOARD_ATTEMPTS: u32 = 3;
 const ONBOARD_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A failed auth step: Go's error text, and the status of an `HTTPStatusError` (or a
@@ -221,6 +221,20 @@ fn extract_project(data: Option<&GoMap>) -> String {
 
 /// `defaultAntigravityTierID`: the default allowed tier, else the current tier, else
 /// `free-tier`.
+fn onboard_poll_jitter(base: Duration) -> Duration {
+    // Preserve shortened delays used by unit tests; apply 3-6s jitter in production.
+    if base < Duration::from_secs(2) {
+        return base;
+    }
+    let mut buf = [0u8; 4];
+    let rand_ms = if getrandom::fill(&mut buf).is_ok() {
+        u64::from(u32::from_le_bytes(buf) % 3000)
+    } else {
+        1500
+    };
+    Duration::from_millis(3000 + rand_ms)
+}
+
 fn default_tier(load: Option<&GoMap>) -> String {
     let Some(load) = load else {
         return "free-tier".into();
@@ -472,7 +486,9 @@ impl OAuth {
                     tracing::info!("Successfully fetched project_id: {}", hide(&project));
                     return Ok(project);
                 }
-                tokio::time::sleep(self.poll_delay).await;
+                if attempt < ONBOARD_ATTEMPTS {
+                    tokio::time::sleep(onboard_poll_jitter(self.poll_delay)).await;
+                }
                 continue;
             }
             // Go cuts the body to 500 bytes for its preview, then to 200 for the error.

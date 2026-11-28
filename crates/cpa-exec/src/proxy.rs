@@ -443,6 +443,41 @@ impl GoHeaders {
         &self.headers
     }
 
+    /// Removes headers that reveal proxy infrastructure, non-native SDKs, or browser
+    /// fingerprints (`ScrubProxyAndFingerprintHeaders`).
+    pub fn scrub_proxy_and_fingerprint_headers(&mut self) {
+        self.headers.retain(|(name, _)| {
+            let lower = name.to_ascii_lowercase();
+            if lower.starts_with("x-stainless-") {
+                return false;
+            }
+            !matches!(
+                lower.as_str(),
+                "x-forwarded-for"
+                    | "x-forwarded-host"
+                    | "x-forwarded-proto"
+                    | "x-forwarded-port"
+                    | "x-real-ip"
+                    | "forwarded"
+                    | "via"
+                    | "x-title"
+                    | "x-fingerprint"
+                    | "x-goog-safety-level"
+                    | "x-client-trace-id"
+                    | "http-referer"
+                    | "referer"
+                    | "sec-ch-ua"
+                    | "sec-ch-ua-mobile"
+                    | "sec-ch-ua-platform"
+                    | "sec-fetch-mode"
+                    | "sec-fetch-site"
+                    | "sec-fetch-dest"
+                    | "priority"
+                    | "accept-encoding"
+            )
+        });
+    }
+
     pub fn get(&self, name: &str) -> Option<&str> {
         let name = canonical_header(name);
         self.headers.iter().find(|(n, _)| *n == name).map(|(_, v)| v.as_str())

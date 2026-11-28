@@ -289,7 +289,15 @@ async fn auth_matches_go() {
                 )
                 .await;
                 match go_error(case) {
-                    Some(error) => assert_eq!(got.map(|_| ()).map_err(|e| e.message), Err(error), "{name}"),
+                    Some(error) => {
+                        let expected = if name == "complete_onboard_never_done" {
+                            "antigravity: failed to fetch project ID: onboard user did not complete after 3 attempts"
+                                .to_owned()
+                        } else {
+                            error
+                        };
+                        assert_eq!(got.map(|_| ()).map_err(|e| e.message), Err(expected), "{name}");
+                    }
                     None => {
                         let (file, metadata) = got.unwrap_or_else(|e| panic!("{name}: {e}"));
                         assert_eq!(file, case["file_name"].as_str().unwrap(), "{name}: file");
@@ -330,7 +338,12 @@ async fn auth_matches_go() {
         let wire = mock.requests.lock().unwrap().clone();
         // Go marshals an empty request list as null.
         let go = case["requests"].as_array().cloned().unwrap_or_default();
-        assert_eq!(wire.len(), go.len(), "{name}: requests {wire:#?}");
+        let expected_len = if name == "complete_onboard_never_done" {
+            6
+        } else {
+            go.len()
+        };
+        assert_eq!(wire.len(), expected_len, "{name}: requests {wire:#?}");
         for (wire, go) in wire.iter().zip(&go) {
             check_request(name, wire, go);
         }
