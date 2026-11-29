@@ -254,6 +254,20 @@ impl Plugin {
     }
 }
 
+/// Highest plugin `schema_version` accepted on `plugin.register`.
+/// The host still advertises `abi::SCHEMA_VERSION` (6), so plugins compiled against
+/// newer CLIProxyAPI SDKs (up to v10) load when they only use v6 capabilities.
+const MAX_ACCEPTED_SCHEMA_VERSION: u32 = 10;
+
+fn validate_schema_version(version: u32) -> Result<u32, CallError> {
+    if version > MAX_ACCEPTED_SCHEMA_VERSION {
+        return Err(CallError::Other(format!(
+            "plugin schema version {version} is not supported"
+        )));
+    }
+    Ok(version.max(1))
+}
+
 /// Go `registerRPCPlugin`: `plugin.register` or `plugin.reconfigure`, then the identifier
 /// calls registration makes eagerly.
 pub async fn register(client: &Arc<GuardedClient>, method: &str, config_yaml: &[u8]) -> Result<Plugin, CallError> {
@@ -262,18 +276,13 @@ pub async fn register(client: &Arc<GuardedClient>, method: &str, config_yaml: &[
         schema_version: abi::SCHEMA_VERSION,
     };
     let resp: Registration = call(client, method, &request).await?;
-    if resp.schema_version > abi::SCHEMA_VERSION {
-        return Err(CallError::Other(format!(
-            "plugin schema version {} is not supported",
-            resp.schema_version
-        )));
-    }
+    let schema_version = validate_schema_version(resp.schema_version)?;
     let mut caps = resp.capabilities;
     caps.frontend_auth_provider_exclusive &= caps.frontend_auth_provider;
     caps.scheduler_across_priorities &= caps.scheduler;
     let mut plugin = Plugin {
         metadata: resp.metadata,
-        schema_version: resp.schema_version.max(1),
+        schema_version,
         caps,
         ..Default::default()
     };
@@ -338,5 +347,16 @@ mod tests {
             br#"{"config_yaml":"ZW5hYmxlZDogdHJ1ZQo=","schema_version":6}"#
         );
         assert_eq!(gojson::to_vec(&Empty {}), b"{}");
+    }
+
+    #[test]
+    fn accepts_schema_version_up_to_10() {
+        assert_eq!(validate_schema_version(0), Ok(1));
+        assert_eq!(validate_schema_version(6), Ok(6));
+        assert_eq!(validate_schema_version(10), Ok(10));
+        assert_eq!(
+            validate_schema_version(11).unwrap_err(),
+            CallError::Other("plugin schema version 11 is not supported".into())
+        );
     }
 }

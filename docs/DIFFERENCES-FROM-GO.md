@@ -41,6 +41,7 @@ Absence of the marker therefore does not prove that usage was observed.
 Ordinary records and usage plugins keep Go's accounting.
 
 - `access.allow-open-access`: restores Go's open proxy when no client keys are configured (see the keyless proxy entry below). Go starts with the key present and ignores it; any v8 configuration write through Go's Management API moves it into a comment, so the proxy is local-only again when you return to cliproxy-rs.
+- Plugins, accepted registration schema version: the host still advertises `schema_version: 6` (CLIProxyAPI v8.0.35) in `plugin.register` / `plugin.reconfigure` requests, but accepts plugin responses declaring `schema_version` up to `10` so plugins compiled against newer `CLIProxyAPI` v8.1.x SDKs (such as `antigravity-prompt-bridge` v0.1.3) that only use v6 capabilities can load. Go v8.0.35 rejects any `schema_version > 6`.
 
 ## Deliberate differences
 
