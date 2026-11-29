@@ -41,6 +41,7 @@ Absence of the marker therefore does not prove that usage was observed.
 Ordinary records and usage plugins keep Go's accounting.
 
 - `access.allow-open-access`: restores Go's open proxy when no client keys are configured (see the keyless proxy entry below). Go starts with the key present and ignores it; any v8 configuration write through Go's Management API moves it into a comment, so the proxy is local-only again when you return to cliproxy-rs.
+- Antigravity onboarding polling jitter: `OAuth::onboard` keeps Go's 5 poll attempts (`ONBOARD_ATTEMPTS = 5`) and applies 1.5x–3x randomized jitter (3–6s for the 2s base delay) between attempts instead of sleeping a fixed 2s after every attempt (`internal/auth/antigravity/auth.go:327-386`), and skips the sleep after the final attempt fails.
 
 ## Deliberate differences
 

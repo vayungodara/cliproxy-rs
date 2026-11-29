@@ -219,6 +219,24 @@ fn extract_project(data: Option<&GoMap>) -> String {
     String::new()
 }
 
+/// Applies 1.5x–3x randomized jitter to `base` (3–6s for the production 2s poll delay)
+/// without branching on test durations.
+fn onboard_poll_jitter(base: Duration) -> Duration {
+    if base.is_zero() {
+        return Duration::ZERO;
+    }
+    let min_ms = base.as_millis().saturating_mul(3) / 2;
+    let span_ms = min_ms.max(1);
+    let mut buf = [0u8; 8];
+    let rand_ms = if getrandom::fill(&mut buf).is_ok() {
+        u128::from(u64::from_le_bytes(buf)) % span_ms
+    } else {
+        span_ms / 2
+    };
+    let total_ms = u64::try_from(min_ms.saturating_add(rand_ms)).unwrap_or(u64::MAX);
+    Duration::from_millis(total_ms)
+}
+
 /// `defaultAntigravityTierID`: the default allowed tier, else the current tier, else
 /// `free-tier`.
 fn default_tier(load: Option<&GoMap>) -> String {
@@ -472,7 +490,9 @@ impl OAuth {
                     tracing::info!("Successfully fetched project_id: {}", hide(&project));
                     return Ok(project);
                 }
-                tokio::time::sleep(self.poll_delay).await;
+                if attempt < ONBOARD_ATTEMPTS {
+                    tokio::time::sleep(onboard_poll_jitter(self.poll_delay)).await;
+                }
                 continue;
             }
             // Go cuts the body to 500 bytes for its preview, then to 200 for the error.
