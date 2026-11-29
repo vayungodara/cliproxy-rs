@@ -41,6 +41,7 @@ Absence of the marker therefore does not prove that usage was observed.
 Ordinary records and usage plugins keep Go's accounting.
 
 - `access.allow-open-access`: restores Go's open proxy when no client keys are configured (see the keyless proxy entry below). Go starts with the key present and ignores it; any v8 configuration write through Go's Management API moves it into a comment, so the proxy is local-only again when you return to cliproxy-rs.
+- Antigravity proxy and fingerprint header scrubbing: after applying credential `header:` attributes in Antigravity `send` and `count_tokens`, `GoHeaders::scrub_proxy_and_fingerprint_headers` strips forwarded/proxy headers (`x-forwarded-*`, `x-real-ip`, `forwarded`, `via`), `x-title`, `referer`/`http-referer`, `sec-ch-ua*`/`sec-fetch-*`, `priority`, `x-stainless-*`, `x-fingerprint`, `x-goog-safety-level`, and `x-client-trace-id`, while preserving `Accept-Encoding` and other operator-configured headers. Go v8.0.35 defines `ScrubProxyAndFingerprintHeaders` in `internal/misc/header_utils.go` but does not call it in the Antigravity executor.
 
 ## Deliberate differences
 

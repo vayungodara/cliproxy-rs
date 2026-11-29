@@ -627,6 +627,7 @@ impl AntigravityExecutor {
         headers.set("Authorization", format!("Bearer {token}"));
         headers.set("User-Agent", ag::user_agent(credential));
         gemini::set_custom_headers(&mut headers, credential, req);
+        headers.scrub_proxy_and_fingerprint_headers();
         let client = self.client(credential, cfg);
         gemini::send_captured(
             req.capture(),
@@ -950,6 +951,7 @@ impl AntigravityExecutor {
         headers.set("Authorization", format!("Bearer {token}"));
         headers.set("User-Agent", ag::user_agent(credential));
         gemini::set_custom_headers(&mut headers, credential, &req);
+        headers.scrub_proxy_and_fingerprint_headers();
         let client = self.client(credential, cfg);
         let upstream = gemini::send_captured(
             req.capture(),
