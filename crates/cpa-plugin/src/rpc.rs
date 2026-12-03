@@ -254,6 +254,28 @@ impl Plugin {
     }
 }
 
+/// Highest plugin `schema_version` accepted on `plugin.register`.
+/// The host still advertises `abi::SCHEMA_VERSION` (6), so plugins compiled against
+/// newer CLIProxyAPI SDKs (up to v10) load when they only use v6 capabilities.
+const MAX_ACCEPTED_SCHEMA_VERSION: u32 = 10;
+
+fn validate_schema_version(plugin_name: &str, version: u32) -> Result<u32, CallError> {
+    if version > MAX_ACCEPTED_SCHEMA_VERSION {
+        return Err(CallError::Other(format!(
+            "plugin schema version {version} is not supported"
+        )));
+    }
+    if version > abi::SCHEMA_VERSION {
+        tracing::warn!(
+            plugin = %plugin_name,
+            declared_schema = version,
+            host_schema = abi::SCHEMA_VERSION,
+            "plugin declared a newer schema_version than the host speaks; negotiating host schema"
+        );
+    }
+    Ok(version.clamp(1, abi::SCHEMA_VERSION))
+}
+
 /// Go `registerRPCPlugin`: `plugin.register` or `plugin.reconfigure`, then the identifier
 /// calls registration makes eagerly.
 pub async fn register(client: &Arc<GuardedClient>, method: &str, config_yaml: &[u8]) -> Result<Plugin, CallError> {
@@ -262,18 +284,13 @@ pub async fn register(client: &Arc<GuardedClient>, method: &str, config_yaml: &[
         schema_version: abi::SCHEMA_VERSION,
     };
     let resp: Registration = call(client, method, &request).await?;
-    if resp.schema_version > abi::SCHEMA_VERSION {
-        return Err(CallError::Other(format!(
-            "plugin schema version {} is not supported",
-            resp.schema_version
-        )));
-    }
+    let schema_version = validate_schema_version(&resp.metadata.name, resp.schema_version)?;
     let mut caps = resp.capabilities;
     caps.frontend_auth_provider_exclusive &= caps.frontend_auth_provider;
     caps.scheduler_across_priorities &= caps.scheduler;
     let mut plugin = Plugin {
         metadata: resp.metadata,
-        schema_version: resp.schema_version.max(1),
+        schema_version,
         caps,
         ..Default::default()
     };
@@ -338,5 +355,62 @@ mod tests {
             br#"{"config_yaml":"ZW5hYmxlZDogdHJ1ZQo=","schema_version":6}"#
         );
         assert_eq!(gojson::to_vec(&Empty {}), b"{}");
+    }
+
+    #[tokio::test]
+    async fn register_accepts_schema_version_up_to_10_and_negotiates_host_schema() {
+        use std::sync::Mutex;
+
+        use crate::client::{CallbackInstance, PluginClient};
+
+        struct FakeClient {
+            reply_schema: u32,
+            seen_requests: Mutex<Vec<Vec<u8>>>,
+        }
+
+        impl PluginClient for FakeClient {
+            fn call(&self, method: &str, request: &[u8]) -> Result<Bytes, String> {
+                assert_eq!(method, method::PLUGIN_REGISTER);
+                self.seen_requests.lock().unwrap().push(request.to_vec());
+                let body = format!(
+                    r#"{{"ok":true,"result":{{"schema_version":{},"metadata":{{"name":"test-plugin","version":"1.0.0"}},"capabilities":{{}}}}}}"#,
+                    self.reply_schema
+                );
+                Ok(Bytes::from(body))
+            }
+
+            fn shutdown(&self) {}
+        }
+
+        let fake_10 = Arc::new(FakeClient {
+            reply_schema: 10,
+            seen_requests: Mutex::new(Vec::new()),
+        });
+        let client_10 = GuardedClient::new(fake_10.clone(), Arc::new(CallbackInstance::default()));
+        let plugin = register(&client_10, method::PLUGIN_REGISTER, b"enabled: true\n")
+            .await
+            .unwrap();
+        assert_eq!(plugin.schema_version, abi::SCHEMA_VERSION);
+        {
+            let reqs = fake_10.seen_requests.lock().unwrap();
+            assert_eq!(reqs.len(), 1);
+            assert_eq!(
+                reqs[0].as_slice(),
+                br#"{"config_yaml":"ZW5hYmxlZDogdHJ1ZQo=","schema_version":6}"#
+            );
+        }
+
+        let fake_11 = Arc::new(FakeClient {
+            reply_schema: 11,
+            seen_requests: Mutex::new(Vec::new()),
+        });
+        let client_11 = GuardedClient::new(fake_11, Arc::new(CallbackInstance::default()));
+        let err = register(&client_11, method::PLUGIN_REGISTER, b"enabled: true\n")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            CallError::Other("plugin schema version 11 is not supported".into())
+        );
     }
 }
