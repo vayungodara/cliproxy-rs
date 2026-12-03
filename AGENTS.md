@@ -35,6 +35,13 @@ A Rust rewrite of CLIProxyAPI (https://github.com/router-for-me/CLIProxyAPI) tar
 - Mark deliberate simplifications with a `ponytail:` comment naming the ceiling and the upgrade path.
 - Prompt-cache changes must keep request semantics and stable prefixes, and show cache-read and cache-write usage for warm, changed-context and idle continuations before merge. Never add inference keepalive pings. `bench/claude-cache-live.sh` runs that check against a live Claude login, by hand.
 
+## Maintainer workflow
+
+These steps are for the maintainer's Amp agents; outside contributors can skip them.
+
+- Changes land through a branch and a pull request, never a direct push. The integrator thread (find it with `find_thread "cliproxy-rs: main" archived:false`) reviews, merges and releases.
+- After opening a pull request, tell the current promotion thread (`find_thread "\"cliproxy-rs: promotion\" label:schedules archived:false"`) and the integrator.
+
 ## Review guidelines
 
 Flag, in order: behaviour that differs from Go v8.0.35 (`ae3ee3be`) without an entry in `docs/DIFFERENCES-FROM-GO.md` or an explicit partial/missing audit item; request or response bytes changed on passthrough; credentials or client keys reaching logs or the wrong side; tests that can touch the network or a real `auth-dir`; work on a request body that grows faster than linearly with its size. Skip style nits that `cargo fmt` and clippy already cover.
