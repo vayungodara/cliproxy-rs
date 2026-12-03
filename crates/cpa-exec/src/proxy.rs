@@ -443,6 +443,42 @@ impl GoHeaders {
         &self.headers
     }
 
+    /// Removes headers that reveal proxy infrastructure, non-native SDKs, or browser
+    /// fingerprints (`ScrubProxyAndFingerprintHeaders` plus `x-stainless-*`,
+    /// `x-fingerprint`, `x-goog-safety-level`, and `x-client-trace-id`).
+    /// Preserves `Accept-Encoding` and other operator-configured transport headers.
+    pub fn scrub_proxy_and_fingerprint_headers(&mut self) {
+        self.headers.retain(|(name, _)| {
+            let lower = name.to_ascii_lowercase();
+            if lower.starts_with("x-stainless-") {
+                return false;
+            }
+            !matches!(
+                lower.as_str(),
+                "x-forwarded-for"
+                    | "x-forwarded-host"
+                    | "x-forwarded-proto"
+                    | "x-forwarded-port"
+                    | "x-real-ip"
+                    | "forwarded"
+                    | "via"
+                    | "x-title"
+                    | "x-fingerprint"
+                    | "x-goog-safety-level"
+                    | "x-client-trace-id"
+                    | "http-referer"
+                    | "referer"
+                    | "sec-ch-ua"
+                    | "sec-ch-ua-mobile"
+                    | "sec-ch-ua-platform"
+                    | "sec-fetch-mode"
+                    | "sec-fetch-site"
+                    | "sec-fetch-dest"
+                    | "priority"
+            )
+        });
+    }
+
     pub fn get(&self, name: &str) -> Option<&str> {
         let name = canonical_header(name);
         self.headers.iter().find(|(n, _)| *n == name).map(|(_, v)| v.as_str())
@@ -1435,6 +1471,38 @@ pub type SharedGoClients = Arc<GoClients>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrub_proxy_and_fingerprint_headers_preserves_accept_encoding_and_auth() {
+        let mut headers = GoHeaders::new();
+        headers.set("Content-Type", "application/json");
+        headers.set("Authorization", "Bearer tok");
+        headers.set("User-Agent", "antigravity/1.0");
+        headers.set("Accept-Encoding", "identity");
+        headers.set("X-Forwarded-For", "1.2.3.4");
+        headers.set("X-Stainless-OS", "macOS");
+        headers.set("X-Fingerprint", "abc");
+        headers.set("X-Goog-Safety-Level", "high");
+        headers.set("X-Client-Trace-Id", "trace-1");
+        headers.set("Referer", "https://example.com");
+        headers.set("Sec-Fetch-Site", "cross-site");
+        headers.set("Priority", "u=1");
+
+        headers.scrub_proxy_and_fingerprint_headers();
+
+        assert_eq!(headers.get("Content-Type"), Some("application/json"));
+        assert_eq!(headers.get("Authorization"), Some("Bearer tok"));
+        assert_eq!(headers.get("User-Agent"), Some("antigravity/1.0"));
+        assert_eq!(headers.get("Accept-Encoding"), Some("identity"));
+        assert_eq!(headers.get("X-Forwarded-For"), None);
+        assert_eq!(headers.get("X-Stainless-OS"), None);
+        assert_eq!(headers.get("X-Fingerprint"), None);
+        assert_eq!(headers.get("X-Goog-Safety-Level"), None);
+        assert_eq!(headers.get("X-Client-Trace-Id"), None);
+        assert_eq!(headers.get("Referer"), None);
+        assert_eq!(headers.get("Sec-Fetch-Site"), None);
+        assert_eq!(headers.get("Priority"), None);
+    }
 
     /// A body read line by line fails with Go's scanner text `unexpected EOF` only when
     /// the upstream ended it early; a reset keeps the generic transport text. Every
