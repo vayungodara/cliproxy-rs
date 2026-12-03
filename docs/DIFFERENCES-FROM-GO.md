@@ -41,6 +41,7 @@ Absence of the marker therefore does not prove that usage was observed.
 Ordinary records and usage plugins keep Go's accounting.
 
 - `access.allow-open-access`: restores Go's open proxy when no client keys are configured (see the keyless proxy entry below). Go starts with the key present and ignores it; any v8 configuration write through Go's Management API moves it into a comment, so the proxy is local-only again when you return to cliproxy-rs.
+- Antigravity request-scoped 429 refusal guard: when Antigravity answers `429` with `error.status == "RESOURCE_EXHAUSTED"` classified as `SoftRetry`, `AntigravityExecutor` records a per-executor fingerprint over `(auth_id, model, enabledCreditTypes, request.systemInstruction, request.contents, request.tools, request.toolConfig, request.generationConfig)` (ignoring per-call IDs `project`, `requestId`, and `request.sessionId`). The first 429 is returned as usual; a second identical refusal within one hour suppresses further identical calls on that credential locally with a model-scoped `429` (`2m`–`30m` exponential backoff, or upstream `Retry-After` capped at `30m`) so the scheduler can fail over to another credential without hammering upstream. Empty-body or non-`RESOURCE_EXHAUSTED` 429s are not cached. Go v8.0.35 has no refusal cache (`internal/runtime/executor/antigravity_executor_execute.go`).
 
 ## Deliberate differences
 

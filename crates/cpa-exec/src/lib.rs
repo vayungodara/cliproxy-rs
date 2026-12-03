@@ -21,6 +21,7 @@
 
 pub mod aistudio;
 pub mod antigravity;
+mod antigravity_429_guard;
 pub mod antigravity_auth;
 mod antigravity_compaction;
 pub mod antigravity_credits;
