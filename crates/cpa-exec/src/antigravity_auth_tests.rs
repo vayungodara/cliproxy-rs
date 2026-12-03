@@ -411,6 +411,21 @@ fn hide_follows_go_bytes() {
     assert_eq!(hide("ab"), "ab");
 }
 
+#[test]
+fn onboard_poll_jitter_scales_with_base() {
+    assert_eq!(onboard_poll_jitter(Duration::ZERO), Duration::ZERO);
+    let prod = onboard_poll_jitter(Duration::from_secs(2));
+    assert!(
+        (Duration::from_secs(3)..Duration::from_secs(6)).contains(&prod),
+        "unexpected production jitter: {prod:?}"
+    );
+    let fast = onboard_poll_jitter(Duration::from_millis(10));
+    assert!(
+        (Duration::from_millis(15)..Duration::from_millis(30)).contains(&fast),
+        "unexpected fast jitter: {fast:?}"
+    );
+}
+
 /// `helps.ParseRetryDelay` on recorded inputs, with Go's results
 /// (TestParseRetryDelay_HumanReadableDuration is the first). Negative Go durations
 /// clamp to zero.
