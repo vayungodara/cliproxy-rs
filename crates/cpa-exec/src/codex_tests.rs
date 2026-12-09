@@ -1233,6 +1233,79 @@ fn tapped_request(stream: bool, alt: Option<&str>) -> (ExecRequest, Arc<Wiretap>
     (req, tap)
 }
 
+/// A loopback upstream that answers 200 with `created`, then holds the body open until
+/// `release` before it sends `completed`.
+async fn held_upstream(content_type: Option<&'static str>, release: Arc<tokio::sync::Notify>) -> String {
+    use axum::response::IntoResponse;
+    let app = axum::Router::new().fallback(move || {
+        let release = release.clone();
+        async move {
+            let created = futures_util::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(
+                b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\"}}\n\n",
+            ))]);
+            let completed = futures_util::stream::once(async move {
+                release.notified().await;
+                Ok(Bytes::from_static(
+                    b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"output\":[]}}\n\n",
+                ))
+            });
+            let mut response = axum::body::Body::from_stream(created.chain(completed)).into_response();
+            if let Some(content_type) = content_type {
+                response
+                    .headers_mut()
+                    .insert(http::header::CONTENT_TYPE, content_type.parse().unwrap());
+            }
+            response
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    url
+}
+
+/// Go's stream loop scans a 2xx body as it arrives and never looks at its `Content-Type`
+/// (`codex_executor_stream.go`), so an event reaches the client while the upstream is
+/// still writing, whether or not the answer is declared as `text/event-stream`.
+#[tokio::test]
+async fn stream_is_incremental_whatever_the_upstream_content_type() {
+    let patience = std::time::Duration::from_secs(5);
+    for content_type in [None, Some("application/json"), Some("text/event-stream")] {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let url = held_upstream(content_type, release.clone()).await;
+        let credential = oauth_credential(&url);
+        let executor = executor();
+        let response = tokio::time::timeout(
+            patience,
+            executor.execute(&credential, plain_request(true, None), &Config::default()),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{content_type:?}: the response waited for the whole upstream body"))
+        .unwrap();
+        let ResponseBody::Stream(mut stream) = response.body else {
+            panic!("{content_type:?}: a stream");
+        };
+        let first = tokio::time::timeout(patience, stream.next())
+            .await
+            .unwrap_or_else(|_| panic!("{content_type:?}: the first event waited for the upstream to finish"))
+            .unwrap()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&first).contains("response.created"),
+            "{content_type:?}: {first:?}"
+        );
+        release.notify_one();
+        let mut last = first;
+        while let Some(event) = stream.next().await {
+            last = event.unwrap();
+        }
+        assert!(
+            String::from_utf8_lossy(&last).contains("response.completed"),
+            "{content_type:?}: {last:?}"
+        );
+    }
+}
+
 /// Go's stream loop records each line as it scans it and returns at the terminal event,
 /// so a line after `response.completed` in the same SSE event is never recorded.
 #[tokio::test]
