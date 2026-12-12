@@ -1330,9 +1330,13 @@ impl Connection {
                     response_started = true;
                     completed = false;
                     turn.reset();
-                    let id = gjson::get(&payload, "response.id");
-                    let id = if id.kind() == gjson::Kind::String { id.str() } else { "" };
-                    early_interrupt = self.local.created(id.to_owned());
+                    // Decoded as the interrupt's `response_id` is, so escapes compare equal.
+                    let id = cpa_common::json::get(payload.as_bytes(), "response.id");
+                    let id = match id.kind {
+                        cpa_common::json::Kind::String => id.str().into_owned(),
+                        _ => String::new(),
+                    };
+                    early_interrupt = self.local.created(id);
                 }
                 turn.collect(&payload);
                 let completion = kind == "response.completed" || kind == "response.done";

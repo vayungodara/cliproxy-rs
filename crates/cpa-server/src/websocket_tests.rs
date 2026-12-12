@@ -1448,8 +1448,8 @@ async fn next_event(socket: &mut wreq::ws::WebSocket) -> Option<(String, String)
     match tokio::time::timeout(Duration::from_secs(1), socket.next()).await {
         Err(_) => None,
         Ok(Some(Ok(wreq::ws::message::Message::Text(text)))) => Some((
-            gjson::get(text.as_str(), "type").str().to_owned(),
-            gjson::get(text.as_str(), "response.id").str().to_owned(),
+            cpa_common::json::get(text.as_bytes(), "type").str().into_owned(),
+            cpa_common::json::get(text.as_bytes(), "response.id").str().into_owned(),
         )),
         other => panic!("unexpected socket result: {other:?}"),
     }
@@ -1470,10 +1470,12 @@ async fn an_interrupt_before_response_created_ends_the_response_it_names() {
         let (mut socket, release) = held_http_turn(&[RATE_LIMITS], tail).await;
         let first = next_event(&mut socket).await;
         assert_eq!(first.map(|e| e.0).as_deref(), Some("codex.rate_limits"));
-        send_interrupt(&mut socket, "r-old").await;
-        send_interrupt(&mut socket, "r-x").await;
-        // Let the reader hand both over before the upstream continues.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // A stale ID before the current one, then enough others to overflow the held
+        // IDs: the fifth's error shows the reader handed every one over.
+        for id in ["r-old", "r-x", "a", "b", "c"] {
+            send_interrupt(&mut socket, id).await;
+        }
+        assert_eq!(next_event(&mut socket).await, Some(("error".into(), String::new())));
         release.notify_one();
         let events = [next_event(&mut socket).await, next_event(&mut socket).await];
         let expected = [("response.created", "r-x"), ("response.incomplete", "r-x")]
@@ -1502,5 +1504,29 @@ async fn a_padded_interrupt_id_does_not_match() {
     assert_eq!(
         next_event(&mut socket).await,
         Some(("response.incomplete".into(), "r-x".into()))
+    );
+}
+
+/// The created ID is decoded like the interrupt's: `\uD840\uDC00` is U+20000 on both
+/// sides, and only an interrupt naming U+20000 ends the turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_escaped_response_id_matches_only_its_decoded_value() {
+    const CREATED: &str = r#"{"type":"response.created","response":{"id":"\uD840\uDC00","output":[]}}"#;
+    const ITEM: &str = r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","id":"msg_1","content":[{"type":"output_text","text":"partial"}]}}"#;
+    let (mut socket, _release) = held_http_turn(&[CREATED, ITEM], &[]).await;
+    assert_eq!(
+        next_event(&mut socket).await,
+        Some(("response.created".into(), "\u{20000}".into()))
+    );
+    assert_eq!(
+        next_event(&mut socket).await.map(|e| e.0).as_deref(),
+        Some("response.output_item.done")
+    );
+    send_interrupt(&mut socket, "\u{10000}").await;
+    assert_eq!(next_event(&mut socket).await, None);
+    send_interrupt(&mut socket, r"\uD840\uDC00").await;
+    assert_eq!(
+        next_event(&mut socket).await,
+        Some(("response.incomplete".into(), "\u{20000}".into()))
     );
 }
