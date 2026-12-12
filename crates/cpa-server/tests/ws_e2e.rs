@@ -29,6 +29,9 @@ static FIXTURE: LazyLock<Vec<Value>> = LazyLock::new(|| {
         .clone()
 });
 
+/// Held by a test while its runtime owns the process-wide model registry overlay.
+static REGISTRY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[derive(Debug, Clone, PartialEq)]
 struct Captured {
     kind: String,
@@ -386,7 +389,6 @@ async fn run(name: &str) {
     let rt = Arc::new(cpa_server::testing::runtime(cfg, credentials, executors));
     // Like main.rs (and Go's global registry): translators and the Codex client rewrites
     // read this runtime's models. One scenario at a time owns the process-wide overlay.
-    static REGISTRY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _registry = REGISTRY.lock().await;
     cpa_server::install_registry(&rt);
     let proxy = serve(router(rt.clone())).await;
@@ -788,6 +790,74 @@ async fn interrupt_reaches_the_active_socket_unchanged_with_steering() {
 #[tokio::test]
 async fn interrupt_cancels_an_http_turn_locally() {
     run("interrupt_http_local").await;
+}
+
+/// A deliberate difference from Go: an interrupt naming a response that already completed
+/// on this socket must not end the HTTP turn now in flight. Go cancels whichever HTTP
+/// turn is forwarding and answers with the finished response's ID over the new turn's
+/// partial output. Here the interrupt is ignored, as Codex ignores one for a stale ID.
+#[tokio::test]
+async fn late_interrupt_does_not_cancel_the_next_http_turn() {
+    let scenario = FIXTURE.iter().find(|s| s["name"] == "interrupt_http_local").unwrap();
+    let steps = &scenario["steps"];
+    let up = Arc::new(Upstream::default());
+    // A complete r2 first, then r-http held open after its partial output.
+    for step in [3, 0] {
+        up.script.lock().unwrap().push_back(steps[step]["upstream"][0].clone());
+    }
+    let upstream = serve(axum::Router::new().fallback(upstream_handler).with_state(up.clone())).await;
+    let mut cfg = config(scenario, &upstream);
+    cfg.auth_dir = std::env::temp_dir().join(format!("cpa-ws-late-interrupt-{}", std::process::id()));
+    std::fs::create_dir_all(&cfg.auth_dir).unwrap();
+    let credentials = cpa_core::config::credentials::from_config(&cfg);
+    let executors = Executors {
+        claude: cpa_exec::claude::ClaudeExecutor::new("http://127.0.0.1:1").unwrap(),
+        codex: cpa_exec::codex::CodexExecutor::new().unwrap(),
+        devices: Default::default(),
+        openai: Default::default(),
+        google: Default::default(),
+    };
+    let rt = Arc::new(cpa_server::testing::runtime(cfg, credentials, executors));
+    let _registry = REGISTRY.lock().await;
+    cpa_server::install_registry(&rt);
+    let proxy = serve(router(rt)).await;
+    let mut socket = wreq::Client::new()
+        .websocket(format!("ws://{proxy}/v1/responses"))
+        .send()
+        .await
+        .unwrap()
+        .into_websocket()
+        .await
+        .unwrap();
+    for (id, last) in [("r2", "response.completed"), ("r-http", "response.output_item.done")] {
+        socket
+            .send(Message::text(steps[0]["send"].as_str().unwrap()))
+            .await
+            .unwrap();
+        for kind in ["response.created", last] {
+            let Ok(Some(Ok(Message::Text(text)))) = tokio::time::timeout(Duration::from_secs(5), socket.next()).await
+            else {
+                panic!("{id}: expected {kind}");
+            };
+            let frame: Value = serde_json::from_str(text.as_str()).unwrap();
+            assert_eq!(frame["type"], kind, "{frame}");
+            if kind == "response.created" {
+                assert_eq!(frame["response"]["id"], id, "{frame}");
+            }
+        }
+    }
+    socket
+        .send(Message::text(r#"{"type":"response.interrupt","response_id":"r2"}"#))
+        .await
+        .unwrap();
+    let reply = match tokio::time::timeout(Duration::from_secs(1), socket.next()).await {
+        Err(_) => None,
+        Ok(Some(Ok(Message::Text(text)))) => Some(text.as_str().to_owned()),
+        other => panic!("unexpected socket result: {other:?}"),
+    };
+    // Give a dropped upstream body time to count as canceled.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!((reply, *up.canceled.lock().unwrap()), (None, 0));
 }
 
 /// A binary `response.interrupt` holding a non-UTF-8 byte in a string is valid JSON

@@ -430,33 +430,83 @@ async fn read_input(
 }
 
 /// `responsesLocalInterrupt`: the reader hands an interrupt to the turn in flight when
-/// no upstream socket can take it, which ends an HTTP turn locally.
+/// no upstream socket can take it, which ends an HTTP turn locally. Unlike Go, only an
+/// interrupt naming the in-flight response ends it (docs/DIFFERENCES-FROM-GO.md).
 #[derive(Default)]
 struct LocalInterrupt {
-    /// Whether a turn is forwarding, and the first interrupt delivered to it.
-    state: std::sync::Mutex<(bool, Option<String>)>,
+    state: std::sync::Mutex<LocalState>,
     ready: Notify,
 }
 
+#[derive(Default)]
+struct LocalState {
+    phase: LocalPhase,
+    /// The first interrupt that arrived before the turn's `response.created`; its ID
+    /// is compared once that ID is known.
+    deferred: Option<String>,
+    /// The first interrupt naming the in-flight response, for the turn to take.
+    taken: Option<String>,
+}
+
+#[derive(Default)]
+enum LocalPhase {
+    /// No turn is forwarding.
+    #[default]
+    Idle,
+    /// A turn is forwarding before its `response.created`.
+    Starting,
+    /// The turn is streaming this response.
+    Live(String),
+    /// The turn's response ended; the stream is draining.
+    Finished,
+}
+
 impl LocalInterrupt {
-    fn state(&self) -> std::sync::MutexGuard<'_, (bool, Option<String>)> {
+    fn state(&self) -> std::sync::MutexGuard<'_, LocalState> {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// The turn starts forwarding; the returned guard ends it.
     fn begin(&self) -> LocalTurn<'_> {
-        self.state().0 = true;
+        self.state().phase = LocalPhase::Starting;
         LocalTurn(self)
     }
 
+    /// The turn sent `response.created` for `id`; a deferred interrupt naming it is
+    /// taken now. Called before the event reaches the client, so the client cannot
+    /// name `id` before it is recorded.
+    fn created(&self, id: &str) {
+        let mut state = self.state();
+        state.phase = LocalPhase::Live(id.to_owned());
+        // An interrupt taken for an earlier response in this stream does not carry over.
+        state.taken = state.deferred.take().filter(|p| field(p, "response_id") == id);
+        if state.taken.is_some() {
+            self.ready.notify_one();
+        }
+    }
+
+    /// The turn sent its response's terminal event: later interrupts are late.
+    fn finished(&self) {
+        let mut state = self.state();
+        state.phase = LocalPhase::Finished;
+        state.deferred = None;
+        state.taken = None;
+    }
+
+    /// Whether a turn is forwarding. An interrupt for any other response is ignored.
     fn deliver(&self, payload: &str) -> bool {
         let mut state = self.state();
-        if !state.0 {
-            return false;
-        }
-        if state.1.is_none() {
-            state.1 = Some(payload.to_owned());
-            self.ready.notify_one();
+        let state = &mut *state;
+        match &state.phase {
+            LocalPhase::Idle => return false,
+            LocalPhase::Starting => {
+                state.deferred.get_or_insert_with(|| payload.to_owned());
+            }
+            LocalPhase::Live(id) if *id == field(payload, "response_id") && state.taken.is_none() => {
+                state.taken = Some(payload.to_owned());
+                self.ready.notify_one();
+            }
+            LocalPhase::Live(_) | LocalPhase::Finished => {}
         }
         true
     }
@@ -464,7 +514,7 @@ impl LocalInterrupt {
     async fn next(&self) -> String {
         loop {
             let ready = self.ready.notified();
-            if let Some(payload) = self.state().1.take() {
+            if let Some(payload) = self.state().taken.take() {
                 return payload;
             }
             ready.await;
@@ -477,7 +527,7 @@ struct LocalTurn<'a>(&'a LocalInterrupt);
 
 impl Drop for LocalTurn<'_> {
     fn drop(&mut self) {
-        *self.0.state() = (false, None);
+        *self.0.state() = LocalState::default();
     }
 }
 
@@ -1251,6 +1301,7 @@ impl Connection {
                     response_started = true;
                     completed = false;
                     turn.reset();
+                    self.local.created(&field(&payload, "response.id"));
                 }
                 turn.collect(&payload);
                 let completion = kind == "response.completed" || kind == "response.done";
@@ -1291,6 +1342,7 @@ impl Connection {
                     completed = true;
                     completed_output = turn.completed_output(&payload);
                     completed_id = field(&payload, "response.id");
+                    self.local.finished();
                 }
                 if !send_text(socket, payload).await {
                     return Forwarded::End;

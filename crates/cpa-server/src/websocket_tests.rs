@@ -1329,3 +1329,44 @@ async fn removal_closes_only_its_sockets(section: &str) {
     drop((kept, dropped));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The orderings the end-to-end test cannot time: an interrupt racing the turn's
+/// `response.created`, and one arriving after the response's terminal event.
+#[tokio::test]
+async fn local_interrupt_ends_only_the_response_it_names() {
+    let interrupt = |id: &str| format!(r#"{{"type":"response.interrupt","response_id":"{id}"}}"#);
+    let taken = |local: &super::LocalInterrupt| {
+        futures_util::FutureExt::now_or_never(local.next()).map(|payload| super::field(&payload, "response_id"))
+    };
+    let local = super::LocalInterrupt::default();
+    assert!(!local.deliver(&interrupt("r1")), "no turn is forwarding");
+
+    // Before `response.created`: deferred, then dropped when the ID differs.
+    let turn = local.begin();
+    assert!(local.deliver(&interrupt("r1")));
+    assert_eq!(taken(&local), None, "the comparison waits for the response ID");
+    local.created("r2");
+    assert_eq!(taken(&local), None);
+    // A stale ID while r2 streams is ignored; r2's own ends it.
+    assert!(local.deliver(&interrupt("r1")));
+    assert_eq!(taken(&local), None);
+    assert!(local.deliver(&interrupt("r2")));
+    assert_eq!(taken(&local).as_deref(), Some("r2"));
+    drop(turn);
+
+    // Deferred and matching: taken once the ID arrives.
+    let turn = local.begin();
+    assert!(local.deliver(&interrupt("r3")));
+    local.created("r3");
+    assert_eq!(taken(&local).as_deref(), Some("r3"));
+    drop(turn);
+
+    // After the terminal event, even the response's own ID is late, including one
+    // delivered just before it that the turn had not taken yet.
+    let _turn = local.begin();
+    local.created("r4");
+    assert!(local.deliver(&interrupt("r4")));
+    local.finished();
+    assert!(local.deliver(&interrupt("r4")));
+    assert_eq!(taken(&local), None);
+}
