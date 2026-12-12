@@ -7,7 +7,7 @@ copyFileSync('../../ui/public/favicon.svg', 'assets/mark.svg');
 copyFileSync('../../ui/public/fonts/host-grotesk.woff2', 'assets/host.woff2');
 copyFileSync('node_modules/@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2', 'assets/mono.woff2');
 
-// Foley only. Everything starts with either an oscillator or seeded white noise.
+// All sounds start with an oscillator or seeded white noise.
 const rate = 48000;
 const pcm = new Float32Array(42 * rate * 2);
 const tau = Math.PI * 2;
@@ -16,14 +16,15 @@ function noise() {
   seed = (1664525 * seed + 1013904223) >>> 0;
   return seed / 2 ** 31 - 1;
 }
-function mix(start, length, pan, sample) {
+function mix(start, length, pan, sample, track = pcm) {
   const offset = Math.round(start * rate);
-  for (let i = 0; i < length * rate; i++) {
+  const frames = Math.min(Math.round(length * rate), track.length / 2 - offset);
+  for (let i = 0; i < frames; i++) {
     const j = 2 * (offset + i);
     const t = i / rate;
     const s = sample(t, t / length) * Math.min(1, i / 32, (length - t) * 120);
-    pcm[j] += s * Math.sqrt(1 - pan);
-    pcm[j + 1] += s * Math.sqrt(1 + pan);
+    track[j] += s * Math.sqrt(1 - pan);
+    track[j + 1] += s * Math.sqrt(1 + pan);
   }
 }
 function tap(at, strength = 1, pan = 0) {
@@ -111,8 +112,73 @@ ping(38, 495, 0.75, 0.22, 1.42);
 for (let i = 0; i < 22; i++) tap(38.265 + i * 0.038, 0.32 + 0.1 * noise(), (i - 11) / 32);
 ping(39.13, 660, 0.83, 0, 1.72);
 
-execFileSync('ffmpeg', [
-  '-loglevel', 'error', '-y', '-f', 'f32le', '-ar', String(rate), '-ac', '2', '-i', 'pipe:0',
-  '-af', 'highpass=f=39,lowpass=f=8700,alimiter=limit=0.84:level=false:latency=true',
-  '-c:a', 'pcm_s16le', 'assets/sound.wav',
-], { input: Buffer.from(pcm.buffer) });
+function write(filename) {
+  execFileSync('ffmpeg', [
+    '-loglevel', 'error', '-y', '-f', 'f32le', '-ar', String(rate), '-ac', '2', '-i', 'pipe:0',
+    '-af', 'highpass=f=39,lowpass=f=8700,alimiter=limit=0.84:level=false:latency=true',
+    '-c:a', 'pcm_s16le', filename,
+  ], { input: Buffer.from(pcm.buffer) });
+}
+write('assets/effects.wav');
+
+// Tune E4 to the routing chime. A short, bright attack settles into a round tone.
+const music = new Float32Array(pcm.length);
+const pitch = (note) => tau * 330 * 2 ** ((note - 64) / 12);
+function pluck(at, note, level, pan = 0) {
+  const w = pitch(note);
+  mix(at, 1.35, pan, (t) => {
+    const phase = w * t;
+    const attack = 0.46 * Math.sin(2 * phase) * Math.exp(-11 * t);
+    return level * (1 - Math.exp(-135 * t)) * Math.exp(-4.6 * t) *
+      (Math.sin(phase + attack) + 0.23 * Math.sin(2 * phase));
+  }, music);
+}
+
+// Cue in seconds, then MIDI notes: bass, two sustained voices, syncopated reply.
+// Fit each bar to its cut. Leave space at 429 and resolve on the last keystroke.
+const bars = [
+  [0.06,  40, 56, 59, 64, 66, 68],
+  [2.37,  47, 54, 59, 66, 64],
+  [5.16,  45, 52, 61, 59, 64, 66, 61],
+  [7.79,  49, 56, 59, 64, 66, 68],
+  [10.60, 44, 52, 59, 66, 64, 59],
+  [13.25, 45, 56, 61, 64, 59],
+  [15.90, 49, 52, 59, 68, 66, 64],
+  [18.26, 47, 54, 59, 61, 59],
+  [21.08, 45, 52, 59],
+  [24.28, 40, 56, 59, 64, 66, 68, 71],
+  [26.86, 45, 52, 61, 68, 64, 59],
+  [29.63, 49, 56, 59, 64, 61],
+  [31.40, 42, 52, 57, 61, 64, 66],
+  [33.92, 47, 54, 59, 66, 64, 63],
+  [36.79, 47, 52, 59, 66, 59],
+  [39.13, 40, 56, 59, 64],
+];
+bars.forEach(([at, bass, left, right, ...reply], i) => {
+  const bar = (bars[i + 1]?.[0] ?? 41.55) - at;
+  pluck(at, bass, 0.067);
+  for (const [note, pan] of [[left, -0.48], [right, 0.48]]) {
+    const w = pitch(note);
+    mix(at, bar + 0.34, pan, (t, u) => {
+      const envelope = (1 - Math.exp(-12 * t)) * (1 - u ** 3) ** 2;
+      return 0.017 * envelope * (Math.sin(w * t) + 0.32 * Math.sin(1.003 * w * t));
+    }, music);
+  }
+  reply.forEach((note, j) => {
+    const beat = at + bar * [0, 3, 4, 7][j] / 8;
+    const pan = j % 2 ? 0.27 : -0.27;
+    pluck(beat, note, j ? 0.025 : 0.035, pan);
+    pluck(beat + bar * 3 / 16, note, 0.007, -pan);
+  });
+});
+
+// Duck only the score, following both effects channels with a 2 ms attack and 120 ms release.
+let envelope = 0;
+for (let i = 0; i < pcm.length; i += 2) {
+  const peak = Math.max(Math.abs(pcm[i]), Math.abs(pcm[i + 1]));
+  envelope += (peak - envelope) / (rate * (peak > envelope ? 0.002 : 0.12));
+  const gain = 1 / (1 + 9 * envelope);
+  pcm[i] += gain * music[i];
+  pcm[i + 1] += gain * music[i + 1];
+}
+write('assets/sound.wav');

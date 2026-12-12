@@ -172,7 +172,7 @@ tl.set('#dashboard', { backgroundColor: '#1a1917' }, 26.86)
   .to('#mouse', { x: 134, y: 100, opacity: 0, duration: 0.55 }, 30.13);
 rise('#dashboard .headline div', 26.75);
 
-// Keep the version and platform fixed as the release binary rolls to its archive size.
+// Keep the platform fixed as the release binary rolls to its archive size.
 tl.fromTo('#package', { clipPath: 'circle(0px at 690px 932px)' }, { clipPath: 'circle(1600px at 690px 932px)', duration: 0.76, ease: 'power3.inOut' }, 30.93)
   .from('#units', { yPercent: 165, duration: 0.53 }, 31.73)
   .from('#platform', { y: 28, opacity: 0 }, 31.86)
