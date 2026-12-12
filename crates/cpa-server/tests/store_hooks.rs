@@ -226,16 +226,41 @@ async fn a_file_added_during_a_reload_still_reaches_the_store() {
         .unwrap()
         .unwrap();
     let synced = |name: &str| Call::Auth(format!("Sync auth {name}"), vec![f.mirror.join(name)]);
-    for name in ["a.json", "c.json"] {
-        std::fs::write(f.mirror.join(name), r#"{"type":"claude"}"#).unwrap();
-        f.wait_for(name, |calls| calls.contains(&synced(name))).await;
-        assert!(f.rt.store().get("b.json").is_some(), "the reload loaded b.json");
-    }
-    f.settle().await;
+    std::fs::write(f.mirror.join("a.json"), r#"{"type":"claude"}"#).unwrap();
+    f.wait_for("a.json", |calls| calls.contains(&synced("a.json"))).await;
+    assert!(f.rt.store().get("b.json").is_some(), "the reload loaded b.json");
+    // Before anything else changes: no later reload may carry it.
+    f.wait_for("b.json", |calls| calls.contains(&synced("b.json"))).await;
+    std::fs::write(f.mirror.join("c.json"), r#"{"type":"claude"}"#).unwrap();
+    f.wait_for("c.json", |calls| calls.contains(&synced("c.json"))).await;
     watcher.abort();
     let _ = watcher.await;
     assert_eq!(f.rt.store().snapshot().len(), 3);
-    assert!(f.calls().contains(&synced("b.json")), "store calls: {:?}", f.calls());
+}
+
+/// A file written after the store's bootstrap but before the watcher first looks is
+/// pushed; the files the bootstrap wrote are not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_added_before_the_first_look_reaches_the_store() {
+    let f = fixture("seeded", false);
+    std::fs::write(f.mirror.join("boot.json"), r#"{"type":"claude"}"#).unwrap();
+    let options = management::Options {
+        store: Some(f.store.clone()),
+        store_seed: Some(watching::StoreSeed::take(&f.mirror)),
+        ..Default::default()
+    };
+    let state = Management::with_options(f.rt.clone(), f.dir.join("config.yaml"), options);
+    let new = f.mirror.join("new.json");
+    std::fs::write(&new, r#"{"type":"claude"}"#).unwrap();
+    let watcher = watching::start(&state);
+    f.wait_for("new.json", |c| {
+        c.contains(&Call::Auth("Sync auth new.json".into(), vec![new.clone()]))
+    })
+    .await;
+    f.settle().await;
+    watcher.abort();
+    assert_eq!(f.rt.store().snapshot().len(), 2);
+    assert_eq!(f.calls().len(), 1, "only new.json: {:?}", f.calls());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
