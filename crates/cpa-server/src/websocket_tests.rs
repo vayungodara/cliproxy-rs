@@ -1329,3 +1329,204 @@ async fn removal_closes_only_its_sockets(section: &str) {
     drop((kept, dropped));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The local interrupt's state machine, including the deferral before `response.created`.
+#[test]
+fn local_interrupt_ends_only_the_response_it_names() {
+    use super::{Delivery, LocalInterrupt};
+    use futures_util::FutureExt;
+    let taken = |local: &LocalInterrupt| local.next().now_or_never();
+    let accepted = |delivery| matches!(delivery, Delivery::Accepted);
+    let local = LocalInterrupt::default();
+    assert!(matches!(local.deliver(b"r1"), Delivery::NoTurn));
+
+    // Held before `response.created`: a stale ID does not hide the current one.
+    let turn = local.begin();
+    assert!(accepted(local.deliver(b"r1")));
+    assert!(accepted(local.deliver(b"r2")));
+    assert!(accepted(local.deliver(b"r1")), "a repeated ID takes no slot");
+    assert_eq!(taken(&local), None, "the comparison waits for the response ID");
+    assert_eq!(local.created("r2".into()).as_deref(), Some("r2"));
+    drop(turn);
+
+    // Held IDs are bounded, and a mismatch is dropped at `response.created`.
+    let turn = local.begin();
+    for id in ["a", "b", "c", "d"] {
+        assert!(accepted(local.deliver(id.as_bytes())));
+    }
+    assert!(matches!(local.deliver(b"e"), Delivery::Full));
+    assert!(accepted(local.deliver(b"a")));
+    assert_eq!(local.created("r3".into()), None);
+    // Live: a stale or padded ID is ignored; the exact ID ends the turn.
+    assert!(accepted(local.deliver(b"a")));
+    assert!(accepted(local.deliver(b" r3 ")));
+    assert_eq!(taken(&local), None);
+    assert!(accepted(local.deliver(b"r3")));
+    assert_eq!(taken(&local).as_deref(), Some("r3"));
+    drop(turn);
+
+    // After the terminal event, even the response's own ID is late, including one
+    // delivered just before it that the turn had not taken yet.
+    let _turn = local.begin();
+    local.created("r4".into());
+    assert!(accepted(local.deliver(b"r4")));
+    local.finished();
+    assert!(accepted(local.deliver(b"r4")));
+    assert_eq!(taken(&local), None);
+}
+
+/// Codex SSE frames for `events`.
+fn sse(events: &[&str]) -> String {
+    events
+        .iter()
+        .map(|event| format!("event: {}\ndata: {event}\n\n", gjson::get(event, "type").str()))
+        .collect()
+}
+
+/// An HTTP Responses turn whose upstream writes `head` at once and, after `release`,
+/// each of `tail` as one write, then holds the stream open.
+async fn held_http_turn(
+    head: &'static [&'static str],
+    tail: &'static [&'static [&'static str]],
+) -> (wreq::ws::WebSocket, Arc<tokio::sync::Notify>) {
+    use futures_util::StreamExt;
+    let release = Arc::new(tokio::sync::Notify::new());
+    let gate = release.clone();
+    let upstream = serve(axum::Router::new().fallback(move || {
+        let gate = gate.clone();
+        async move {
+            let first = futures_util::stream::once(std::future::ready(Ok::<_, std::io::Error>(sse(head))));
+            let rest = futures_util::stream::once(async move { gate.notified().await })
+                .flat_map(move |()| futures_util::stream::iter(tail.iter().map(|events| Ok(sse(events)))));
+            let events = first.chain(rest).chain(futures_util::stream::pending());
+            (
+                [("content-type", "text/event-stream")],
+                axum::body::Body::from_stream(events),
+            )
+        }
+    }))
+    .await;
+    let dir = std::env::temp_dir().join(format!("cpa-ws-held-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = Config::parse(&format!(
+        "auth-dir: {}\ncodex-api-key:\n  - api-key: sk-FAKE\n    base-url: http://{upstream}\n    models:\n      - name: gpt-fixture\n",
+        dir.display()
+    ))
+    .unwrap();
+    let credentials = cpa_core::config::credentials::from_config(&cfg);
+    let executors = Executors {
+        claude: cpa_exec::claude::ClaudeExecutor::new("http://127.0.0.1:1").unwrap(),
+        codex: cpa_exec::codex::CodexExecutor::new().unwrap(),
+        devices: Default::default(),
+        openai: Default::default(),
+        google: Default::default(),
+    };
+    let rt = Arc::new(crate::testing::runtime(cfg, credentials, executors));
+    let proxy = serve(router(rt)).await;
+    let mut socket = wreq::Client::new()
+        .websocket(format!("ws://{proxy}/v1/responses"))
+        .send()
+        .await
+        .unwrap()
+        .into_websocket()
+        .await
+        .unwrap();
+    let create = r#"{"type":"response.create","model":"gpt-fixture","input":[]}"#;
+    socket.send(wreq::ws::message::Message::text(create)).await.unwrap();
+    (socket, release)
+}
+
+async fn send_interrupt(socket: &mut wreq::ws::WebSocket, id: &str) {
+    let frame = format!(r#"{{"type":"response.interrupt","response_id":"{id}"}}"#);
+    socket.send(wreq::ws::message::Message::text(frame)).await.unwrap();
+}
+
+/// The next text frame's `type` and `response.id`, or `None` when none comes within a
+/// second.
+async fn next_event(socket: &mut wreq::ws::WebSocket) -> Option<(String, String)> {
+    use futures_util::StreamExt;
+    match tokio::time::timeout(Duration::from_secs(1), socket.next()).await {
+        Err(_) => None,
+        Ok(Some(Ok(wreq::ws::message::Message::Text(text)))) => Some((
+            cpa_common::json::get(text.as_bytes(), "type").str().into_owned(),
+            cpa_common::json::get(text.as_bytes(), "response.id").str().into_owned(),
+        )),
+        other => panic!("unexpected socket result: {other:?}"),
+    }
+}
+
+const RATE_LIMITS: &str = r#"{"type":"codex.rate_limits","rate_limits":{}}"#;
+const CREATED_RX: &str = r#"{"type":"response.created","response":{"id":"r-x","output":[]}}"#;
+const COMPLETED_RX: &str = r#"{"type":"response.completed","response":{"id":"r-x","status":"completed","output":[]}}"#;
+
+/// Interrupts that arrive before `response.created`: a stale ID does not hide the
+/// current one, and the turn ends right after `response.created` whether the terminal
+/// event follows in its own chunk or in the same one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_interrupt_before_response_created_ends_the_response_it_names() {
+    const SPLIT: &[&[&str]] = &[&[CREATED_RX], &[COMPLETED_RX]];
+    const BATCHED: &[&[&str]] = &[&[CREATED_RX, COMPLETED_RX]];
+    for tail in [SPLIT, BATCHED] {
+        let (mut socket, release) = held_http_turn(&[RATE_LIMITS], tail).await;
+        let first = next_event(&mut socket).await;
+        assert_eq!(first.map(|e| e.0).as_deref(), Some("codex.rate_limits"));
+        // A stale ID before the current one, then enough others to overflow the held
+        // IDs: the fifth's error shows the reader handed every one over.
+        for id in ["r-old", "r-x", "a", "b", "c"] {
+            send_interrupt(&mut socket, id).await;
+        }
+        assert_eq!(next_event(&mut socket).await, Some(("error".into(), String::new())));
+        release.notify_one();
+        let events = [next_event(&mut socket).await, next_event(&mut socket).await];
+        let expected = [("response.created", "r-x"), ("response.incomplete", "r-x")]
+            .map(|(t, id)| Some((t.to_owned(), id.to_owned())));
+        assert_eq!(events, expected, "{} chunk(s)", tail.len());
+        assert_eq!(next_event(&mut socket).await, None);
+    }
+}
+
+/// Response IDs compare exactly: a padded ID names another response.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_padded_interrupt_id_does_not_match() {
+    const ITEM: &str = r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","id":"msg_1","content":[{"type":"output_text","text":"partial"}]}}"#;
+    let (mut socket, _release) = held_http_turn(&[CREATED_RX, ITEM], &[]).await;
+    assert_eq!(
+        next_event(&mut socket).await.map(|e| e.0).as_deref(),
+        Some("response.created")
+    );
+    assert_eq!(
+        next_event(&mut socket).await.map(|e| e.0).as_deref(),
+        Some("response.output_item.done")
+    );
+    send_interrupt(&mut socket, " r-x ").await;
+    assert_eq!(next_event(&mut socket).await, None);
+    send_interrupt(&mut socket, "r-x").await;
+    assert_eq!(
+        next_event(&mut socket).await,
+        Some(("response.incomplete".into(), "r-x".into()))
+    );
+}
+
+/// The created ID is decoded like the interrupt's: `\uD840\uDC00` is U+20000 on both
+/// sides, and only an interrupt naming U+20000 ends the turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_escaped_response_id_matches_only_its_decoded_value() {
+    const CREATED: &str = r#"{"type":"response.created","response":{"id":"\uD840\uDC00","output":[]}}"#;
+    const ITEM: &str = r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","id":"msg_1","content":[{"type":"output_text","text":"partial"}]}}"#;
+    let (mut socket, _release) = held_http_turn(&[CREATED, ITEM], &[]).await;
+    assert_eq!(
+        next_event(&mut socket).await,
+        Some(("response.created".into(), "\u{20000}".into()))
+    );
+    assert_eq!(
+        next_event(&mut socket).await.map(|e| e.0).as_deref(),
+        Some("response.output_item.done")
+    );
+    send_interrupt(&mut socket, "\u{10000}").await;
+    assert_eq!(next_event(&mut socket).await, None);
+    send_interrupt(&mut socket, r"\uD840\uDC00").await;
+    assert_eq!(
+        next_event(&mut socket).await,
+        Some(("response.incomplete".into(), "\u{20000}".into()))
+    );
+}
