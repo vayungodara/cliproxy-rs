@@ -425,8 +425,8 @@ fn targets(state: &Management, current: Option<&Snapshot>) -> Targets {
 /// observed. Otherwise it changed since, or the cached hash was stale: it keeps its
 /// earlier entry, its cached hash is dropped, and this returns `true` so the watcher
 /// observes again before deciding. A file missing from `after` goes as a removal only
-/// once it is gone at this point; a file found again, or a lookup that cannot tell,
-/// keeps its entry, and the watcher retries it on its next wake.
+/// once its path is gone at this point; a path found again in any form, or a lookup
+/// that cannot tell, keeps its entry, and the watcher retries it on its next wake.
 // ponytail: Go also skips files whose JSON does not decode into its `Auth` struct or
 // whose weight is invalid; here any JSON object is pushed.
 fn persist_changes(
@@ -450,8 +450,8 @@ fn persist_changes(
             checked.insert(path.clone(), *hash);
             continue;
         }
-        // An unreadable file hashes as observation hashes it.
-        let data = std::fs::read(path).ok();
+        // An unreadable file hashes as observation hashes it; a FIFO is not opened.
+        let data = credentials::read_regular(path);
         let read: Hash = data
             .as_ref()
             .map_or_else(Hash::default, |data| Sha256::digest(data).into());
@@ -472,12 +472,10 @@ fn persist_changes(
         checked.insert(path.clone(), read);
     }
     for (path, hash) in synced.iter().filter(|(p, _)| !after.contains_key(*p)) {
-        // PGSTORE rereads the file and deletes its row unless it holds bytes: a file
-        // recreated since the observation must not go as a removal.
-        let gone = match std::fs::metadata(path) {
-            Ok(meta) => !meta.is_file(),
-            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-        };
+        // PGSTORE rereads the path: a missing one deletes its row, an empty file too,
+        // and anything else it cannot read (a folder) keeps the row. Only a missing
+        // path goes as a removal; the rest stays pending until it is gone.
+        let gone = std::fs::metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
         if gone {
             auth.push(("Remove", path.clone()));
         } else {
@@ -741,6 +739,7 @@ mod tests {
         *LOOKS.lock().unwrap().entry(path.to_owned()).or_default() += 1;
     }
 
+    #[cfg(unix)]
     fn looks(path: &Path) -> usize {
         LOOKS.lock().unwrap().get(path).copied().unwrap_or_default()
     }
@@ -812,8 +811,9 @@ mod tests {
     }
 
     /// A tracked file observed missing but recreated, even empty, before the push is
-    /// not removed from the store (PGSTORE would delete its row); once it is really
-    /// gone, it is.
+    /// not removed from the store (PGSTORE would delete its row), nor is one replaced by
+    /// a folder (PGSTORE would keep the row, and the folder's deletion would then send
+    /// nothing); once the path is really gone, it is.
     #[tokio::test]
     async fn a_removal_is_sent_only_for_a_file_that_is_gone() {
         let (state, dir, store) = store_state();
@@ -828,6 +828,12 @@ mod tests {
         persist_changes(&state, &mut cache, &mut synced, &missing, false);
         assert!(synced == tracked, "the entry is kept");
         std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap(); // Replaced by a folder.
+        assert!(observe(&state, &mut cache).auth == missing);
+        persist_changes(&state, &mut cache, &mut synced, &missing, false);
+        assert!(synced == tracked, "a folder keeps the entry");
+        assert!(sent(&store).await.is_empty());
+        std::fs::remove_dir(&file).unwrap();
         persist_changes(&state, &mut cache, &mut synced, &missing, false);
         assert!(synced == missing);
         assert_eq!(sent(&store).await, ["Remove auth a.json"]);
