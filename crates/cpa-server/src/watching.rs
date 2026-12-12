@@ -38,13 +38,14 @@ const AUTH_SETTLE: Duration = Duration::from_millis(50);
 const RACY: Duration = Duration::from_secs(2);
 
 type Hash = [u8; 32];
+type AuthHashes = BTreeMap<PathBuf, Hash>;
 
 /// Content identity of everything the watcher observes.
 #[derive(Clone, Default, PartialEq, Eq)]
 struct Snapshot {
     /// `None` when the config file cannot be read (missing).
     config: Option<Hash>,
-    auth: BTreeMap<PathBuf, Hash>,
+    auth: AuthHashes,
 }
 
 /// File metadata that changes with any write or replacement.
@@ -117,7 +118,42 @@ fn is_auth_json(path: &Path) -> bool {
         .is_some_and(|n| n.to_string_lossy().go_lower().ends_with(".json"))
 }
 
+/// The top-level `*.json` files of an auth folder. An unreadable folder is an empty
+/// set, as in reload.
+fn auth_files(dir: &Path) -> impl Iterator<Item = (PathBuf, std::fs::Metadata)> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let meta = std::fs::metadata(&path).ok()?;
+            (meta.is_file() && is_auth_json(&path)).then_some((path, meta))
+        })
+}
+
+/// The auth files a remote store's bootstrap left in its mirror, taken as soon as it
+/// returns. The watcher pushes nothing for them, as Go pushes nothing for the files its
+/// first scan finds, but pushes any file that appears or changes after this, even
+/// before the watcher's first look.
+#[derive(Clone)]
+pub struct StoreSeed(AuthHashes);
+
+impl StoreSeed {
+    pub fn take(auth_dir: &Path) -> Self {
+        let hashes = auth_files(auth_dir).map(|(path, _)| {
+            let hash = std::fs::read(&path)
+                .map(|data| Sha256::digest(data).into())
+                .unwrap_or_default();
+            (path, hash)
+        });
+        Self(hashes.collect())
+    }
+}
+
 fn observe(state: &Management, cache: &mut HashCache) -> Snapshot {
+    #[cfg(test)]
+    tests::count_look(&state.path);
     let now = SystemTime::now();
     let mut seen = Vec::new();
     let config = std::fs::metadata(&state.path)
@@ -125,14 +161,7 @@ fn observe(state: &Management, cache: &mut HashCache) -> Snapshot {
         .and_then(|meta| cache.hash(&state.path, &meta, now));
     seen.push(state.path.clone());
     let mut auth = BTreeMap::new();
-    let dir = state.rt.config().auth_dir.clone();
-    // An unreadable auth dir is an empty set, as in reload.
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let path = entry.path();
-        let Ok(meta) = std::fs::metadata(&path) else { continue };
-        if !meta.is_file() || !is_auth_json(&path) {
-            continue;
-        }
+    for (path, meta) in auth_files(&state.rt.config().auth_dir) {
         // An unreadable file is present but unknown; reload skips it.
         let hash = cache.hash(&path, &meta, now).unwrap_or_default();
         seen.push(path.clone());
@@ -167,6 +196,7 @@ pub fn start(state: &Arc<Management>) -> tokio::task::JoinHandle<()> {
         let plugin_auth = plugin_auth.clone();
         move || plugin_auth.notify_one()
     })));
+    let seed = state.store_seed.clone().map(|seed| seed.0);
     let weak = Arc::downgrade(state);
     let state = state.clone();
     tokio::spawn(async move {
@@ -195,12 +225,23 @@ pub fn start(state: &Arc<Management>) -> tokio::task::JoinHandle<()> {
         // The state last reloaded; the first stable observation reloads once, as Go's
         // watcher reloads clients when it starts.
         let mut applied: Option<Snapshot> = None;
+        // The auth file versions last handed to the store, apart from `applied`: a
+        // reload's scan can load a file it was not asked to, which the store still needs.
+        let mut synced: Option<AuthHashes> = seed;
+        // The observed auth folder whose only differences from `synced` are removals
+        // the last check could not confirm: retried on the next wake, not every tick.
+        let mut unconfirmed: Option<AuthHashes> = None;
         let mut observed: Option<Snapshot> = None;
         let mut since = Instant::now();
         // `credentials::plugin_auth_epoch` when the last reload started.
         let mut applied_epoch = credentials::plugin_auth_epoch();
         loop {
-            let woke = applied.is_some() && applied == observed && applied_epoch == credentials::plugin_auth_epoch();
+            let woke = applied.is_some()
+                && applied == observed
+                && observed
+                    .as_ref()
+                    .is_some_and(|o| synced.as_ref() == Some(&o.auth) || unconfirmed.as_ref() == Some(&o.auth))
+                && applied_epoch == credentials::plugin_auth_epoch();
             if woke {
                 tokio::select! {
                     () = events.changed() => {}
@@ -260,6 +301,13 @@ pub fn start(state: &Arc<Management>) -> tokio::task::JoinHandle<()> {
             let Some(current) = observed.clone() else { continue };
             let epoch = credentials::plugin_auth_epoch();
             if applied.as_ref() == Some(&current) && applied_epoch == epoch {
+                // Loaded by an earlier reload's scan but not observed before it.
+                if let Some(synced) = &mut synced
+                    && *synced != current.auth
+                {
+                    let reobserve = persist_changes(&state, &mut cache, synced, &current.auth, false);
+                    unconfirmed = (!reobserve).then(|| current.auth.clone());
+                }
                 continue;
             }
             let config_changed = applied.as_ref().map_or(initial_hash, |a| a.config) != current.config;
@@ -308,9 +356,14 @@ pub fn start(state: &Arc<Management>) -> tokio::task::JoinHandle<()> {
             if loaded.is_err() {
                 tracing::error!("config watcher: reload failed unexpectedly; retrying on the next change");
             }
-            if let Some(before) = &applied {
-                let accepted = matches!(loaded, Ok(Ok(Some(_))));
-                persist_changes(&state, before, &current, config_changed && accepted);
+            // Without a seed, the first reload's folder is taken as what the store
+            // started with. The first reload never pushes the config.
+            if let Some(synced) = &mut synced {
+                let accepted = matches!(loaded, Ok(Ok(Some(_)))) && applied.is_some();
+                let reobserve = persist_changes(&state, &mut cache, synced, &current.auth, config_changed && accepted);
+                unconfirmed = (!reobserve).then(|| current.auth.clone());
+            } else {
+                synced = Some(current.auth.clone());
             }
             match loaded {
                 Ok(Ok(Some(next_config))) => {
@@ -362,37 +415,82 @@ fn targets(state: &Management, current: Option<&Snapshot>) -> Targets {
     }
 }
 
-/// Go `persistConfigAsync` / `persistAuthAsync`: with a remote store, what changed
-/// between two applied snapshots is pushed in the background. The config goes only
-/// after a reload accepted it, and never when empty or missing (Go ignores those
-/// events). An auth write goes as "Sync auth <name>" unless the file is empty or not a
-/// JSON object; a removal goes as "Remove auth <name>".
+/// Go `persistConfigAsync` / `persistAuthAsync`: with a remote store, the auth files
+/// that differ between `synced` and the observed `after` are pushed in the background.
+/// The config goes only after a reload accepted it, and never when empty or missing (Go
+/// ignores those events). An auth write goes as "Sync auth <name>" unless the file is
+/// empty or not a JSON object; a removal goes as "Remove auth <name>".
+///
+/// A file is pushed and recorded only when the check reads the bytes that were
+/// observed. Otherwise it changed since, or the cached hash was stale: it keeps its
+/// earlier entry, its cached hash is dropped, and this returns `true` so the watcher
+/// observes again before deciding. A file missing from `after` goes as a removal only
+/// once its path is gone at this point; a path found again in any form, or a lookup
+/// that cannot tell, keeps its entry, and the watcher retries it on its next wake.
 // ponytail: Go also skips files whose JSON does not decode into its `Auth` struct or
 // whose weight is invalid; here any JSON object is pushed.
-fn persist_changes(state: &Management, before: &Snapshot, after: &Snapshot, config_accepted: bool) {
+fn persist_changes(
+    state: &Management,
+    cache: &mut HashCache,
+    synced: &mut AuthHashes,
+    after: &AuthHashes,
+    config_accepted: bool,
+) -> bool {
     let Some(store) = state.store.clone() else {
-        return;
+        // Recorded anyway, so the watcher sleeps once it has caught up.
+        synced.clone_from(after);
+        return false;
     };
+    let mut reobserve = false;
     let config = config_accepted && std::fs::metadata(&state.path).is_ok_and(|m| m.len() > 0);
     let mut auth = Vec::new();
-    for (path, hash) in &after.auth {
-        if before.auth.get(path) == Some(hash) {
+    let mut checked = AuthHashes::new();
+    for (path, hash) in after {
+        if synced.get(path) == Some(hash) {
+            checked.insert(path.clone(), *hash);
             continue;
         }
-        let object = std::fs::read(path)
-            .ok()
+        // An unreadable file hashes as observation hashes it; a FIFO is not opened.
+        let data = credentials::read_regular(path);
+        let read: Hash = data
+            .as_ref()
+            .map_or_else(Hash::default, |data| Sha256::digest(data).into());
+        if read != *hash {
+            if let Some(old) = synced.get(path) {
+                checked.insert(path.clone(), *old);
+            }
+            cache.0.remove(path);
+            reobserve = true;
+            continue;
+        }
+        let object = data
             .filter(|data| !data.is_empty())
             .is_some_and(|data| serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&data).is_ok());
         if object {
             auth.push(("Sync", path.clone()));
         }
+        checked.insert(path.clone(), read);
     }
-    for path in before.auth.keys().filter(|p| !after.auth.contains_key(*p)) {
-        auth.push(("Remove", path.clone()));
+    for (path, hash) in synced.iter().filter(|(p, _)| !after.contains_key(*p)) {
+        // PGSTORE rereads the path: a missing one deletes its row, an empty file too,
+        // and anything else it cannot read (a folder) keeps the row. Only a missing
+        // path goes as a removal; the rest stays pending until it is gone.
+        let gone = std::fs::metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        if gone {
+            auth.push(("Remove", path.clone()));
+        } else {
+            checked.insert(path.clone(), *hash);
+        }
     }
+    *synced = checked;
     if !config && auth.is_empty() {
-        return;
+        return reobserve;
     }
+    // ponytail: the store rereads each path rather than taking the bytes checked here,
+    // so a change shorter than the 50 ms tick that lands during that reread can still
+    // reach the store, and a brief truncation then can delete a PGSTORE row (Go has
+    // the same race at internal/watcher/clients.go:497). Upgrade path: hand the
+    // checked bytes to `persist_auth_files`, and guard deletion inside each store.
     tokio::spawn(async move {
         let bound = Duration::from_secs(30);
         if config {
@@ -415,6 +513,7 @@ fn persist_changes(state: &Management, before: &Snapshot, after: &Snapshot, conf
             }
         }
     });
+    reobserve
 }
 
 /// Go's `syscall.Errno` text: strerror in lower case, without Rust's suffix.
@@ -564,6 +663,181 @@ mod tests {
             },
         ));
         (Management::new(rt, path), dir)
+    }
+
+    /// A store that records the messages it is sent.
+    struct Recorder(PathBuf, std::sync::Mutex<Vec<String>>);
+
+    impl crate::persist::StorePersister for Recorder {
+        fn persist_config(&self) -> futures_util::future::BoxFuture<'_, anyhow::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn persist_auth_files(
+            &self,
+            message: String,
+            _: Vec<PathBuf>,
+        ) -> futures_util::future::BoxFuture<'_, anyhow::Result<()>> {
+            self.1.lock().unwrap().push(message);
+            Box::pin(async { Ok(()) })
+        }
+        fn delete_auth(&self, _: PathBuf) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn auth_dir(&self) -> PathBuf {
+            self.0.clone()
+        }
+    }
+
+    fn store_state() -> (Arc<Management>, PathBuf, Arc<Recorder>) {
+        let (plain, dir) = state();
+        let store = Arc::new(Recorder(dir.clone(), Default::default()));
+        let options = crate::management::Options {
+            store: Some(store.clone()),
+            ..Default::default()
+        };
+        let state = Management::with_options(plain.rt.clone(), plain.path.clone(), options);
+        (state, dir, store)
+    }
+
+    /// The messages sent so far, once the background pushes have run.
+    async fn sent(store: &Recorder) -> Vec<String> {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        store.1.lock().unwrap().clone()
+    }
+
+    /// The store check records the bytes it read: a file observed valid, read while
+    /// briefly truncated and then restored is still pushed. Stable invalid bytes are
+    /// recorded under their own hash and not checked again.
+    #[tokio::test]
+    async fn a_store_check_records_the_bytes_it_read() {
+        let (state, dir, store) = store_state();
+        let mut cache = HashCache::default();
+        let file = dir.join("a.json");
+        let valid = r#"{"type":"codex","email":"a@example.com"}"#;
+        std::fs::write(&file, valid).unwrap();
+        let observed = observe(&state, &mut cache).auth;
+        let mut synced = AuthHashes::new();
+        std::fs::write(&file, "").unwrap(); // Truncated before the check reads it.
+        persist_changes(&state, &mut cache, &mut synced, &observed, false);
+        assert!(synced != observed, "the observed version stays pending");
+        std::fs::write(&file, valid).unwrap(); // Restored.
+        persist_changes(&state, &mut cache, &mut synced, &observed, false);
+        assert!(synced == observed);
+        std::fs::write(&file, "not json").unwrap();
+        let invalid = observe(&state, &mut cache).auth;
+        persist_changes(&state, &mut cache, &mut synced, &invalid, false);
+        assert!(synced == invalid, "stable invalid bytes settle");
+        assert_eq!(sent(&store).await, ["Sync auth a.json"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// How often the watcher looked, by config path, so a test can tell whether it
+    /// sleeps.
+    static LOOKS: std::sync::Mutex<BTreeMap<PathBuf, usize>> = std::sync::Mutex::new(BTreeMap::new());
+
+    pub(super) fn count_look(path: &Path) {
+        *LOOKS.lock().unwrap().entry(path.to_owned()).or_default() += 1;
+    }
+
+    #[cfg(unix)]
+    fn looks(path: &Path) -> usize {
+        LOOKS.lock().unwrap().get(path).copied().unwrap_or_default()
+    }
+
+    /// A check that reads other bytes than were observed records nothing and sends
+    /// nothing: the file is observed again first. Here a stale cached hash would
+    /// otherwise push the file on every tick, and a new file that vanished before its
+    /// check would go as a removal with no sync before it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_check_that_reads_other_bytes_waits_for_a_new_look() {
+        let (state, dir, store) = store_state();
+        let mut cache = HashCache::default();
+        let file = dir.join("a.json");
+        std::fs::write(&file, r#"{"type":"codex","email":"b@example.com"}"#).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(60);
+        let handle = std::fs::File::options().write(true).open(&file).unwrap();
+        handle.set_modified(old).unwrap();
+        let meta = std::fs::metadata(&file).unwrap();
+        cache.0.insert(file.clone(), (Stat::of(&meta), [7; 32])); // Stale.
+        let gone = dir.join("gone.json");
+        std::fs::write(&gone, r#"{"type":"codex"}"#).unwrap();
+        let stale = observe(&state, &mut cache).auth;
+        std::fs::remove_file(&gone).unwrap();
+        let mut synced = AuthHashes::new();
+        assert!(persist_changes(&state, &mut cache, &mut synced, &stale, false));
+        assert!(synced.is_empty(), "nothing recorded");
+        let fresh = observe(&state, &mut cache).auth;
+        assert!(fresh != stale && !fresh.contains_key(&gone));
+        assert!(!persist_changes(&state, &mut cache, &mut synced, &fresh, false));
+        assert!(synced == fresh);
+        let again = observe(&state, &mut cache).auth;
+        assert!(!persist_changes(&state, &mut cache, &mut synced, &again, false));
+        assert_eq!(sent(&store).await, ["Sync auth a.json"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A removal the lookup cannot confirm (a symlink loop) keeps its entry without
+    /// keeping the watcher awake; deleting the entry wakes it and sends the removal.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unconfirmed_removal_waits_for_the_next_event() {
+        let (state, dir, store) = store_state();
+        let file = dir.join("a.json");
+        std::fs::write(&file, r#"{"type":"codex"}"#).unwrap();
+        let watcher = start(&state);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&file, &file).unwrap();
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let before = looks(&state.path);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let idle = looks(&state.path) - before;
+        assert!(idle <= 2, "{idle} looks in 500 ms while nothing changed");
+        assert!(sent(&store).await.is_empty(), "no removal while the lookup fails");
+        std::fs::remove_file(&file).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while store.1.lock().unwrap().is_empty() {
+                tokio::time::sleep(TICK).await;
+            }
+        })
+        .await
+        .expect("the removal is sent once the link is gone");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(sent(&store).await, ["Remove auth a.json"]);
+        watcher.abort();
+        let _ = watcher.await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A tracked file observed missing but recreated, even empty, before the push is
+    /// not removed from the store (PGSTORE would delete its row), nor is one replaced by
+    /// a folder (PGSTORE would keep the row, and the folder's deletion would then send
+    /// nothing); once the path is really gone, it is.
+    #[tokio::test]
+    async fn a_removal_is_sent_only_for_a_file_that_is_gone() {
+        let (state, dir, store) = store_state();
+        let mut cache = HashCache::default();
+        let file = dir.join("a.json");
+        std::fs::write(&file, r#"{"type":"codex"}"#).unwrap();
+        let mut synced = observe(&state, &mut cache).auth;
+        let tracked = synced.clone();
+        std::fs::remove_file(&file).unwrap();
+        let missing = observe(&state, &mut cache).auth;
+        std::fs::write(&file, "").unwrap(); // Recreated before the push.
+        persist_changes(&state, &mut cache, &mut synced, &missing, false);
+        assert!(synced == tracked, "the entry is kept");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap(); // Replaced by a folder.
+        assert!(observe(&state, &mut cache).auth == missing);
+        persist_changes(&state, &mut cache, &mut synced, &missing, false);
+        assert!(synced == tracked, "a folder keeps the entry");
+        assert!(sent(&store).await.is_empty());
+        std::fs::remove_dir(&file).unwrap();
+        persist_changes(&state, &mut cache, &mut synced, &missing, false);
+        assert!(synced == missing);
+        assert_eq!(sent(&store).await, ["Remove auth a.json"]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Also Go `TestSetConfigAppliesCurrentFileAndNonFileConfigs_Issue6631`: an external
