@@ -24,6 +24,7 @@ pub use postgres::{PgCooldown, PostgresConfig, PostgresPersister, PostgresStore}
 
 use cpa_server::cooldown_store::Backend as CooldownBackend;
 use cpa_server::persist::StorePersister;
+use cpa_server::watching::StoreSeed;
 
 /// Go main's 30-second contexts around store setup.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -143,6 +144,8 @@ pub struct Store {
     pub cooldown: Option<Arc<dyn CooldownBackend>>,
     /// Go's info line once the config loaded.
     pub enabled: String,
+    /// The auth mirror as the bootstrap left it, taken as soon as it returns.
+    pub seed: StoreSeed,
 }
 
 async fn bounded<T>(work: impl Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
@@ -171,6 +174,7 @@ pub async fn bootstrap(selection: Selection, wd: &Path) -> Result<Store, String>
             Ok(Store {
                 config_path: store.config_path(),
                 auth_dir: store.auth_dir(),
+                seed: StoreSeed::take(&store.auth_dir()),
                 cooldown: Some(Arc::new(store.cooldown_backend())),
                 enabled: format!(
                     "postgres-backed token store enabled, workspace path: {}",
@@ -203,6 +207,7 @@ pub async fn bootstrap(selection: Selection, wd: &Path) -> Result<Store, String>
             Ok(Store {
                 config_path: store.config_path(),
                 auth_dir: store.auth_dir(),
+                seed: StoreSeed::take(&store.auth_dir()),
                 cooldown: None,
                 enabled: format!("object-backed token store enabled, bucket: {bucket}"),
                 persister: Arc::new(ObjectPersister(store)),
@@ -249,6 +254,7 @@ pub async fn bootstrap(selection: Selection, wd: &Path) -> Result<Store, String>
             Ok(Store {
                 config_path,
                 auth_dir: store.auth_dir(),
+                seed: StoreSeed::take(&store.auth_dir()),
                 cooldown: None,
                 enabled: format!("git-backed token store enabled, repository path: {}", root.display()),
                 persister: Arc::new(GitPersister(store)),

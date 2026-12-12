@@ -191,6 +191,78 @@ async fn watcher_reports_changes_to_the_store_and_keeps_its_auth_dir() {
     watcher.abort();
 }
 
+/// A file created after the watcher observed a change but before its reload scanned the
+/// folder is loaded by that reload; it must still reach the store, or a store that
+/// rebuilds its mirror at startup (PGSTORE) loses it on restart.
+#[tokio::test]
+async fn a_file_added_during_a_reload_still_reaches_the_store() {
+    // The watcher logs the change it observed just before it reloads: write b.json
+    // there, on this thread, so the reload's scan sees a file the observation did not.
+    #[derive(Clone)]
+    struct Between(PathBuf);
+    impl std::io::Write for Between {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if String::from_utf8_lossy(buf).contains("auth file changed (CREATE): a.json") {
+                std::fs::write(&self.0, r#"{"type":"claude"}"#)?;
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let f = fixture("between", false);
+    let writer = Between(f.mirror.join("b.json"));
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let mut changes = f.rt.subscribe_config();
+    let watcher = watching::start(&f.state);
+    tokio::time::timeout(Duration::from_secs(5), changes.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    let synced = |name: &str| Call::Auth(format!("Sync auth {name}"), vec![f.mirror.join(name)]);
+    std::fs::write(f.mirror.join("a.json"), r#"{"type":"claude"}"#).unwrap();
+    f.wait_for("a.json", |calls| calls.contains(&synced("a.json"))).await;
+    assert!(f.rt.store().get("b.json").is_some(), "the reload loaded b.json");
+    // Before anything else changes: no later reload may carry it.
+    f.wait_for("b.json", |calls| calls.contains(&synced("b.json"))).await;
+    std::fs::write(f.mirror.join("c.json"), r#"{"type":"claude"}"#).unwrap();
+    f.wait_for("c.json", |calls| calls.contains(&synced("c.json"))).await;
+    watcher.abort();
+    let _ = watcher.await;
+    assert_eq!(f.rt.store().snapshot().len(), 3);
+}
+
+/// A file written after the store's bootstrap but before the watcher first looks is
+/// pushed; the files the bootstrap wrote are not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_added_before_the_first_look_reaches_the_store() {
+    let f = fixture("seeded", false);
+    std::fs::write(f.mirror.join("boot.json"), r#"{"type":"claude"}"#).unwrap();
+    let options = management::Options {
+        store: Some(f.store.clone()),
+        store_seed: Some(watching::StoreSeed::take(&f.mirror)),
+        ..Default::default()
+    };
+    let state = Management::with_options(f.rt.clone(), f.dir.join("config.yaml"), options);
+    let new = f.mirror.join("new.json");
+    std::fs::write(&new, r#"{"type":"claude"}"#).unwrap();
+    let watcher = watching::start(&state);
+    f.wait_for("new.json", |c| {
+        c.contains(&Call::Auth("Sync auth new.json".into(), vec![new.clone()]))
+    })
+    .await;
+    f.settle().await;
+    watcher.abort();
+    assert_eq!(f.rt.store().snapshot().len(), 2);
+    assert_eq!(f.calls().len(), 1, "only new.json: {:?}", f.calls());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn management_deletes_reach_the_store_and_its_errors_reach_the_client() {
     for fail in [false, true] {

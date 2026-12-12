@@ -1450,10 +1450,12 @@ async fn serve(
     // overlay; without it they see only the static catalog.
     cpa_server::install_registry(&rt);
     rt.start_auto_refresh();
+    let (store, store_seed) = store.map(|store| (store.persister, store.seed)).unzip();
     let options = cpa_server::management::Options {
         local_password: password,
         standalone,
-        store: store.map(|store| store.persister),
+        store,
+        store_seed,
         ..Default::default()
     };
     let management = cpa_server::management::Management::with_options(rt.clone(), config_path, options);
@@ -1597,6 +1599,7 @@ mod tests {
             persister: recorder.clone(),
             cooldown: None,
             enabled: String::new(),
+            seed: cpa_server::watching::StoreSeed::take(&auth),
         };
         let real = std::fs::canonicalize(auth.join("c.json")).unwrap();
         persist_command(&store, &before, &Ok(Ran::Bound(Some(real)))).await;
