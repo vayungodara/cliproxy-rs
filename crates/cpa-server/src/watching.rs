@@ -38,13 +38,14 @@ const AUTH_SETTLE: Duration = Duration::from_millis(50);
 const RACY: Duration = Duration::from_secs(2);
 
 type Hash = [u8; 32];
+type AuthHashes = BTreeMap<PathBuf, Hash>;
 
 /// Content identity of everything the watcher observes.
 #[derive(Clone, Default, PartialEq, Eq)]
 struct Snapshot {
     /// `None` when the config file cannot be read (missing).
     config: Option<Hash>,
-    auth: BTreeMap<PathBuf, Hash>,
+    auth: AuthHashes,
 }
 
 /// File metadata that changes with any write or replacement.
@@ -195,12 +196,18 @@ pub fn start(state: &Arc<Management>) -> tokio::task::JoinHandle<()> {
         // The state last reloaded; the first stable observation reloads once, as Go's
         // watcher reloads clients when it starts.
         let mut applied: Option<Snapshot> = None;
+        // The auth file versions last handed to the store, apart from `applied`: a
+        // reload's scan can load a file it was not asked to, which the store still needs.
+        let mut synced: Option<AuthHashes> = None;
         let mut observed: Option<Snapshot> = None;
         let mut since = Instant::now();
         // `credentials::plugin_auth_epoch` when the last reload started.
         let mut applied_epoch = credentials::plugin_auth_epoch();
         loop {
-            let woke = applied.is_some() && applied == observed && applied_epoch == credentials::plugin_auth_epoch();
+            let woke = applied.is_some()
+                && applied == observed
+                && synced.as_ref() == observed.as_ref().map(|o| &o.auth)
+                && applied_epoch == credentials::plugin_auth_epoch();
             if woke {
                 tokio::select! {
                     () = events.changed() => {}
@@ -260,6 +267,12 @@ pub fn start(state: &Arc<Management>) -> tokio::task::JoinHandle<()> {
             let Some(current) = observed.clone() else { continue };
             let epoch = credentials::plugin_auth_epoch();
             if applied.as_ref() == Some(&current) && applied_epoch == epoch {
+                // Loaded by an earlier reload's scan but not observed before it.
+                if let Some(synced) = &mut synced
+                    && *synced != current.auth
+                {
+                    persist_changes(&state, synced, &current.auth, false);
+                }
                 continue;
             }
             let config_changed = applied.as_ref().map_or(initial_hash, |a| a.config) != current.config;
@@ -308,9 +321,12 @@ pub fn start(state: &Arc<Management>) -> tokio::task::JoinHandle<()> {
             if loaded.is_err() {
                 tracing::error!("config watcher: reload failed unexpectedly; retrying on the next change");
             }
-            if let Some(before) = &applied {
+            // The first reload pushes nothing: the folder is what the store started with.
+            if let Some(synced) = &mut synced {
                 let accepted = matches!(loaded, Ok(Ok(Some(_))));
-                persist_changes(&state, before, &current, config_changed && accepted);
+                persist_changes(&state, synced, &current.auth, config_changed && accepted);
+            } else {
+                synced = Some(current.auth.clone());
             }
             match loaded {
                 Ok(Ok(Some(next_config))) => {
@@ -362,21 +378,24 @@ fn targets(state: &Management, current: Option<&Snapshot>) -> Targets {
     }
 }
 
-/// Go `persistConfigAsync` / `persistAuthAsync`: with a remote store, what changed
-/// between two applied snapshots is pushed in the background. The config goes only
-/// after a reload accepted it, and never when empty or missing (Go ignores those
-/// events). An auth write goes as "Sync auth <name>" unless the file is empty or not a
-/// JSON object; a removal goes as "Remove auth <name>".
+/// Go `persistConfigAsync` / `persistAuthAsync`: with a remote store, what changed in
+/// the auth folder since `synced` is pushed in the background, and `synced` becomes
+/// `after`. The config goes only after a reload accepted it, and never when empty or
+/// missing (Go ignores those events). An auth write goes as "Sync auth <name>" unless
+/// the file is empty or not a JSON object; a removal goes as "Remove auth <name>". A
+/// file present but unreadable or incomplete is no removal: it stays in `after`.
 // ponytail: Go also skips files whose JSON does not decode into its `Auth` struct or
 // whose weight is invalid; here any JSON object is pushed.
-fn persist_changes(state: &Management, before: &Snapshot, after: &Snapshot, config_accepted: bool) {
+fn persist_changes(state: &Management, synced: &mut AuthHashes, after: &AuthHashes, config_accepted: bool) {
+    // Recorded with or without a store, so the watcher sleeps once it has caught up.
+    let before = std::mem::replace(synced, after.clone());
     let Some(store) = state.store.clone() else {
         return;
     };
     let config = config_accepted && std::fs::metadata(&state.path).is_ok_and(|m| m.len() > 0);
     let mut auth = Vec::new();
-    for (path, hash) in &after.auth {
-        if before.auth.get(path) == Some(hash) {
+    for (path, hash) in after {
+        if before.get(path) == Some(hash) {
             continue;
         }
         let object = std::fs::read(path)
@@ -387,7 +406,7 @@ fn persist_changes(state: &Management, before: &Snapshot, after: &Snapshot, conf
             auth.push(("Sync", path.clone()));
         }
     }
-    for path in before.auth.keys().filter(|p| !after.auth.contains_key(*p)) {
+    for path in before.keys().filter(|p| !after.contains_key(*p)) {
         auth.push(("Remove", path.clone()));
     }
     if !config && auth.is_empty() {

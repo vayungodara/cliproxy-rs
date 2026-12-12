@@ -191,6 +191,53 @@ async fn watcher_reports_changes_to_the_store_and_keeps_its_auth_dir() {
     watcher.abort();
 }
 
+/// A file created after the watcher observed a change but before its reload scanned the
+/// folder is loaded by that reload; it must still reach the store, or a store that
+/// rebuilds its mirror at startup (PGSTORE) loses it on restart.
+#[tokio::test]
+async fn a_file_added_during_a_reload_still_reaches_the_store() {
+    // The watcher logs the change it observed just before it reloads: write b.json
+    // there, on this thread, so the reload's scan sees a file the observation did not.
+    #[derive(Clone)]
+    struct Between(PathBuf);
+    impl std::io::Write for Between {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if String::from_utf8_lossy(buf).contains("auth file changed (CREATE): a.json") {
+                std::fs::write(&self.0, r#"{"type":"claude"}"#)?;
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let f = fixture("between", false);
+    let writer = Between(f.mirror.join("b.json"));
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let mut changes = f.rt.subscribe_config();
+    let watcher = watching::start(&f.state);
+    tokio::time::timeout(Duration::from_secs(5), changes.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    let synced = |name: &str| Call::Auth(format!("Sync auth {name}"), vec![f.mirror.join(name)]);
+    for name in ["a.json", "c.json"] {
+        std::fs::write(f.mirror.join(name), r#"{"type":"claude"}"#).unwrap();
+        f.wait_for(name, |calls| calls.contains(&synced(name))).await;
+        assert!(f.rt.store().get("b.json").is_some(), "the reload loaded b.json");
+    }
+    f.settle().await;
+    watcher.abort();
+    let _ = watcher.await;
+    assert_eq!(f.rt.store().snapshot().len(), 3);
+    assert!(f.calls().contains(&synced("b.json")), "store calls: {:?}", f.calls());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn management_deletes_reach_the_store_and_its_errors_reach_the_client() {
     for fail in [false, true] {
