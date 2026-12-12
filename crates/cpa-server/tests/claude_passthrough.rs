@@ -1110,3 +1110,104 @@ async fn claude_cache_telemetry_lookup_boundaries_and_automatic_targets() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+const MESSAGE_START: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":7}}}\n\n";
+
+/// One streaming turn against an upstream that answers `body` as SSE: the client's
+/// body, its usage record, and the attempt counts as (success, failure).
+async fn claude_turn(name: &str, body: Body) -> (String, serde_json::Value, (u64, u64)) {
+    let body = Arc::new(Mutex::new(Some(body)));
+    let mock = axum::Router::new().fallback(move || {
+        let body = body.lock().unwrap().take().unwrap();
+        async move { ([("content-type", "text/event-stream")], body) }
+    });
+    let upstream_url = serve(mock).await;
+    let dir = auth_dir(name, &[]);
+    let (rt, url) = usage_proxy(&dir, &upstream_url).await;
+    let out = wreq::Client::new()
+        .post(&url)
+        .header("authorization", "Bearer client-key-1")
+        .header("content-type", "application/json")
+        .body(
+            r#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}],"max_tokens":8,"stream":true}"#,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(out.status(), 200);
+    let out = out.text().await.unwrap();
+    let record = usage_records(&rt, 1).await.remove(0);
+    let stats = rt.store().stats();
+    std::fs::remove_dir_all(dir).unwrap();
+    (out, record, (stats.success, stats.failure))
+}
+
+/// Go 4f2e5270: a clean end after partial text is a failure that keeps the usage
+/// seen so far, and the client gets one error event.
+#[tokio::test]
+async fn claude_stream_without_message_stop_fails_once() {
+    let _registry = REGISTRY.lock().await;
+    let delta = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n";
+    let (body, record, stats) = claude_turn("truncated", Body::from(format!("{MESSAGE_START}{delta}"))).await;
+    assert!(
+        body.starts_with(&format!("{MESSAGE_START}{delta}event: error\n")),
+        "{body}"
+    );
+    assert_eq!(body.matches("event: error").count(), 1, "{body}");
+    assert!(body.contains("upstream stream closed before message_stop"), "{body}");
+    assert_eq!(record["tokens"]["input_tokens"], 7);
+    assert_eq!((record["failed"].as_bool(), stats), (Some(true), (0, 1)));
+}
+
+/// An upstream `error` event is forwarded as sent and fails the attempt, with no
+/// second error event and the usage seen so far; a `message_stop` succeeds.
+#[tokio::test]
+async fn claude_stream_error_event_fails_once() {
+    let _registry = REGISTRY.lock().await;
+    let stop = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+    let (body, record, stats) = claude_turn("stopped", Body::from(format!("{MESSAGE_START}{stop}"))).await;
+    assert_eq!(body, format!("{MESSAGE_START}{stop}"));
+    assert_eq!((record["failed"].as_bool(), stats), (Some(false), (1, 0)));
+
+    let error = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n";
+    let (body, record, stats) = claude_turn("overloaded", Body::from(format!("{MESSAGE_START}{error}"))).await;
+    assert_eq!(body, format!("{MESSAGE_START}{error}"));
+    assert_eq!(record["tokens"]["input_tokens"], 7);
+    assert_eq!((record["failed"].as_bool(), stats), (Some(true), (0, 1)));
+}
+
+/// A `data:` line inside a multi-line tool input is part of its event, not a
+/// `message_stop`: the real stop events still reach the client.
+#[tokio::test]
+async fn claude_stream_nested_message_stop_is_not_terminal() {
+    let _registry = REGISTRY.lock().await;
+    let events = concat!(
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"emit\",\"input\":\n",
+        "data: {\"type\":\"message_stop\"}\ndata: }}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    );
+    let (body, record, stats) = claude_turn("nested", Body::from(format!("{MESSAGE_START}{events}"))).await;
+    assert_eq!(body, format!("{MESSAGE_START}{events}"));
+    assert_eq!((record["failed"].as_bool(), stats), (Some(false), (1, 0)));
+}
+
+/// A connection cut after one newline of an event: the generated error starts a new
+/// SSE event instead of joining the last delta's.
+#[tokio::test]
+async fn claude_stream_transport_failure_is_a_separate_event() {
+    use futures_util::StreamExt;
+    let _registry = REGISTRY.lock().await;
+    let sent = format!("{MESSAGE_START}event: content_block_delta\ndata: {{\"type\":\"content_block_delta\"}}\n");
+    let first = Bytes::from(sent.clone());
+    let chunks = futures_util::stream::once(async move { Ok::<_, std::io::Error>(first) }).chain(
+        futures_util::stream::once(async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            Err(std::io::Error::other("mock connection closed"))
+        }),
+    );
+    let (body, record, stats) = claude_turn("cut", Body::from_stream(chunks)).await;
+    assert!(body.starts_with(&format!("{sent}\nevent: error\n")), "{body}");
+    assert_eq!(body.matches("event: error").count(), 1, "{body}");
+    assert_eq!((record["failed"].as_bool(), stats), (Some(true), (0, 1)));
+}

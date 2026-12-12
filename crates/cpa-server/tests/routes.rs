@@ -1015,9 +1015,11 @@ async fn cooling_selection_waits_for_the_next_retry_round() {
 }
 
 /// Go conductor_stream.go: a stream that closes before its first payload is a failed
-/// attempt (`empty_stream`) and fails over.
+/// attempt and fails over. Since 4f2e5270 the Claude executor reports an empty body
+/// as its bootstrap error, 502 `upstream stream closed before message_stop`, which
+/// takes the place of the conductor's `empty_stream`.
 #[tokio::test]
-async fn empty_stream_fails_over_and_reports_empty_stream() {
+async fn empty_stream_fails_over_and_reports_the_missing_message_stop() {
     let empty: Reply = Box::new(|| ([("content-type", "text/event-stream")], "").into_response());
     let (url, script, rt) = scripted_proxy("", &["fake-a", "fake-b"], vec![empty, sse_reply()]).await;
     let body = format!(r#"{{"model":"{MODEL}","stream":true,"max_tokens":5,"messages":[]}}"#);
@@ -1031,10 +1033,10 @@ async fn empty_stream_fails_over_and_reports_empty_stream() {
     let empty: Reply = Box::new(|| ([("content-type", "text/event-stream")], "").into_response());
     let (url, _, _) = scripted_proxy("", &["fake-a"], vec![empty]).await;
     let (status, _, text) = post(&url, "/v1/messages", &body).await;
-    assert_eq!(status, 500);
+    assert_eq!(status, 502);
     assert_eq!(
         text,
-        r#"{"type":"error","error":{"type":"api_error","message":"empty_stream: upstream stream closed before first payload"}}"#
+        r#"{"type":"error","error":{"type":"api_error","message":"upstream stream closed before message_stop"}}"#
     );
 }
 

@@ -195,32 +195,168 @@ async fn handle(
     .await
 }
 
-/// Go `forwardClaudeStream`: once a chunk carried an `error` event, the stream's
-/// terminal error writes nothing more (7f2f17d7).
-#[derive(Default)]
+/// Go `claudeSSEStreamState` (4f2e5270), fed every byte written to the client. It
+/// parses whole SSE events, so an `error` or `message_stop` inside a multi-line JSON
+/// value does not count. After an error event the stream's terminal error writes
+/// nothing more (7f2f17d7); a clean end without `message_stop` or an error event
+/// writes a 502 error; a generated error starts on a fresh event.
 struct ClaudeSse {
     saw_error_event: bool,
+    saw_message_stop: bool,
+    saw_bare_message_json: bool,
+    /// Line feeds at the end of the output so far (CR ignored), capped at 2.
+    trailing_newlines: u8,
+    current_event: String,
+    /// The current event's `data:` payloads, trimmed and joined with LF.
+    event_data: Vec<u8>,
+    has_data: bool,
+    /// The unterminated last line of the output so far.
+    line: Vec<u8>,
+}
+
+impl Default for ClaudeSse {
+    fn default() -> Self {
+        Self {
+            saw_error_event: false,
+            saw_message_stop: false,
+            saw_bare_message_json: false,
+            trailing_newlines: 2,
+            current_event: String::new(),
+            event_data: Vec::new(),
+            has_data: false,
+            line: Vec::new(),
+        }
+    }
+}
+
+impl ClaudeSse {
+    fn observe_chunk(&mut self, chunk: &[u8]) {
+        for b in chunk {
+            match b {
+                b'\r' => {}
+                b'\n' => self.trailing_newlines = (self.trailing_newlines + 1).min(2),
+                _ => self.trailing_newlines = 0,
+            }
+        }
+        let mut rest = chunk;
+        while let Some(pos) = rest.iter().position(|b| *b == b'\n') {
+            if self.line.is_empty() {
+                self.observe_line(&rest[..pos]);
+            } else {
+                let mut line = std::mem::take(&mut self.line);
+                line.extend_from_slice(&rest[..pos]);
+                self.observe_line(&line);
+            }
+            rest = &rest[pos + 1..];
+        }
+        self.line.extend_from_slice(rest);
+    }
+
+    /// `FlushPendingLine`.
+    fn flush_pending_line(&mut self) {
+        if !self.line.is_empty() {
+            let line = std::mem::take(&mut self.line);
+            self.observe_line(&line);
+        }
+        self.flush_event_data();
+    }
+
+    fn flush_event_data(&mut self) {
+        if !self.has_data {
+            return;
+        }
+        let data = std::mem::take(&mut self.event_data);
+        self.has_data = false;
+        let joined = data.trim_ascii();
+        if !joined.is_empty() && cpa_common::json::valid(joined) {
+            self.observe_payload(joined, true);
+        }
+    }
+
+    fn observe_line(&mut self, line: &[u8]) {
+        let trimmed = line.trim_ascii();
+        if trimmed.is_empty() {
+            self.flush_event_data();
+            self.current_event.clear();
+        } else if let Some(name) = trimmed.strip_prefix(b"event:") {
+            self.current_event = String::from_utf8_lossy(name.trim_ascii()).into_owned();
+        } else if let Some(payload) = trimmed.strip_prefix(b"data:") {
+            let payload = payload.trim_ascii();
+            if !payload.is_empty() {
+                if self.has_data {
+                    self.event_data.push(b'\n');
+                }
+                self.event_data.extend_from_slice(payload);
+                self.has_data = true;
+            }
+        } else if trimmed.starts_with(b"{") && cpa_common::json::valid(trimmed) {
+            self.observe_payload(trimmed, false);
+        }
+    }
+
+    fn observe_payload(&mut self, payload: &[u8], has_data_prefix: bool) {
+        let root = cpa_common::json::parse(payload);
+        match &*root.get("type").str() {
+            "message_stop" => self.saw_message_stop = true,
+            "error" => self.saw_error_event = true,
+            "message" => {
+                if !has_data_prefix && !root.get("stop_reason").str().trim().is_empty() {
+                    self.saw_message_stop = true;
+                    self.saw_bare_message_json = true;
+                }
+            }
+            _ => {
+                if has_data_prefix && self.current_event == "error" && root.get("error").exists() {
+                    self.saw_error_event = true;
+                }
+            }
+        }
+    }
+
+    /// `ensureSSEEventBoundary`: end the open event before anything generated.
+    fn boundary(&mut self) -> Option<Bytes> {
+        if self.saw_bare_message_json {
+            return None;
+        }
+        let pad = match self.trailing_newlines {
+            0 => Some(Bytes::from_static(b"\n\n")),
+            1 => Some(Bytes::from_static(b"\n")),
+            _ => None,
+        };
+        self.trailing_newlines = 2;
+        pad
+    }
+
+    /// `WriteTerminalError`.
+    fn terminal(&mut self, status: u16, text: &str) -> Vec<Bytes> {
+        self.flush_pending_line();
+        let mut out: Vec<Bytes> = self.boundary().into_iter().collect();
+        if !self.saw_error_event {
+            let body = errors::claude_body(status, text);
+            out.push(Bytes::from(format!("event: error\ndata: {body}\n\n")));
+        }
+        out
+    }
 }
 
 impl Writer for ClaudeSse {
     fn chunk(&mut self, event: Bytes) -> Vec<Bytes> {
-        if event.windows(13).any(|w| w == b"event: error\n") || event.windows(14).any(|w| w == b"event: error\r\n") {
-            self.saw_error_event = true;
-        }
+        self.observe_chunk(&event);
         vec![event]
     }
 
     fn error(&mut self, error: &ExecError) -> Vec<Bytes> {
-        if self.saw_error_event {
-            return Vec::new();
-        }
         let status = crate::classify::response_status(error);
-        let body = errors::claude_body(status, &crate::classify::error_text(error));
-        vec![Bytes::from(format!("event: error\ndata: {body}\n\n"))]
+        self.terminal(status, &crate::classify::error_text(error))
     }
 
+    /// `CloseError`, then `WriteDone`.
     fn end(&mut self) -> Vec<Bytes> {
-        Vec::new()
+        self.flush_pending_line();
+        if !self.saw_message_stop && !self.saw_error_event {
+            return self.terminal(502, "upstream stream closed before message_stop");
+        }
+        self.boundary().into_iter().collect()
     }
 }
 
