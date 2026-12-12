@@ -29,7 +29,7 @@ body {
   background: var(--paper);
   color: var(--ink);
   font: 550 64px/1 Host, sans-serif;
-  letter-spacing: -.04em;
+  letter-spacing: -.023em;
   white-space: nowrap;
 }
 .mono, code, pre, .caption, #address, .peer, #status span {
@@ -51,7 +51,7 @@ body {
   top: 80px;
   font-size: 148px;
   font-weight: 570;
-  letter-spacing: -.052em;
+  letter-spacing: -.028em;
 }
 .headline > div, .peer > div, .protocol > div, #status > div {
   position: absolute;
@@ -135,11 +135,10 @@ body {
 .clients, .providers {
   position: absolute;
   font-size: 68px;
-  letter-spacing: -.045em;
 }
 .clients { right: 1412px; top: 354px; line-height: 212px; text-align: right }
 .providers { left: 1412px; top: 270px; line-height: 148px }
-#endpoint { position: absolute; top: 718px; width: 100%; text-align: center; font-size: 69px; letter-spacing: -.045em; font-weight: 620 }
+#endpoint { position: absolute; top: 718px; width: 100%; text-align: center; font-size: 69px; font-weight: 620 }
 #endpoint code { display: block; font-size: 40px; margin-top: 28px; color: #58544c; letter-spacing: -.02em }
 
 /* In and out are two halves of a single frame. */
@@ -150,7 +149,7 @@ body {
 .peer { font-size: 52px; letter-spacing: -.03em }
 #incoming .peer { top: 89px; color: var(--gold) }
 #outgoing .peer { bottom: 89px }
-.protocol { font-size: 188px; letter-spacing: -.055em; font-weight: 575 }
+.protocol { font-size: 180px; letter-spacing: -.028em; font-weight: 575 }
 #incoming .protocol { top: 173px }
 #outgoing .protocol { bottom: 177px }
 #direction {
@@ -167,10 +166,10 @@ body {
 }
 #direction path { fill: none; stroke: currentColor; stroke-width: 10; stroke-linecap: round; stroke-linejoin: round }
 
-#bench, #brand { background: var(--paper) }
+#bench { background: var(--paper) }
 #bench .headline { top: 52px; font-size: 142px }
 #edit { top: 284px; left: 296px; width: 1328px; height: 596px }
-.source { position: absolute; left: 106px; top: 141px; font-size: 74px; line-height: 116px }
+.source { position: absolute; left: 106px; top: 141px; font-size: 74px; line-height: 116px; transform-origin: 599px 174px }
 .source span { color: #bbb5a9 }
 #op {
   position: relative;
@@ -191,6 +190,12 @@ body {
   border-radius: 1px;
 }
 #op b { transform: rotate(90deg) }
+#op em {
+  position: absolute;
+  inset: -8px -23px;
+  border: 3px solid currentColor;
+  border-radius: 50%;
+}
 #run {
   position: absolute;
   bottom: 0;
@@ -209,14 +214,14 @@ body {
 #ok path { fill: none; stroke: var(--ink); stroke-width: 6; stroke-linecap: round; stroke-linejoin: round }
 #context { top: 953px }
 
-#counter { background: var(--ink); color: var(--cream) }
+#counter { color: var(--cream) }
 #counter .headline { top: 65px; font-size: 138px }
 #matrix {
   position: absolute;
   top: 290px;
-  left: -65px;
+  left: 35px;
   display: grid;
-  grid-template-columns: repeat(41, 50px);
+  grid-template-columns: repeat(37, 50px);
   grid-auto-rows: 50px;
   place-items: center;
 }
@@ -242,7 +247,8 @@ body {
   letter-spacing: -.02em;
 }
 aside { width: 356px; padding: 44px; border-right: 2px solid #d3cfc7; color: #5b5850 }
-aside strong { display: flex; align-items: center; gap: 16px; font-size: 37px; font-weight: 625; color: var(--ink); margin-bottom: 39px; letter-spacing: -.045em }
+aside strong { display: flex; align-items: center; gap: 16px; font-size: 37px; font-weight: 625; color: var(--ink); margin-bottom: 39px }
+aside strong::before { content: ''; width: 48px; height: 48px; background: url(assets/mark.svg) center / contain no-repeat }
 aside div, #address { display: flex; align-items: center; gap: 22px; height: 61px }
 aside div::before, #address::before {
   content: '';
@@ -257,17 +263,18 @@ aside div.active { font-weight: 600; color: var(--ink) }
 aside div.active::before { background: var(--gold) }
 aside div:nth-last-child(2) { margin-top: 26px }
 #setup { position: relative; width: 1186px; padding: 45px 54px }
-#address { position: absolute; right: 56px; color: #5b5850; font-size: 24px; gap: 14px; height: 52px }
+#address { position: absolute; right: 56px; color: #5b5850; font-size: 28px; gap: 14px; height: 52px }
 #address::before { background: #2e9150 }
-h2 { font-size: 48px; font-weight: 590; letter-spacing: -.036em; margin-bottom: 40px }
+h2 { font-size: 48px; font-weight: 590; letter-spacing: -.025em; margin-bottom: 40px }
 #tabs, pre {
   background: #dddad3;
   box-shadow: inset 0 2px 4px #1c1b1925;
 }
-#tabs { display: flex; align-items: center; padding: 5px; border-radius: 50px; font-size: 27px; color: #5b5850; margin-bottom: 31px }
-#tabs span { border-radius: 42px; padding: 14px 23px }
+#tabs { display: flex; align-items: center; padding: 5px; border-radius: 50px; color: #5b5850; margin-bottom: 31px }
+#tabs span { border-radius: 42px; padding: 14px 21px }
 #tabs span:nth-child(2) { background: #f4f3ef; color: var(--ink); font-weight: 570; box-shadow: 0 3px 6px #211f1c12 }
-pre { border-radius: 18px; font-size: 32px; line-height: 43px; padding: 24px 38px; letter-spacing: -.018em }
+pre { position: relative; border-radius: 18px; font-size: 42px; line-height: 56px; padding: 28px 38px; letter-spacing: -.018em }
+pre::after { content: ''; position: absolute; top: 14px; right: 10px; width: 8px; height: 70%; background: #bcb9b1; border-radius: 5px }
 #copy {
   display: flex;
   align-items: center;
@@ -311,10 +318,12 @@ pre { border-radius: 18px; font-size: 32px; line-height: 43px; padding: 24px 38p
   overflow: hidden;
   font-size: 390px;
   line-height: 1.12;
-  letter-spacing: -.065em;
+  letter-spacing: -.035em;
   font-weight: 595;
 }
-#units { font-size: 217px; letter-spacing: -.055em; margin-left: 65px }
+#figures { display: grid; text-align: center }
+#figures div { grid-area: 1 / 1 }
+#units { font-size: 217px; letter-spacing: -.03em; margin-left: 65px }
 #platform { top: 869px; font-size: 43px; color: var(--ink) }
 #lockup {
   position: absolute;
@@ -327,7 +336,7 @@ pre { border-radius: 18px; font-size: 32px; line-height: 43px; padding: 24px 38p
   gap: 56px;
   font-size: 191px;
   font-weight: 625;
-  letter-spacing: -.055em;
+  letter-spacing: -.02em;
 }
 #install {
   position: absolute;
@@ -336,8 +345,7 @@ pre { border-radius: 18px; font-size: 32px; line-height: 43px; padding: 24px 38p
   align-items: center;
   width: 100%;
   top: 695px;
-  font-size: 50px;
-  letter-spacing: -.025em;
+  font-size: 52px;
 }
 #install span { color: #736e64 }
 #install i { width: 26px; height: 53px; margin-left: 11px; background: var(--gold) }

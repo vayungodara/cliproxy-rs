@@ -3,10 +3,10 @@ const all = gsap.utils.toArray;
 
 // Each line of type sits behind its own one-line mask.
 function rise(line, at) {
-  tl.from(line, { yPercent: 105 }, at);
+  tl.from(line, { yPercent: 105, autoAlpha: 0 }, at);
 }
 function replace([a, b], at) {
-  tl.to(a, { yPercent: -105, duration: 0.35, ease: 'power3.in' }, at);
+  tl.to(a, { yPercent: -105, autoAlpha: 0, duration: 0.35, ease: 'power3.in' }, at);
   rise(b, at + 0.23);
 }
 
@@ -47,12 +47,13 @@ for (let i = 0; i < 9; i++) {
   dot.style.left = `${41.25 + (i % 3) * 49.5}px`;
   dot.style.top = `${41.25 + Math.floor(i / 3) * 49.5}px`;
 }
-tl.to('#switch', { yPercent: -105, duration: 0.39, ease: 'power3.in' }, 4.47)
+tl.to('#switch', { yPercent: -105, autoAlpha: 0, duration: 0.39, ease: 'power3.in' }, 4.47)
   .to('#command, #terminal .bar', { opacity: 0, duration: 0.21 }, 4.62)
   .to('#terminal', { x: 546, y: -20, width: 220, height: 220, borderRadius: 55, duration: 0.83, ease: 'expo.inOut' }, 4.6)
   .to('#caret', { x: -412.75, y: -92.75, borderRadius: 25, width: 49.5, height: 49.5, duration: 0.83, ease: 'expo.inOut' }, 4.6)
   .from('#grille i', { scale: 0, stagger: 0.026, ease: 'back.out(1.8)', duration: 0.37 }, 5.1);
-rise('#local div', 5.23);
+rise('#local div:first-child', 5.23);
+replace(all('#local div'), 7.54);
 tl.from('#endpoint', { y: 48, opacity: 0 }, 5.53)
   .from('#endpoint code', { y: 20, opacity: 0 }, 5.69)
   .from('.clients div', { opacity: 0, x: 56, stagger: 0.12 }, 5.86)
@@ -75,7 +76,7 @@ routes.forEach((path, i) => {
   const pulse = path.cloneNode();
   pulse.removeAttribute('id');
   path.parentElement.append(pulse);
-  gsap.set(pulse, { strokeDasharray: `0.01 ${2 * length}`, stroke: '#f2c230', strokeWidth: 0 });
+  gsap.set(pulse, { strokeDasharray: `0.01 ${2 * length}`, strokeDashoffset: 0, stroke: '#f2c230', strokeWidth: 0 });
   tl.to(path, { stroke: '#292722', duration: 0.17 }, start - 0.09)
     .to(pulse, { strokeWidth: 42, duration: 0.13 }, start - 0.05)
     .to(pulse, { strokeDashoffset: -length, duration: 0.59, ease: 'power1.inOut' }, start)
@@ -87,37 +88,42 @@ for (const at of [7.13, 8.7]) {
 }
 tl.set('#terminal', { overflow: 'visible' }, 9.71)
   .to('#desk', { scale: 4.7, duration: 0.88, ease: 'expo.in' }, 9.71)
+  .to('#map', { opacity: 0, duration: 0.32, ease: 'power2.in' }, 9.99)
   .to('#caret', { scale: 10.5, duration: 0.32, ease: 'power3.in' }, 10.26);
 
 // Transmission changes format, with the two corresponding CLI/provider pairs.
-tl.from('#incoming', { yPercent: -100, ease: 'power4.out' }, 10.61)
-  .from('#direction', { scale: 0, duration: 0.44, ease: 'back.out(1.7)' }, 10.82);
-rise('#incoming .peer div:first-child', 10.72);
-rise('#incoming .protocol div:first-child', 10.78);
-rise('#outgoing .protocol div', 10.97);
-rise('#outgoing .peer div:first-child', 11.08);
-replace(all('#incoming .peer div'), 12.34);
-replace(all('#incoming .protocol div'), 12.41);
-replace(all('#outgoing .peer div'), 12.62);
-for (const at of [10.94, 12.73]) {
-  tl.fromTo('#direction svg', { y: -147 }, { y: 0, duration: 0.38, immediateRender: false }, at);
-}
-tl.to('#direction svg', { y: 147, ease: 'power2.in', duration: 0.23 }, 12.5);
+tl.from('#incoming', { yPercent: -100, ease: 'power4.out' }, 10.6)
+  .from('#direction', { scale: 0, duration: 0.44, ease: 'back.out(1.7)' }, 10.79)
+  .from('#direction svg', { y: -147, duration: 0.38 }, 10.89)
+  .to('#direction svg', { y: 147, ease: 'power2.in', duration: 0.23 }, 13.02)
+  .fromTo('#direction svg', { y: -147 }, { y: 0, immediateRender: false, duration: 0.38 }, 13.25);
+rise('#incoming .peer div:first-child', 10.69);
+rise('#incoming .protocol div:first-child', 10.74);
+rise('#outgoing .protocol div', 10.87);
+rise('#outgoing .peer div:first-child', 10.98);
+replace(all('#incoming .peer div'), 12.94);
+replace(all('#incoming .protocol div'), 12.99);
+replace(all('#outgoing .peer div'), 13.1);
 
 // Re-stage the calc.py edit and check from the recorded Codex / DeepSeek run.
-tl.from('#bench', { yPercent: 100, duration: 0.69, ease: 'power4.inOut' }, 14.56)
-  .from('#edit', { y: 310, scale: 0.9, duration: 0.74 }, 14.92)
-  .from('#context', { opacity: 0, y: 30 }, 15.24)
-  .from('#op b', { scaleX: 0, ease: 'back.out(2)', duration: 0.39 }, 16.67)
-  .to('#op', { scale: 1.6, duration: 0.22, ease: 'power2.in' }, 16.41)
-  .to('#op', { color: '#70d28f', scale: 1, duration: 0.52 }, 16.65)
-  .from('#run', { yPercent: 102, ease: 'power3.inOut' }, 17.01)
-  .from('#test', { clipPath: 'inset(0 100% 0 0)', ease: 'steps(14)', duration: 0.56 }, 17.43)
-  .from('#result', { opacity: 0, x: -20, duration: 0.27 }, 18.21)
-  .from('#ok', { scale: 0, duration: 0.37, ease: 'back.out(1.8)' }, 18.21)
-  .to('#edit > *', { opacity: 0, duration: 0.25 }, 19.91)
-  .to('#edit', { scale: 2.15, y: -42, duration: 0.63, ease: 'power3.inOut' }, 19.77);
-rise('#bench .headline div', 14.86);
+tl.to('#api > *', { y: -1080, duration: 0.76, ease: 'power3.inOut' }, 15.51)
+  .from('#bench', { yPercent: 100, duration: 0.76, ease: 'power3.inOut' }, 15.51)
+  .from('#edit', { y: 240, scale: 0.92, duration: 0.73 }, 15.84)
+  .from('#context', { opacity: 0, y: 30 }, 16.04)
+  .to('.source', { scale: 1.1, duration: 0.44, ease: 'sine.inOut', repeat: 1, yoyo: true, repeatDelay: 0.28 }, 16.88)
+  .from('#op em', { opacity: 0, scale: 1.55, duration: 0.4 }, 16.99)
+  .to('#op em', { opacity: 0, scale: 1.42, duration: 0.32 }, 17.49)
+  .from('#op b', { scaleX: 0, ease: 'back.out(2)', duration: 0.39 }, 17.45)
+  .to('#op', { scale: 1.24, duration: 0.22, ease: 'power2.in' }, 17.23)
+  .to('#op', { color: '#70d28f', scale: 1, duration: 0.52 }, 17.45)
+  .from('#run', { yPercent: 102, ease: 'power3.inOut' }, 17.88)
+  .from('#test', { clipPath: 'inset(0 100% 0 0)', ease: 'steps(14)', duration: 0.56 }, 18.26)
+  .from('#result', { opacity: 0, x: -20, duration: 0.27 }, 19.05)
+  .from('#ok', { scale: 0, duration: 0.37, ease: 'back.out(1.8)' }, 19.05)
+  .to('#bench .headline, #context', { autoAlpha: 0, duration: 0.19 }, 20.75)
+  .to('#edit > *', { opacity: 0, duration: 0.31, ease: 'sine.inOut' }, 20.81)
+  .to('#edit', { scale: 2.13, y: -42, duration: 0.66, ease: 'power3.inOut' }, 20.64);
+rise('#bench .headline div', 15.8);
 
 // One request to alias demo, as recorded in docs/demo: 429 on A, then 200 on B.
 const glyphs = {
@@ -131,55 +137,63 @@ for (let row = 0; row < 9; row++) {
   const digits = (status) => status.map((n) => glyphs[n][row - 1]).join('00');
   const a = digits([4, 2, 9]);
   const b = digits([2, 0, 0]);
-  for (let x = 0; x < 41; x++) {
+  for (let x = 0; x < 37; x++) {
     const lamp = matrix.appendChild(document.createElement('i'));
-    const col = x - 11;
+    const col = x - 9;
     const red = a[col] === '1';
     const green = b[col] === '1';
-    if (red) tl.to(lamp, { backgroundColor: '#ff7955', duration: 0.12 }, 20.84 + col * 0.014 + row * 0.013);
+    if (red) tl.to(lamp, { backgroundColor: '#ff7955', duration: 0.12 }, 21.45 + col * 0.014 + row * 0.013);
     if (red || green) {
-      const flip = 22.97 + col * 0.024 + row * 0.021;
+      // Turn all three digits by row so the wipe never reads as an intermediate status.
+      const flip = 23.68 + (col % 7) * 0.018 + row * 0.06;
       tl.to(lamp, { scaleY: 0, duration: 0.11, ease: 'power1.in' }, flip)
         .set(lamp, { backgroundColor: green ? '#70d28f' : '#2c2a26' }, flip + 0.11)
         .to(lamp, { scaleY: 1, duration: 0.16 }, flip + 0.11);
     }
   }
 }
-rise('#retry .headline div', 20.51);
-rise('#status div:first-child', 20.99);
-replace(all('#status div'), 23.07);
-tl.from('#matrix', { opacity: 0, scale: 1.48, duration: 0.64 }, 20.46)
-  .from('#alias', { opacity: 0, y: 24 }, 21.16)
-  .to('#counter > *', { opacity: 0, y: -75, duration: 0.34, ease: 'power2.in' }, 25.72);
+rise('#retry .headline div', 21.17);
+rise('#status div:first-child', 21.55);
+replace(all('#status div'), 23.84);
+tl.set('#counter', { backgroundColor: '#1a1917' }, 21.26)
+  .from('#matrix', { opacity: 0, scale: 1.33, duration: 0.64 }, 21.01)
+  .from('#alias', { opacity: 0, y: 24 }, 21.69)
+  .to('#counter > *', { opacity: 0, y: -160, duration: 0.45, ease: 'power2.in' }, 26.39);
 
 // Travel from the selected Codex CLI tab to the dashboard's real copy action.
-tl.set('#dashboard', { backgroundColor: '#1a1917' }, 26.08)
-  .from('#app', { y: 890, duration: 0.87, ease: 'power4.out' }, 26.08)
-  .from('#mouse', { opacity: 0, duration: 0.21 }, 27.08)
-  .fromTo('#mouse', { x: 407, y: -571 }, { x: 0, y: 0, duration: 1.26, ease: 'power2.inOut' }, 27.05)
-  .to('#mouse', { scale: 0.84, duration: 0.11, repeat: 1, yoyo: true }, 28.49)
-  .to('#copy', { scale: 0.94, backgroundColor: '#e8b71c', duration: 0.11, repeat: 1, yoyo: true }, 28.49)
-  .from('#toast', { opacity: 0, y: 16, duration: 0.27 }, 28.63)
-  .to('#mouse', { x: 134, y: 100, opacity: 0, duration: 0.55 }, 29.13);
-rise('#dashboard .headline div', 26.06);
+tl.set('#dashboard', { backgroundColor: '#1a1917' }, 26.86)
+  .from('#app', { y: 890, duration: 0.9, ease: 'power3.out' }, 26.64)
+  .from('#mouse', { opacity: 0, duration: 0.21 }, 27.76)
+  .from('#mouse', { x: 207, duration: 1.28, ease: 'power3.inOut' }, 27.92)
+  .from('#mouse', { y: -513, duration: 1.4, ease: 'power2.inOut' }, 27.96)
+  .to('#mouse', { scale: 0.84, duration: 0.11, repeat: 1, yoyo: true }, 29.49)
+  .to('#copy', { scale: 0.94, backgroundColor: '#e8b71c', duration: 0.11, repeat: 1, yoyo: true }, 29.49)
+  .from('#toast', { opacity: 0, y: 16, duration: 0.27 }, 29.63)
+  .to('#mouse', { x: 134, y: 100, opacity: 0, duration: 0.55 }, 30.13);
+rise('#dashboard .headline div', 26.75);
 
-// Expand the Copy key into the size of the Linux release, then iris down to the mark.
-tl.fromTo('#package', { clipPath: 'circle(0px at 690px 932px)' }, { clipPath: 'circle(1600px at 690px 932px)', duration: 0.76, ease: 'power3.inOut' }, 31.16)
-  .from('#size span', { y: 474, stagger: 0.079, duration: 0.73, ease: 'expo.out' }, 31.85)
-  .from('#platform', { y: 28, opacity: 0 }, 32.29)
-  .to('#package > *', { opacity: 0, scale: 0.85, duration: 0.31, ease: 'power2.in' }, 35.24)
-  .fromTo('#package', { clipPath: 'circle(1140px at 960px 540px)' }, { clipPath: 'circle(0px at 960px 540px)', immediateRender: false, duration: 0.76, ease: 'expo.inOut' }, 35.35);
-rise('#package .headline div', 31.7);
-tl.set('#brand', { backgroundColor: 'transparent' }, 0)
-  .from('#mark', { scale: 0, rotation: -90, duration: 0.61, ease: 'back.out(1.25)' }, 35.83)
-  .from('#mark', { x: 478, duration: 0.82, ease: 'expo.inOut' }, 36.33)
-  .from('#lockup', { y: 75, duration: 0.84, ease: 'power3.inOut' }, 36.33)
-  .from('#name', { clipPath: 'inset(0 100% 0 0)', x: 185, duration: 0.87, ease: 'expo.inOut' }, 36.52)
-  .from('#install', { opacity: 0, y: 42, duration: 0.57 }, 37.18);
-for (const at of [37.98, 38.91, 39.84]) {
+// Keep the version and platform fixed as the release binary rolls to its archive size.
+tl.fromTo('#package', { clipPath: 'circle(0px at 690px 932px)' }, { clipPath: 'circle(1600px at 690px 932px)', duration: 0.76, ease: 'power3.inOut' }, 30.93)
+  .from('#units', { yPercent: 165, duration: 0.53 }, 31.73)
+  .from('#platform', { y: 28, opacity: 0 }, 31.86)
+  .to('#package > *', { opacity: 0, scale: 0.85, duration: 0.34, ease: 'power2.in' }, 36.15)
+  .fromTo('#package', { clipPath: 'circle(1140px at 960px 540px)' }, { clipPath: 'circle(0px at 960px 540px)', immediateRender: false, duration: 0.76, ease: 'expo.inOut' }, 36.29);
+rise('#package .headline div:first-child', 31.34);
+rise('#figures div:first-child', 31.54);
+replace(all('#package .headline div'), 33.64);
+replace(all('#figures div'), 33.64);
+
+tl.from('#mark', { scale: 0, rotation: -90, duration: 0.61, ease: 'back.out(1.25)' }, 36.75)
+  .from('#mark', { x: 478, duration: 0.82, ease: 'expo.inOut' }, 37.31)
+  .from('#lockup', { y: 75, duration: 0.84, ease: 'power3.inOut' }, 37.31)
+  .from('#name', { clipPath: 'inset(0 100% 0 0)', x: 185, duration: 0.87, ease: 'expo.inOut' }, 37.5)
+  .from('#install', { opacity: 0, duration: 0.24 }, 38.08)
+  .from('#install div', { clipPath: 'inset(0 100% 0 0)', duration: 0.88, ease: 'steps(22)' }, 38.24)
+  .from('#install i', { x: -22 * 52 * 0.6, duration: 0.88, ease: 'steps(22)' }, 38.24);
+for (const at of [39.48, 40.48, 41.48]) {
   tl.to('#install i', { opacity: 0, duration: 0.08, repeat: 1, yoyo: true, repeatDelay: 0.32 }, at);
 }
-tl.set('#brand', { opacity: 1 }, 40.5);
+tl.set('#brand', { opacity: 1 }, 42);
 window.__timelines = window.__timelines || {};
 window.__timelines.main = tl;
 tl.seek(0);
