@@ -438,13 +438,16 @@ struct LocalInterrupt {
     ready: Notify,
 }
 
+/// Distinct response IDs held for a turn before its `response.created`.
+const EARLY_INTERRUPTS: usize = 4;
+
 #[derive(Default)]
 struct LocalState {
     phase: LocalPhase,
-    /// The first interrupt that arrived before the turn's `response.created`; its ID
-    /// is compared once that ID is known.
-    deferred: Option<String>,
-    /// The first interrupt naming the in-flight response, for the turn to take.
+    /// The distinct IDs that interrupts named before the turn's `response.created`,
+    /// compared once its ID is known.
+    early: Vec<Vec<u8>>,
+    /// The in-flight response's ID, once an interrupt named it.
     taken: Option<String>,
 }
 
@@ -455,10 +458,20 @@ enum LocalPhase {
     Idle,
     /// A turn is forwarding before its `response.created`.
     Starting,
-    /// The turn is streaming this response.
+    /// The turn is streaming the response with this ID (empty when it had none).
     Live(String),
     /// The turn's response ended; the stream is draining.
     Finished,
+}
+
+/// What became of an interrupt handed to the turn in flight.
+enum Delivery {
+    /// No turn is forwarding.
+    NoTurn,
+    /// Taken, held until `response.created`, or ignored as naming another response.
+    Accepted,
+    /// [`EARLY_INTERRUPTS`] other IDs are already held before `response.created`.
+    Full,
 }
 
 impl LocalInterrupt {
@@ -472,50 +485,53 @@ impl LocalInterrupt {
         LocalTurn(self)
     }
 
-    /// The turn sent `response.created` for `id`; a deferred interrupt naming it is
-    /// taken now. Called before the event reaches the client, so the client cannot
-    /// name `id` before it is recorded.
-    fn created(&self, id: &str) {
+    /// The turn is about to send `response.created` for `id`. Returns `id` when an
+    /// interrupt held before it named `id`: the turn ends right after sending the event,
+    /// before any other payload. Called before the event reaches the client, so the
+    /// client cannot name `id` before it is recorded.
+    fn created(&self, id: String) -> Option<String> {
         let mut state = self.state();
-        state.phase = LocalPhase::Live(id.to_owned());
+        let named = state.early.iter().any(|early| *early == id.as_bytes());
+        state.early = Vec::new();
         // An interrupt taken for an earlier response in this stream does not carry over.
-        state.taken = state.deferred.take().filter(|p| field(p, "response_id") == id);
-        if state.taken.is_some() {
-            self.ready.notify_one();
-        }
+        state.taken = None;
+        state.phase = LocalPhase::Live(id.clone());
+        named.then_some(id)
     }
 
-    /// The turn sent its response's terminal event: later interrupts are late.
+    /// The turn is about to send its response's terminal event: later interrupts, and
+    /// one it has not taken yet, are late.
     fn finished(&self) {
         let mut state = self.state();
         state.phase = LocalPhase::Finished;
-        state.deferred = None;
+        state.early = Vec::new();
         state.taken = None;
     }
 
-    /// Whether a turn is forwarding. An interrupt for any other response is ignored.
-    fn deliver(&self, payload: &str) -> bool {
+    /// Hands over an interrupt naming the response `id` (decoded, compared exactly).
+    fn deliver(&self, id: &[u8]) -> Delivery {
         let mut state = self.state();
         let state = &mut *state;
         match &state.phase {
-            LocalPhase::Idle => return false,
-            LocalPhase::Starting => {
-                state.deferred.get_or_insert_with(|| payload.to_owned());
-            }
-            LocalPhase::Live(id) if *id == field(payload, "response_id") && state.taken.is_none() => {
-                state.taken = Some(payload.to_owned());
+            LocalPhase::Idle => return Delivery::NoTurn,
+            LocalPhase::Starting if state.early.iter().any(|early| early == id) => {}
+            LocalPhase::Starting if state.early.len() == EARLY_INTERRUPTS => return Delivery::Full,
+            LocalPhase::Starting => state.early.push(id.to_vec()),
+            LocalPhase::Live(live) if live.as_bytes() == id && state.taken.is_none() => {
+                state.taken = Some(live.clone());
                 self.ready.notify_one();
             }
             LocalPhase::Live(_) | LocalPhase::Finished => {}
         }
-        true
+        Delivery::Accepted
     }
 
+    /// The ID of the in-flight response, once an interrupt named it.
     async fn next(&self) -> String {
         loop {
             let ready = self.ready.notified();
-            if let Some(payload) = self.state().taken.take() {
-                return payload;
+            if let Some(id) = self.state().taken.take() {
+                return id;
             }
             ready.await;
         }
@@ -557,13 +573,24 @@ impl Control {
         }
         self.diagnostic(frame, "");
         let outcome = match self.forward(frame).await {
-            Ok(()) => "handled",
-            Err(InterruptError::NoActive) if self.local.deliver(&String::from_utf8_lossy(frame)) => "local_http",
-            Err(error) => {
+            Ok(()) => Ok("handled"),
+            // `forward` already refused a `response_id` that is not a non-blank string.
+            Err(error @ InterruptError::NoActive) => {
+                match self.local.deliver(&cpa_common::json::get(frame, "response_id").bytes()) {
+                    Delivery::Accepted => Ok("local_http"),
+                    Delivery::Full => Err("too many response.interrupt frames before response.created".to_owned()),
+                    Delivery::NoTurn => Err(error.to_string()),
+                }
+            }
+            Err(error) => Err(error.to_string()),
+        };
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(message) => {
                 self.diagnostic(frame, "rejected");
                 // Only the sanitized outcome is logged: transport errors may carry
                 // credentials or URLs. The error event is not a timeline part.
-                let event = error_payload(400, &error.to_string(), None);
+                let event = error_payload(400, &message, None);
                 let sent = self.writer.lock().await.send(Message::Text(event.into())).await;
                 return Some(sent.map_err(|e| e.to_string()));
             }
@@ -1248,7 +1275,7 @@ impl Connection {
             let item = tokio::select! {
                 biased;
                 // Dropping the stream cancels the upstream request.
-                payload = self.local.next() => return interrupted(socket, &payload, &turn).await,
+                id = self.local.next() => return interrupted(socket, id, &turn).await,
                 item = stream.next() => item,
                 () = sleep_until(deadline) => {
                     if let Err(error) = socket.send(Message::Ping(Bytes::new())).await {
@@ -1297,11 +1324,15 @@ impl Connection {
             deadline = keepalive.map(|k| tokio::time::Instant::now() + k);
             for mut payload in payloads_from_chunk(&chunk) {
                 let kind = gjson::get(&payload, "type").str().to_owned();
+                // Set when an interrupt held before this `response.created` names it.
+                let mut early_interrupt = None;
                 if kind == "response.created" {
                     response_started = true;
                     completed = false;
                     turn.reset();
-                    self.local.created(&field(&payload, "response.id"));
+                    let id = gjson::get(&payload, "response.id");
+                    let id = if id.kind() == gjson::Kind::String { id.str() } else { "" };
+                    early_interrupt = self.local.created(id.to_owned());
                 }
                 turn.collect(&payload);
                 let completion = kind == "response.completed" || kind == "response.done";
@@ -1342,10 +1373,17 @@ impl Connection {
                     completed = true;
                     completed_output = turn.completed_output(&payload);
                     completed_id = field(&payload, "response.id");
+                }
+                if completion || kind == "response.incomplete" || kind == "response.failed" {
                     self.local.finished();
                 }
                 if !send_text(socket, payload).await {
                     return Forwarded::End;
+                }
+                // Before the next payload, which may be this response's terminal event in
+                // the same chunk.
+                if let Some(id) = early_interrupt {
+                    return interrupted(socket, id, &turn).await;
                 }
             }
         }
@@ -1354,9 +1392,9 @@ impl Connection {
 
 /// `completeResponsesWebsocketLocalInterrupt`: ends the turn in flight with an
 /// interrupted `response.incomplete` carrying the output collected so far. The turn
-/// completes with that output, so the transcript records it.
-async fn interrupted(socket: &mut Sink, payload: &str, turn: &Turn) -> Forwarded {
-    let id = field(payload, "response_id");
+/// completes with that output, so the transcript records it. `id` is the in-flight
+/// response's, as its `response.created` gave it.
+async fn interrupted(socket: &mut Sink, id: String, turn: &Turn) -> Forwarded {
     let output = turn.completed_output(r#"{"response":{"output":[]}}"#);
     let incomplete = r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"interrupted"}}}"#;
     let incomplete = set_raw(&set_str(incomplete, "response.id", &id), "response.output", &output);
