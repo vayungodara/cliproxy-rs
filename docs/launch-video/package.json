@@ -1,0 +1,15 @@
+{
+  "name": "cliproxy-launch-video",
+  "private": true,
+  "packageManager": "pnpm@12.0.0",
+  "engines": { "node": ">=22.19" },
+  "scripts": {
+    "prepare": "node assets.mjs",
+    "render": "node assets.mjs && hyperframes render --strict --no-best-effort --no-browser-gpu --quality high -o renders/cliproxy-rs.mp4"
+  },
+  "devDependencies": {
+    "@fontsource-variable/jetbrains-mono": "5.3.0",
+    "gsap": "3.15.1",
+    "hyperframes": "0.10.15"
+  }
+}

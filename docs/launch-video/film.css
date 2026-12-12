@@ -1,0 +1,343 @@
+@font-face {
+  font-family: Host;
+  src: url(assets/host.woff2) format('woff2');
+  font-weight: 400 650;
+}
+@font-face {
+  font-family: JetBrains;
+  src: url(assets/mono.woff2) format('woff2');
+  font-weight: 100 800;
+}
+:root {
+  --ink: #1a1917;
+  --paper: #eceae5;
+  --gold: #f2c230;
+  --cream: #f4f3ef;
+  --pass: #70d28f;
+  --limit: #ff7955;
+  --lift: 0 58px 96px -28px #231b1140, 0 13px 24px -8px #1c150b24;
+}
+* { box-sizing: border-box; margin: 0; padding: 0 }
+body, #film, .frame, .clip {
+  position: absolute;
+  inset: 0;
+  width: 1920px;
+  height: 1080px;
+  overflow: hidden;
+}
+body {
+  background: var(--paper);
+  color: var(--ink);
+  font: 550 64px/1 Host, sans-serif;
+  letter-spacing: -.04em;
+  white-space: nowrap;
+}
+.mono, code, pre, .caption, #address, .peer, #status span {
+  font-family: JetBrains, monospace;
+  font-weight: 500;
+  font-variant-ligatures: none;
+  white-space: pre;
+  letter-spacing: 0;
+}
+.headline, .peer, .protocol, #status {
+  position: absolute;
+  width: 100%;
+  height: 1.24em;
+  line-height: 1.15;
+  text-align: center;
+  overflow: hidden;
+}
+.headline {
+  top: 80px;
+  font-size: 148px;
+  font-weight: 570;
+  letter-spacing: -.052em;
+}
+.headline > div, .peer > div, .protocol > div, #status > div {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+}
+.caption {
+  position: absolute;
+  width: 100%;
+  text-align: center;
+  font-size: 40px;
+  letter-spacing: -.025em;
+  color: #58544c;
+}
+.caption span { margin: 0 14px; opacity: .46 }
+
+/* The terminal shrinks to exactly the 40 × 40 proportions of ui/public/favicon.svg. */
+#desk { transform-origin: 960px 566px }
+#intro { top: 215px; font-size: 166px }
+.window {
+  background: var(--ink);
+  color: var(--cream);
+  position: absolute;
+  box-shadow: var(--lift);
+  border-radius: 38px;
+  overflow: hidden;
+}
+#terminal {
+  left: 304px;
+  top: 476px;
+  width: 1312px;
+  height: 384px;
+  transform-origin: 0 0;
+}
+.bar {
+  position: absolute;
+  width: 100%;
+  height: 94px;
+  text-align: center;
+  font: 500 33px/94px JetBrains, monospace;
+  letter-spacing: -.025em;
+  color: #ccc8bf;
+  border-bottom: 2px solid #383631;
+}
+.lights {
+  position: absolute;
+  top: 35px;
+  left: 84px;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: #69665e;
+  box-shadow: -40px 0 #8d8980, 40px 0 #4d4b45;
+}
+#command {
+  position: absolute;
+  left: 148px;
+  top: 158px;
+  font-size: 82px;
+  line-height: 128px;
+}
+.prompt { color: var(--gold) }
+#flag { color: #aaa69d }
+#models { display: inline-block; position: relative; width: 9ch; height: 128px; overflow: hidden; vertical-align: top }
+#models span { position: absolute; left: 0; top: 0 }
+#caret {
+  position: absolute;
+  left: 498px;
+  top: 178px;
+  width: 44px;
+  height: 88px;
+  background: var(--gold);
+  border-radius: 3px;
+}
+#grille { position: absolute; inset: 0 }
+#grille i { position: absolute; background: #55514a; width: 38.5px; height: 38.5px; border-radius: 50% }
+
+#wiring { position: absolute; inset: 0; width: 100%; height: 100%; fill: none; stroke: #aaa69d; stroke-width: 5; stroke-linecap: round }
+.clients, .providers {
+  position: absolute;
+  font-size: 68px;
+  letter-spacing: -.045em;
+}
+.clients { right: 1412px; top: 354px; line-height: 212px; text-align: right }
+.providers { left: 1412px; top: 270px; line-height: 148px }
+#endpoint { position: absolute; top: 718px; width: 100%; text-align: center; font-size: 69px; letter-spacing: -.045em; font-weight: 620 }
+#endpoint code { display: block; font-size: 40px; margin-top: 28px; color: #58544c; letter-spacing: -.02em }
+
+/* In and out are two halves of a single frame. */
+#api, #package { background: var(--gold) }
+#incoming, #outgoing { position: absolute; width: 100%; height: 540px; overflow: hidden }
+#incoming { background: var(--ink); color: var(--cream) }
+#outgoing { bottom: 0 }
+.peer { font-size: 52px; letter-spacing: -.03em }
+#incoming .peer { top: 89px; color: var(--gold) }
+#outgoing .peer { bottom: 89px }
+.protocol { font-size: 188px; letter-spacing: -.055em; font-weight: 575 }
+#incoming .protocol { top: 173px }
+#outgoing .protocol { bottom: 177px }
+#direction {
+  position: absolute;
+  top: 458px;
+  left: 878px;
+  width: 164px;
+  height: 164px;
+  border-radius: 50%;
+  padding: 29px;
+  color: var(--ink);
+  background: var(--cream);
+  overflow: hidden;
+}
+#direction path { fill: none; stroke: currentColor; stroke-width: 10; stroke-linecap: round; stroke-linejoin: round }
+
+#bench, #brand { background: var(--paper) }
+#bench .headline { top: 52px; font-size: 142px }
+#edit { top: 284px; left: 296px; width: 1328px; height: 596px }
+.source { position: absolute; left: 106px; top: 141px; font-size: 74px; line-height: 116px }
+.source span { color: #bbb5a9 }
+#op {
+  position: relative;
+  display: inline-block;
+  width: 1ch;
+  height: 1em;
+  vertical-align: -.15em;
+  color: var(--limit);
+}
+#op::before, #op b {
+  content: '';
+  position: absolute;
+  top: calc(50% - 4px);
+  left: 0;
+  width: 100%;
+  height: 8px;
+  background: currentColor;
+  border-radius: 1px;
+}
+#op b { transform: rotate(90deg) }
+#run {
+  position: absolute;
+  bottom: 0;
+  width: 100%;
+  height: 166px;
+  padding-left: 104px;
+  border-top: 2px solid #393733;
+  background: #211f1c;
+  font-size: 56px;
+  line-height: 164px;
+}
+#test, #result { display: inline-block }
+#result { color: #b4aea5 }
+#result b { color: var(--pass) }
+#ok { position: absolute; top: 50px; right: 83px; width: 64px; height: 64px; fill: var(--pass) }
+#ok path { fill: none; stroke: var(--ink); stroke-width: 6; stroke-linecap: round; stroke-linejoin: round }
+#context { top: 953px }
+
+#counter { background: var(--ink); color: var(--cream) }
+#counter .headline { top: 65px; font-size: 138px }
+#matrix {
+  position: absolute;
+  top: 290px;
+  left: -65px;
+  display: grid;
+  grid-template-columns: repeat(41, 50px);
+  grid-auto-rows: 50px;
+  place-items: center;
+}
+#matrix i { width: 38px; height: 38px; background: #2c2a26; border-radius: 50% }
+#status { top: 794px; font-size: 78px }
+#status span { font-size: .82em; color: var(--limit); padding-right: 55px; margin-right: 55px; border-right: 3px solid #625e55 }
+#status div + div span { color: var(--pass) }
+#alias { top: 937px; color: #b3aea4 }
+
+/* Enlarged excerpt from the dashboard's Use with tools page. */
+#dashboard .headline { color: var(--cream); top: 42px; font-size: 118px }
+#app {
+  position: absolute;
+  left: 189px;
+  top: 248px;
+  width: 1542px;
+  height: 748px;
+  display: flex;
+  border-radius: 32px;
+  background: #e8e6e1;
+  box-shadow: var(--lift);
+  font: 450 28px/1 Host, sans-serif;
+  letter-spacing: -.02em;
+}
+aside { width: 356px; padding: 44px; border-right: 2px solid #d3cfc7; color: #5b5850 }
+aside strong { display: flex; align-items: center; gap: 16px; font-size: 37px; font-weight: 625; color: var(--ink); margin-bottom: 39px; letter-spacing: -.045em }
+aside div, #address { display: flex; align-items: center; gap: 22px; height: 61px }
+aside div::before, #address::before {
+  content: '';
+  display: block;
+  width: 19px;
+  height: 19px;
+  background: #dddad3;
+  box-shadow: inset 0 2px 3px #29251a35;
+  border-radius: 50%;
+}
+aside div.active { font-weight: 600; color: var(--ink) }
+aside div.active::before { background: var(--gold) }
+aside div:nth-last-child(2) { margin-top: 26px }
+#setup { position: relative; width: 1186px; padding: 45px 54px }
+#address { position: absolute; right: 56px; color: #5b5850; font-size: 24px; gap: 14px; height: 52px }
+#address::before { background: #2e9150 }
+h2 { font-size: 48px; font-weight: 590; letter-spacing: -.036em; margin-bottom: 40px }
+#tabs, pre {
+  background: #dddad3;
+  box-shadow: inset 0 2px 4px #1c1b1925;
+}
+#tabs { display: flex; align-items: center; padding: 5px; border-radius: 50px; font-size: 27px; color: #5b5850; margin-bottom: 31px }
+#tabs span { border-radius: 42px; padding: 14px 23px }
+#tabs span:nth-child(2) { background: #f4f3ef; color: var(--ink); font-weight: 570; box-shadow: 0 3px 6px #211f1c12 }
+pre { border-radius: 18px; font-size: 32px; line-height: 43px; padding: 24px 38px; letter-spacing: -.018em }
+#copy {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 13px;
+  position: absolute;
+  left: 54px;
+  top: 652px;
+  width: 182px;
+  height: 65px;
+  border-radius: 50px;
+  background: var(--gold);
+  box-shadow: 0 3px 4px #231b1114, inset 0 1px 2px #fff8;
+  border: 2px solid #dbab1f;
+  font-weight: 550;
+}
+#copy svg { width: 30px; height: 30px; stroke: currentColor; fill: none; stroke-width: 2.6; stroke-linejoin: round }
+#mouse { position: absolute; width: 54px; height: 65px; left: 709px; top: 939px; fill: var(--ink); stroke: white; stroke-width: 4; stroke-linejoin: round; filter: drop-shadow(0 5px 4px #1c1b1940) }
+#toast {
+  position: absolute;
+  right: 54px;
+  top: 652px;
+  padding: 0 34px;
+  height: 65px;
+  line-height: 65px;
+  background: var(--ink);
+  color: var(--cream);
+  border-radius: 40px;
+  font-weight: 500;
+}
+
+#package .headline { top: 117px; font-size: 130px }
+#size {
+  position: absolute;
+  top: 294px;
+  width: 100%;
+  height: 468px;
+  display: flex;
+  align-items: baseline;
+  justify-content: center;
+  overflow: hidden;
+  font-size: 390px;
+  line-height: 1.12;
+  letter-spacing: -.065em;
+  font-weight: 595;
+}
+#units { font-size: 217px; letter-spacing: -.055em; margin-left: 65px }
+#platform { top: 869px; font-size: 43px; color: var(--ink) }
+#lockup {
+  position: absolute;
+  top: 333px;
+  height: 264px;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 56px;
+  font-size: 191px;
+  font-weight: 625;
+  letter-spacing: -.055em;
+}
+#install {
+  position: absolute;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  width: 100%;
+  top: 695px;
+  font-size: 50px;
+  letter-spacing: -.025em;
+}
+#install span { color: #736e64 }
+#install i { width: 26px; height: 53px; margin-left: 11px; background: var(--gold) }

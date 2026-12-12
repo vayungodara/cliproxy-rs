@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=1920, height=1080" />
+    <title>cliproxy-rs</title>
+    <link rel="stylesheet" href="film.css" />
+    <script src="assets/gsap.min.js"></script>
+  </head>
+  <body>
+    <main id="film" data-composition-id="main" data-width="1920" data-height="1080" data-fps="60" data-start="0" data-duration="40.5">
+      <section class="clip" id="patch" data-start="0" data-duration="10.65" data-track-index="0">
+        <div id="desk" class="frame">
+          <div class="headline" id="intro">
+            <div id="keep">Keep Codex CLI.</div>
+            <div id="switch">Switch models.</div>
+          </div>
+          <div id="map" class="frame">
+            <div class="headline" id="local"><div>One local API.</div></div>
+            <svg viewBox="0 0 1920 1080" id="wiring" aria-hidden="true">
+              <path id="codex" d="M550 460 H610 C730 460 712 534 805 534 H860" />
+              <path id="claude" d="M550 672 H610 C730 672 712 598 805 598 H860" />
+              <path id="deepseek" d="M1060 506 H1116 C1232 506 1210 344 1330 344 H1370" />
+              <path id="glm" d="M1060 546 H1116 C1232 546 1210 492 1330 492 H1370" />
+              <path id="kimi" d="M1060 586 H1116 C1232 586 1210 640 1330 640 H1370" />
+              <path id="router" d="M1060 626 H1116 C1232 626 1210 788 1330 788 H1370" />
+            </svg>
+            <div class="clients"><div>Codex CLI</div><div>Claude Code</div></div>
+            <div class="providers"><div>DeepSeek</div><div>GLM</div><div>Kimi</div><div>OpenRouter</div></div>
+            <div id="endpoint">cliproxy-rs<code>127.0.0.1:8317</code></div>
+          </div>
+          <div id="terminal" class="window">
+            <div class="bar"><i class="lights"></i>Terminal</div>
+            <div id="command" class="mono"><span class="prompt">$ </span>codex<span id="flag"> -m </span><span id="models"><span>deepseek</span><span>glm</span><span>kimi</span></span></div>
+            <div id="grille"></div>
+            <div id="caret"></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="clip" id="api" data-start="10.6" data-duration="4.7" data-track-index="1">
+        <div id="incoming">
+          <div class="peer"><div>Claude Code</div><div>Codex CLI</div></div>
+          <div class="protocol"><div>Messages</div><div>Responses</div></div>
+        </div>
+        <div id="outgoing">
+          <div class="protocol"><div>Chat Completions</div></div>
+          <div class="peer"><div>GLM</div><div>DeepSeek</div></div>
+        </div>
+        <div id="direction">
+          <svg viewBox="0 0 100 100" aria-hidden="true"><path d="M50 17V82 M20 53L50 83L80 53" /></svg>
+        </div>
+      </section>
+
+      <section class="clip" id="tools" data-start="14.55" data-duration="6.25" data-track-index="2">
+        <div class="frame" id="bench">
+          <div class="headline"><div>Tool calls, too.</div></div>
+          <div class="window" id="edit">
+            <div class="bar"><i class="lights"></i>calc.py</div>
+            <div class="source mono"><span>def</span> add(a, b):<br>    <span>return</span> a <i id="op"><b></b></i> b</div>
+            <div id="run" class="mono"><span class="prompt">&gt; </span><span id="test">calc.add(2, 3)</span><span id="result"> → <b>5</b></span>
+              <svg viewBox="0 0 64 64" id="ok" aria-hidden="true"><circle cx="32" cy="32" r="32" /><path d="M17 33L27 43L48 21" /></svg>
+            </div>
+          </div>
+          <div class="caption" id="context">Codex CLI<span> / </span>DeepSeek V4.1 Flash</div>
+        </div>
+      </section>
+
+      <section class="clip" id="retry" data-start="20.45" data-duration="6.55" data-track-index="3">
+        <div class="frame" id="counter">
+          <div class="headline"><div>Automatic failover.</div></div>
+          <div id="matrix"></div>
+          <div id="status">
+            <div><span>Key A</span>Rate limited</div>
+            <div><span>Key B</span>Request succeeded</div>
+          </div>
+          <div class="caption" id="alias">Model alias: demo</div>
+        </div>
+      </section>
+
+      <section class="clip" id="panel" data-start="25.75" data-duration="6.5" data-track-index="4">
+        <div class="frame" id="dashboard">
+          <div class="headline"><div>Built-in dashboard.</div></div>
+          <div id="app">
+            <aside>
+              <strong><img width="48" height="48" alt="" src="assets/mark.svg">cliproxy-rs</strong>
+              <div>Overview</div><div class="active">Use with tools</div><div>Accounts</div><div>Provider keys</div>
+              <div>Client keys</div><div>Models</div><div>Payload rules</div><div>Usage</div><div>Logs</div>
+            </aside>
+            <div id="setup">
+              <div id="address">127.0.0.1:8317</div>
+              <h2>Set up a tool</h2>
+              <div id="tabs"><span>Claude Code</span><span>Codex CLI</span><span>Cursor</span><span>OpenAI SDK</span><span>Anthropic SDK</span><span>curl</span></div>
+              <pre>model = "deepseek"
+model_provider = "cliproxy"
+
+[model_providers.cliproxy]
+name = "cliproxy"
+base_url = "http://127.0.0.1:8317/v1"
+env_key = "CLIPROXY_CLIENT_KEY"
+wire_api = "responses"</pre>
+              <div id="copy"><svg viewBox="0 0 32 32" aria-hidden="true"><rect x="11" y="11" width="17" height="17" rx="3"/><path d="M6 21H4V6Q4 4 6 4H21V6"/></svg>Copy</div>
+            </div>
+            <div id="toast">Copied, with the full key.</div>
+          </div>
+          <svg id="mouse" viewBox="0 0 60 72" aria-hidden="true"><path d="M5 4L53 41L32 44L21 64Z" /></svg>
+        </div>
+      </section>
+
+      <section class="clip" id="binary" data-start="31.15" data-duration="5.1" data-track-index="5">
+        <div class="frame" id="package">
+          <div class="headline"><div>One Rust binary.</div></div>
+          <div id="size"><span>4</span><span>4</span><span>.</span><span>6</span><span id="units">MB</span></div>
+          <div class="caption" id="platform">cliproxy-rs 0.4.0<span> / </span>Linux x86_64</div>
+        </div>
+      </section>
+
+      <section class="clip" id="end" data-start="35.8" data-duration="4.7" data-track-index="6">
+        <div id="brand" class="frame">
+          <div id="lockup">
+            <img width="232" height="232" alt="" id="mark" src="assets/mark.svg" />
+            <div id="name">cliproxy-rs</div>
+          </div>
+          <div id="install" class="mono"><span>$ </span>cargo install cliproxy<i></i></div>
+        </div>
+      </section>
+      <audio id="sound" src="assets/sound.wav" data-start="0" data-duration="40.5" data-volume="1" data-track-index="7"></audio>
+    </main>
+    <script src="motion.js"></script>
+  </body>
+</html>
