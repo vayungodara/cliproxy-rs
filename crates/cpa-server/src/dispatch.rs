@@ -6,7 +6,7 @@
 //! Routes only parse their request and render the [`Done`] or [`Failure`].
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::http::HeaderMap;
 use bytes::{Bytes, BytesMut};
@@ -182,6 +182,10 @@ pub enum Done {
 pub enum Failure {
     /// An executor or upstream error, rendered by the route's error shape.
     Exec(ExecError),
+    /// An upstream rejection with a trusted reset hint (Go v8.0.45
+    /// `trustedRetryAfterError`). Keep the deadline, not the original delay:
+    /// other accounts and retry rounds may run before this error wins.
+    Rejected { error: ExecError, retry_at: Instant },
     /// A trusted control-plane rejection (Go `HomeConcurrencyBusyError`): rendered like
     /// `Exec`, with the `Retry-After` seconds it may expose.
     Remote { error: ExecError, retry_after: Option<u64> },
@@ -211,7 +215,9 @@ pub enum Failure {
 impl Failure {
     pub fn status(&self) -> u16 {
         match self {
-            Failure::Exec(e) | Failure::Remote { error: e, .. } => classify::response_status(e),
+            Failure::Exec(e) | Failure::Rejected { error: e, .. } | Failure::Remote { error: e, .. } => {
+                classify::response_status(e)
+            }
             Failure::UnknownModel(_) | Failure::SpeechOnly(_) => 400,
             Failure::ImageOnly(_) | Failure::Unavailable { .. } => 503,
             Failure::Cooldown { .. } => 429,
@@ -221,7 +227,9 @@ impl Failure {
     /// Go `err.Error()`: what route error writers render.
     pub fn text(&self) -> String {
         match self {
-            Failure::Exec(e) | Failure::Remote { error: e, .. } => classify::error_text(e),
+            Failure::Exec(e) | Failure::Rejected { error: e, .. } | Failure::Remote { error: e, .. } => {
+                classify::error_text(e)
+            }
             Failure::UnknownModel(model) => {
                 let message = gojson::sjson_string(&format!("unknown provider for model {model}"));
                 format!(
@@ -277,10 +285,14 @@ impl Failure {
         }
     }
 
-    /// `Retry-After` from Go's `SafeResponseHeaders` (scheduler errors only).
+    /// `Retry-After` from Go's `SafeResponseHeaders`, independent of passthrough.
     pub fn retry_after(&self) -> Option<u64> {
         match self {
             Failure::Cooldown { wait, .. } => Some(ceil_seconds(*wait)),
+            Failure::Rejected { retry_at, .. } => retry_at
+                .checked_duration_since(Instant::now())
+                .map(ceil_seconds)
+                .filter(|s| *s > 0),
             Failure::Remote { retry_after, .. } => *retry_after,
             Failure::Unavailable {
                 retry_after: Some(wait),
@@ -652,6 +664,10 @@ fn upstream_headers(cfg: &Config, result: &Result<Done, Failure>) -> Option<Upst
             Some(Upstream::Success(respond::filter_upstream_headers(headers)))
         }
         Err(Failure::Exec(error)) if !error.direct => error.addon.as_deref().cloned().map(Upstream::Error),
+        Err(Failure::Rejected { error, .. }) => error.addon.as_deref().cloned().map(|mut headers| {
+            headers.remove(axum::http::header::RETRY_AFTER);
+            Upstream::Error(headers)
+        }),
         Err(_) => None,
     }
 }
@@ -744,7 +760,7 @@ async fn retry_bootstrap(
     for _ in 0..max {
         let original = match &result {
             Err(RunError {
-                failure: Failure::Exec(e),
+                failure: Failure::Exec(e) | Failure::Rejected { error: e, .. },
                 bootstrap: true,
             }) if bootstrap_eligible(classify::go_status(e)) => e.clone(),
             _ => break,
@@ -951,15 +967,30 @@ impl From<Failure> for RunError {
 #[derive(Clone)]
 struct Fault {
     error: ExecError,
+    retry_at: Option<Instant>,
     /// The stream's headers, when it failed before its first payload (Go
     /// `streamBootstrapError`).
     bootstrap: Option<Box<HeaderMap>>,
 }
 
 impl Fault {
+    fn new(error: ExecError) -> Self {
+        Self {
+            error,
+            retry_at: None,
+            bootstrap: None,
+        }
+    }
+
     fn into_run_error(self) -> RunError {
         RunError {
-            failure: Failure::Exec(self.error),
+            failure: match self.retry_at {
+                Some(retry_at) => Failure::Rejected {
+                    error: self.error,
+                    retry_at,
+                },
+                None => Failure::Exec(self.error),
+            },
             bootstrap: self.bootstrap.is_some(),
         }
     }
@@ -1110,7 +1141,7 @@ async fn run_routed(
                 Err(AcquireError::Prepare { id, error }) => {
                     attempted.push(id.clone());
                     selection.exclude.push(id);
-                    last = Some(Fault { error, bootstrap: None });
+                    last = Some(Fault::new(error));
                     continue;
                 }
                 Err(AcquireError::Cooldown { wait, cause }) => {
@@ -1213,7 +1244,7 @@ async fn run_routed(
         };
         // Go `shouldRetryAfterErrorWithAttempted` / `isRequestRetryRoundError`.
         let (status, retry_round) = match &round_error.failure {
-            Failure::Exec(e) => (
+            Failure::Exec(e) | Failure::Rejected { error: e, .. } => (
                 classify::go_status(e),
                 classify::is_retry_round(e) && !classify::is_request_invalid(e),
             ),
@@ -1842,7 +1873,7 @@ async fn remote_round(
                     ),
                     Err(error) => {
                         lease.complete(Outcome::Failure(error.clone()));
-                        (Attempt::Next(Fault { error, bootstrap: None }), true)
+                        (Attempt::Next(Fault::new(error)), true)
                     }
                 }
             };
@@ -1850,10 +1881,7 @@ async fn remote_round(
                 biased;
                 outcome = run => outcome,
                 _ = cancelled => (
-                    Attempt::Next(Fault {
-                        error: crate::remote::cancelled_error(),
-                        bootstrap: None,
-                    }),
+                    Attempt::Next(Fault::new(crate::remote::cancelled_error())),
                     false,
                 ),
             };
@@ -2017,7 +2045,7 @@ impl Credits<'_> {
             .any(|p| p.trim().eq_ignore_ascii_case("antigravity"))
             && cpa_exec::antigravity_credits::enabled(cfg)
             && match &error.failure {
-                Failure::Exec(e) => matches!(classify::go_status(e), 429 | 503),
+                Failure::Exec(e) | Failure::Rejected { error: e, .. } => matches!(classify::go_status(e), 429 | 503),
                 Failure::Cooldown { .. } => true,
                 Failure::Unavailable { code, .. } => matches!(*code, "auth_not_found" | "auth_unavailable"),
                 _ => false,
@@ -2187,7 +2215,7 @@ async fn attempt(
                 .await
         {
             lease.complete(Outcome::Neutral(error.clone()));
-            return Attempt::Stop(Fault { error, bootstrap: None });
+            return Attempt::Stop(Fault::new(error));
         }
         let start = |credential: &cpa_core::credential::Credential, req: &mut ExecRequest| {
             usage.map(|facts| {
@@ -2308,7 +2336,7 @@ async fn attempt(
                 if let Some(t) = tracker.take() {
                     t.fail(&error);
                 }
-                Fault { error, bootstrap: None }
+                Fault::new(error)
             }
         };
         let error = &fault.error;
@@ -2353,7 +2381,18 @@ async fn attempt(
         if last_here {
             // Go `End`: the socket that retained the pick closes before the release.
             drop(guard.take());
+            let local_claude = !lease.is_remote() && lease.credential.provider == "claude";
             lease.complete(outcome);
+            // Go v8.0.45 annotateTrustedRetryAfterByHint: the hint belongs to
+            // this error, independent of scheduler backoff and rule actions.
+            if local_claude
+                && fault.error.status == 429
+                && !fault.error.direct
+                && let Some(hint) = fault.error.retry_after
+                && !hint.is_zero()
+            {
+                fault.retry_at = Instant::now().checked_add(hint);
+            }
             return if stop {
                 Attempt::Stop(fault)
             } else {
@@ -2568,6 +2607,7 @@ async fn finish(call: &Call, response: cpa_core::exec::ExecResponse) -> Result<D
         ResponseBody::Stream(mut stream) if call.stream => {
             let bootstrap = |error| Fault {
                 error,
+                retry_at: None,
                 bootstrap: Some(Box::new(response.headers.clone())),
             };
             let first = loop {
@@ -2588,7 +2628,7 @@ async fn finish(call: &Call, response: cpa_core::exec::ExecResponse) -> Result<D
         ResponseBody::Stream(mut stream) => {
             let mut body = BytesMut::new();
             while let Some(event) = stream.next().await {
-                body.extend_from_slice(&event.map_err(|error| Fault { error, bootstrap: None })?);
+                body.extend_from_slice(&event.map_err(Fault::new)?);
             }
             Ok(Done::Buffered {
                 headers: response.headers,
@@ -2686,6 +2726,27 @@ fn rewrite_lines(payload: &Bytes, target: &str) -> Bytes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expired_retry_deadline_still_suppresses_the_raw_retry_after() {
+        let cfg = Config::parse("requests:\n  passthrough-headers: true\n").unwrap();
+        let mut addon = HeaderMap::new();
+        addon.insert("retry-after", "600".parse().unwrap());
+        addon.insert("x-request-id", "original".parse().unwrap());
+        let mut error = ExecError::local(429, cpa_core::exec::FailureScope::Credential, "rate limited");
+        error.addon = Some(Box::new(addon));
+        let failure = Failure::Rejected {
+            error,
+            retry_at: Instant::now() - Duration::from_secs(1),
+        };
+
+        assert_eq!(failure.retry_after(), None);
+        let Some(Upstream::Error(headers)) = upstream_headers(&cfg, &Err(failure)) else {
+            panic!("expected the error addon to pass through");
+        };
+        assert!(!headers.contains_key("retry-after"));
+        assert_eq!(headers["x-request-id"], "original");
+    }
 
     /// Go finds a direct response through the Home round marker: the raw upstream
     /// answer goes out unchanged, without the safe `Retry-After`.

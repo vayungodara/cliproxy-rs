@@ -20,6 +20,8 @@ use serde_json::Value;
 enum Mode {
     FirstFails,
     Quota,
+    FirstLimited(&'static str),
+    NoReset,
     RequestFault,
     Transport,
     BeforeCommit,
@@ -37,7 +39,14 @@ async fn upstream(State(mock): State<Arc<Mock>>, req: Request) -> Response {
     let token = req.headers()["authorization"].to_str().unwrap().to_owned();
     mock.seen.lock().unwrap().push(token.clone());
     match mock.mode {
-        Mode::Quota => (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "1")], "quota").into_response(),
+        Mode::Quota if token == "Bearer fake-b" => {
+            (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "100")], "second quota").into_response()
+        }
+        Mode::Quota => (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "1")], "first quota").into_response(),
+        Mode::FirstLimited(hint) if token == "Bearer fake-a" => {
+            (StatusCode::TOO_MANY_REQUESTS, [("retry-after", hint)], "quota").into_response()
+        }
+        Mode::NoReset => (StatusCode::TOO_MANY_REQUESTS, "quota").into_response(),
         Mode::FirstFails if token == "Bearer fake-a" => {
             (StatusCode::SERVICE_UNAVAILABLE, "first failed").into_response()
         }
@@ -205,15 +214,16 @@ async fn same_round_failover_preserves_lease_counts_and_last_error() {
     .await;
     let response = fixture.request(false).await;
     assert_eq!(response.status().as_u16(), 429);
+    let retry: u64 = response.headers()["retry-after"].to_str().unwrap().parse().unwrap();
     assert!(
-        response.headers().get("retry-after").is_none(),
-        "upstream hint is not downstream permission"
+        (101..=130).contains(&retry),
+        "expected the second account's hint, got {retry}"
     );
     assert!(
-        response.text().await.unwrap().contains("quota"),
+        response.text().await.unwrap().contains("second quota"),
         "preserve last upstream error"
     );
-    assert_eq!(fixture.seen().len(), 2);
+    assert_eq!(fixture.seen(), ["Bearer fake-a", "Bearer fake-b"]);
     let response = fixture.request(false).await;
     assert_eq!(response.status().as_u16(), 429);
     // The Claude executor adds Go's 1-30s reset fuzz to the 1s upstream hint
@@ -221,7 +231,7 @@ async fn same_round_failover_preserves_lease_counts_and_last_error() {
     let retry_after: u64 = response.headers()["retry-after"].to_str().unwrap().parse().unwrap();
     assert!(
         (10..=31).contains(&retry_after),
-        "floor plus ceil only for scheduler error, got {retry_after}"
+        "scheduler cooldown, got {retry_after}"
     );
     assert!(
         response
@@ -231,6 +241,60 @@ async fn same_round_failover_preserves_lease_counts_and_last_error() {
             .contains("All credentials for model claude-sonnet-5 are cooling down")
     );
     assert_eq!(fixture.seen().len(), 2, "cooling credentials never reach upstream");
+}
+
+#[tokio::test]
+async fn scoped_quota_stop_preserves_the_errors_hint() {
+    for stream in [false, true] {
+        for action in ["stop", "stop-and-cooldown"] {
+            let first = serde_json::json!({"request_scoped_errors": [
+                {"status": 429, "action": action, "match": ["quota"]}
+            ]});
+            let fixture = Fixture::new(
+                Mode::FirstLimited("1"),
+                &[first, serde_json::json!({})],
+                Policy::default(),
+            )
+            .await;
+            let response = fixture.request(stream).await;
+            assert_eq!(response.status().as_u16(), 429);
+            assert_eq!(fixture.seen(), ["Bearer fake-a"]);
+            let retry: u64 = response.headers()["retry-after"].to_str().unwrap().parse().unwrap();
+            assert!((2..=31).contains(&retry), "{action}: {retry}");
+            assert!(response.text().await.unwrap().contains("quota"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn scheduler_backoff_and_probe_windows_are_not_reset_hints() {
+    for stream in [false, true] {
+        let fixture = Fixture::new(Mode::NoReset, &[serde_json::json!({})], Policy::default()).await;
+        let response = fixture.request(stream).await;
+        assert_eq!(response.status().as_u16(), 429);
+        assert!(response.headers().get("retry-after").is_none());
+
+        // The default scheduler probes after an hour, before the actual reset.
+        let fixture = Fixture::new(Mode::FirstLimited("7200"), &[serde_json::json!({})], Policy::default()).await;
+        let response = fixture.request(stream).await;
+        assert_eq!(response.status().as_u16(), 429);
+        let retry: u64 = response.headers()["retry-after"].to_str().unwrap().parse().unwrap();
+        assert!((7201..=7230).contains(&retry), "{retry}");
+    }
+}
+
+#[tokio::test]
+async fn successful_failover_does_not_inherit_the_first_accounts_cooldown() {
+    let fixture = Fixture::new(
+        Mode::FirstLimited("1"),
+        &[serde_json::json!({}), serde_json::json!({})],
+        Policy::default(),
+    )
+    .await;
+    let response = fixture.request(false).await;
+    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(fixture.seen(), ["Bearer fake-a", "Bearer fake-b"]);
+    assert!(response.headers().get("retry-after").is_none());
 }
 
 #[tokio::test]

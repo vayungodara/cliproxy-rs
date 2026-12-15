@@ -250,7 +250,7 @@ impl Failure {
 
     fn from_dispatch(failure: &dispatch::Failure) -> Self {
         match failure {
-            dispatch::Failure::Exec(e) => Self {
+            dispatch::Failure::Exec(e) | dispatch::Failure::Rejected { error: e, .. } => Self {
                 status: classify::response_status(e),
                 text: classify::error_text(e),
                 payload: None,
