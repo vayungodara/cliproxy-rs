@@ -2727,6 +2727,27 @@ fn rewrite_lines(payload: &Bytes, target: &str) -> Bytes {
 mod tests {
     use super::*;
 
+    #[test]
+    fn expired_retry_deadline_still_suppresses_the_raw_retry_after() {
+        let cfg = Config::parse("requests:\n  passthrough-headers: true\n").unwrap();
+        let mut addon = HeaderMap::new();
+        addon.insert("retry-after", "600".parse().unwrap());
+        addon.insert("x-request-id", "original".parse().unwrap());
+        let mut error = ExecError::local(429, cpa_core::exec::FailureScope::Credential, "rate limited");
+        error.addon = Some(Box::new(addon));
+        let failure = Failure::Rejected {
+            error,
+            retry_at: Instant::now() - Duration::from_secs(1),
+        };
+
+        assert_eq!(failure.retry_after(), None);
+        let Some(Upstream::Error(headers)) = upstream_headers(&cfg, &Err(failure)) else {
+            panic!("expected the error addon to pass through");
+        };
+        assert!(!headers.contains_key("retry-after"));
+        assert_eq!(headers["x-request-id"], "original");
+    }
+
     /// Go finds a direct response through the Home round marker: the raw upstream
     /// answer goes out unchanged, without the safe `Retry-After`.
     #[test]
