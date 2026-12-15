@@ -20,6 +20,7 @@ use serde_json::Value;
 enum Mode {
     FirstFails,
     Quota,
+    FirstLimited,
     RequestFault,
     Transport,
     BeforeCommit,
@@ -37,7 +38,9 @@ async fn upstream(State(mock): State<Arc<Mock>>, req: Request) -> Response {
     let token = req.headers()["authorization"].to_str().unwrap().to_owned();
     mock.seen.lock().unwrap().push(token.clone());
     match mock.mode {
-        Mode::Quota => (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "1")], "quota").into_response(),
+        Mode::Quota | Mode::FirstLimited if token == "Bearer fake-a" || matches!(mock.mode, Mode::Quota) => {
+            (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "1")], "quota").into_response()
+        }
         Mode::FirstFails if token == "Bearer fake-a" => {
             (StatusCode::SERVICE_UNAVAILABLE, "first failed").into_response()
         }
@@ -205,9 +208,10 @@ async fn same_round_failover_preserves_lease_counts_and_last_error() {
     .await;
     let response = fixture.request(false).await;
     assert_eq!(response.status().as_u16(), 429);
+    let retry: u64 = response.headers()["retry-after"].to_str().unwrap().parse().unwrap();
     assert!(
-        response.headers().get("retry-after").is_none(),
-        "upstream hint is not downstream permission"
+        (10..=31).contains(&retry),
+        "expected the last account's cooldown, got {retry}"
     );
     assert!(
         response.text().await.unwrap().contains("quota"),
@@ -221,7 +225,7 @@ async fn same_round_failover_preserves_lease_counts_and_last_error() {
     let retry_after: u64 = response.headers()["retry-after"].to_str().unwrap().parse().unwrap();
     assert!(
         (10..=31).contains(&retry_after),
-        "floor plus ceil only for scheduler error, got {retry_after}"
+        "scheduler cooldown, got {retry_after}"
     );
     assert!(
         response
@@ -231,6 +235,45 @@ async fn same_round_failover_preserves_lease_counts_and_last_error() {
             .contains("All credentials for model claude-sonnet-5 are cooling down")
     );
     assert_eq!(fixture.seen().len(), 2, "cooling credentials never reach upstream");
+}
+
+#[tokio::test]
+async fn scoped_quota_stop_exposes_only_a_recorded_cooldown() {
+    for stream in [false, true] {
+        for action in ["stop", "stop-and-cooldown"] {
+            let first = serde_json::json!({"request_scoped_errors": [
+                {"status": 429, "action": action, "match": ["quota"]}
+            ]});
+            let fixture = Fixture::new(Mode::FirstLimited, &[first, serde_json::json!({})], Policy::default()).await;
+            let response = fixture.request(stream).await;
+            assert_eq!(response.status().as_u16(), 429);
+            assert_eq!(fixture.seen(), ["Bearer fake-a"]);
+            if action == "stop" {
+                assert!(response.headers().get("retry-after").is_none());
+            } else {
+                let retry: u64 = response.headers()["retry-after"].to_str().unwrap().parse().unwrap();
+                assert!(
+                    (10..=31).contains(&retry),
+                    "expected the cooldown, not the upstream 1s: {retry}"
+                );
+            }
+            assert!(response.text().await.unwrap().contains("quota"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn successful_failover_does_not_inherit_the_first_accounts_cooldown() {
+    let fixture = Fixture::new(
+        Mode::FirstLimited,
+        &[serde_json::json!({}), serde_json::json!({})],
+        Policy::default(),
+    )
+    .await;
+    let response = fixture.request(false).await;
+    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(fixture.seen(), ["Bearer fake-a", "Bearer fake-b"]);
+    assert!(response.headers().get("retry-after").is_none());
 }
 
 #[tokio::test]
