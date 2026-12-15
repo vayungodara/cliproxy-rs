@@ -208,13 +208,13 @@ async fn claude_messages_end_to_end() {
     assert_eq!(res.text().await.unwrap(), SSE);
 
     // Before the first event the client still gets the original JSON and status,
-    // plus the recorded cooldown rather than the upstream's seven seconds.
+    // plus the Claude executor's 1–30s fuzz on the upstream's seven seconds.
     let res = post(r#"{"model":"claude-opus-5-5","stream":true,"x":"MODE_429"}"#)
         .await
         .unwrap();
     assert_eq!(res.status().as_u16(), 429);
     let retry: u64 = res.headers()["retry-after"].to_str().unwrap().parse().unwrap();
-    assert!((10..=37).contains(&retry));
+    assert!((8..=37).contains(&retry));
     assert_eq!(
         res.text().await.unwrap(),
         r#"{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#

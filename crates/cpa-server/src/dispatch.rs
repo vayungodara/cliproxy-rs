@@ -182,7 +182,7 @@ pub enum Done {
 pub enum Failure {
     /// An executor or upstream error, rendered by the route's error shape.
     Exec(ExecError),
-    /// An upstream rejection with a trusted local recovery time (Go v8.0.45
+    /// An upstream rejection with a trusted reset hint (Go v8.0.45
     /// `trustedRetryAfterError`). Keep the deadline, not the original delay:
     /// other accounts and retry rounds may run before this error wins.
     Rejected { error: ExecError, retry_at: Instant },
@@ -2381,9 +2381,17 @@ async fn attempt(
         if last_here {
             // Go `End`: the socket that retained the pick closes before the release.
             drop(guard.take());
-            let retry_at = lease.complete_with_deadline(outcome);
-            if action.cooldown && !fault.error.direct {
-                fault.retry_at = retry_at;
+            let local_claude = !lease.is_remote() && lease.credential.provider == "claude";
+            lease.complete(outcome);
+            // Go v8.0.45 annotateTrustedRetryAfterByHint: the hint belongs to
+            // this error, independent of scheduler backoff and rule actions.
+            if local_claude
+                && fault.error.status == 429
+                && !fault.error.direct
+                && let Some(hint) = fault.error.retry_after
+                && !hint.is_zero()
+            {
+                fault.retry_at = Instant::now().checked_add(hint);
             }
             return if stop {
                 Attempt::Stop(fault)

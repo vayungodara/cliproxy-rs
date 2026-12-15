@@ -1490,12 +1490,6 @@ impl Lease {
         self.report(outcome);
     }
 
-    /// The local cooldown as recorded for this attempt, before another result
-    /// can change the credential's availability.
-    pub(crate) fn complete_with_deadline(mut self, outcome: Outcome) -> Option<Instant> {
-        self.report(outcome)
-    }
-
     /// Joins a remote lease's release to `releases`: a Home pick a session kept ends or
     /// runs again during a later request, which awaits the release before its next pick.
     pub(crate) fn release_into(&mut self, releases: &crate::remote::PendingReleases) {
@@ -1521,18 +1515,15 @@ impl Lease {
         }
     }
 
-    fn report(&mut self, outcome: Outcome) -> Option<Instant> {
+    fn report(&mut self, outcome: Outcome) {
         if std::mem::replace(&mut self.reported, true) {
-            return None;
+            return;
         }
         match &mut self.remote {
             // Go `reportHomeResult` leaves local cooldowns alone; the scope ends with
             // its release.
-            Some(remote) => {
-                remote.finish();
-                None
-            }
-            None => self.store.record_model(self, &self.execution_model, &outcome),
+            Some(remote) => remote.finish(),
+            None => self.store.record(self, &outcome),
         }
     }
 }
@@ -2331,7 +2322,11 @@ impl CredentialStore {
             .accept_probe_picked(&lease.credential, &lease.execution_model, lease.picked, Instant::now());
     }
 
-    fn record_model(&self, lease: &Lease, model: &str, outcome: &Outcome) -> Option<Instant> {
+    fn record(&self, lease: &Lease, outcome: &Outcome) {
+        self.record_model(lease, &lease.execution_model, outcome);
+    }
+
+    fn record_model(&self, lease: &Lease, model: &str, outcome: &Outcome) {
         let slot = match outcome {
             Outcome::Success => 0,
             Outcome::Failure(_) | Outcome::Neutral(_) => 1,
@@ -2392,12 +2387,6 @@ impl CredentialStore {
             }
             // Go MarkResult persists only when this credential's cooldown records changed.
             let changed = before.is_some_and(|before| before != scheduler.records(&lease.credential, now, wall));
-            let retry_at = match outcome {
-                Outcome::Failure(error) if error.status == 429 && lease.credential.provider == "claude" => {
-                    scheduler.wait(&lease.credential, model, now).map(|wait| now + wait)
-                }
-                _ => None,
-            };
             drop(scheduler);
             drop(inner);
             // After the store lock: a refresh commit holds this lock while it writes.
@@ -2419,9 +2408,7 @@ impl CredentialStore {
             }
             // Go persists on every recorded result, a client-cancelled stream included.
             self.persist_credential(&lease.credential);
-            return retry_at;
         }
-        None
     }
 
     /// Resolves after the next change to the credential set or any credential.
