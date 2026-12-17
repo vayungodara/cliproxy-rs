@@ -2,9 +2,10 @@
 //! for models.json, the Codex client catalog and the Devin catalog. Each reads its
 //! effective source ([`effective_sources`]) now and every three hours, validates what it
 //! read, and publishes it only while that source is still the configured one. A failed
-//! read or an invalid catalog keeps the last valid one. A config reload that changes a
-//! source switches the updater at once; a read still running for the old source is
-//! dropped.
+//! read or an invalid catalog keeps the last valid one and is tried again after 30
+//! seconds, then at doubling intervals up to 10 minutes; Go waits the three hours. A
+//! config reload that changes a source switches the updater at once; a read still
+//! running for the old source is dropped.
 //!
 //! A source is an absolute local path, an http(s) URL, empty for the router-for-me
 //! downloads, `embed` (the catalog built into the binary, published once) or `disabled`
@@ -45,6 +46,11 @@ const DEVIN_URLS: [&str; 2] = [
 
 /// Go `ModelsRefreshInterval`.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(3 * 3600);
+/// The wait after a failed read, doubled after each further failure up to [`RETRY_MAX`]:
+/// a service that starts before the network is up must not keep the built-in catalog
+/// for three hours.
+const RETRY_MIN: Duration = Duration::from_secs(30);
+const RETRY_MAX: Duration = Duration::from_secs(600);
 /// Go `maxCodexClientModelsSize`, the cap on every catalog read.
 const MAX_SIZE: usize = 8 << 20;
 // ponytail: Go's DefaultClient has no timeout, so a stalled source holds its updater
@@ -55,7 +61,8 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const EMBED: &str = "embed";
 const DISABLED: &str = "disabled";
 
-type Fetch = Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send>> + Send + Sync>;
+/// Reads a source: its catalog, or why each candidate failed.
+type Fetch = Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, Vec<ReadError>>> + Send>> + Send + Sync>;
 type Publish = Box<dyn Fn(&[u8]) -> Result<(), String> + Send + Sync>;
 type Validate = fn(&[u8]) -> Result<(), String>;
 
@@ -150,46 +157,56 @@ impl Updater {
         let this = self.clone();
         tokio::spawn(async move {
             let run = async {
-                this.refresh(&token, &source, generation).await;
-                if source == EMBED {
-                    return;
-                }
-                let start = tokio::time::Instant::now() + REFRESH_INTERVAL;
-                let mut ticker = tokio::time::interval_at(start, REFRESH_INTERVAL);
+                let mut retry = RETRY_MIN;
                 loop {
-                    ticker.tick().await;
-                    this.refresh(&token, &source, generation).await;
+                    let refreshed = this.refresh(&token, &source, generation).await;
+                    if source == EMBED {
+                        return;
+                    }
+                    // Go waits for its three-hour ticker after a failure too
+                    // (docs/DIFFERENCES-FROM-GO.md, model catalog retries).
+                    let wait = if refreshed {
+                        retry = RETRY_MIN;
+                        REFRESH_INTERVAL
+                    } else {
+                        let wait = retry;
+                        retry = (retry * 2).min(RETRY_MAX);
+                        wait
+                    };
+                    tokio::time::sleep(wait).await;
                 }
             };
             token.run_until_cancelled(run).await;
         });
     }
 
-    /// Go `catalogUpdater.refresh`: publishes only while `generation` is current.
-    async fn refresh(&self, token: &CancellationToken, source: &str, generation: u64) {
+    /// Go `catalogUpdater.refresh`: publishes only while `generation` is current. False
+    /// when the read failed or its catalog was rejected.
+    async fn refresh(&self, token: &CancellationToken, source: &str, generation: u64) -> bool {
         let data = match (self.fetch)(source.to_owned()).await {
             Ok(data) => data,
-            Err(_) => {
+            Err(reasons) => {
                 if !token.is_cancelled() {
-                    tracing::warn!("model catalog refresh failed; keeping last valid catalog");
+                    tracing::warn!(?reasons, "model catalog refresh failed; keeping last valid catalog");
                 }
-                return;
+                return false;
             }
         };
         let state = self.lock();
         if state.generation != generation || token.is_cancelled() {
-            return;
+            return true;
         }
         let published = (self.publish)(&data);
         drop(state);
         if published.is_err() {
             tracing::warn!("model catalog rejected; keeping last valid catalog");
         }
+        published.is_ok()
     }
 }
 
 /// Why one catalog source failed. Only this category is logged: the source, an error
-/// text or a redirect target can carry credentials (Go logs nothing more either).
+/// text or a redirect target can carry credentials (Go logs no reason).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReadError {
     File,
@@ -265,14 +282,18 @@ fn fetcher(embedded: &'static [u8], defaults: Vec<String>, validate: Validate) -
             } else {
                 vec![source]
             };
+            let mut reasons = Vec::new();
             for candidate in candidates {
                 let read = read_source(&candidate).await;
                 match read.and_then(|data| validate(&data).map(|()| data).map_err(|_| ReadError::Invalid)) {
                     Ok(data) => return Ok(data),
-                    Err(reason) => tracing::debug!(?reason, "model catalog source failed"),
+                    Err(reason) => {
+                        tracing::debug!(?reason, "model catalog source failed");
+                        reasons.push(reason);
+                    }
                 }
             }
-            Err("no valid model catalog source".to_owned())
+            Err(reasons)
         })
     })
 }
@@ -468,7 +489,7 @@ pub async fn refresh(urls: &[String]) {
                 tracing::warn!("model catalog rejected; keeping last valid catalog");
             }
         }
-        Err(_) => tracing::warn!("model catalog refresh failed; keeping last valid catalog"),
+        Err(reasons) => tracing::warn!(?reasons, "model catalog refresh failed; keeping last valid catalog"),
     }
 }
 
@@ -599,7 +620,7 @@ mod tests {
             )
         };
         let token = CancellationToken::new();
-        let unavailable: Fetch = Arc::new(|_| Box::pin(async { Err("unavailable".to_owned()) }));
+        let unavailable: Fetch = Arc::new(|_| Box::pin(async { Err(vec![ReadError::Request]) }));
         keep(unavailable, true).refresh(&token, "", 0).await;
         let invalid: Fetch = Arc::new(|_| Box::pin(async { Ok(b"invalid".to_vec()) }));
         keep(invalid, false).refresh(&token, "", 0).await;
@@ -616,6 +637,63 @@ mod tests {
         u.wake();
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!((source(&u), reads.load(Ordering::SeqCst)), (DISABLED.to_owned(), 0));
+    }
+
+    /// A read that fails or whose catalog is rejected (a service started before the
+    /// network was up) is tried again after 30 seconds, then after twice as long up to 10
+    /// minutes. The three-hour schedule runs from the read that succeeds, and a later
+    /// failure starts from 30 seconds again. Go waits three hours after any failure.
+    #[tokio::test(start_paused = true)]
+    async fn failed_reads_are_retried_before_the_next_scheduled_refresh() {
+        // The outcome of each read, in order.
+        let script = [
+            "down", "down", "down", "down", "down", "down", "rejected", "ok", "down", "ok",
+        ];
+        let started = tokio::time::Instant::now();
+        let (tx, mut events) = unbounded_channel();
+        let reads = AtomicU64::new(0);
+        let read_tx = tx.clone();
+        let fetch: Fetch = Arc::new(move |_| {
+            let outcome = script[reads.fetch_add(1, Ordering::SeqCst) as usize];
+            read_tx.send(("read", started.elapsed().as_secs())).unwrap();
+            Box::pin(async move {
+                if outcome == "down" {
+                    return Err(Default::default());
+                }
+                Ok(outcome.as_bytes().to_vec())
+            })
+        });
+        let publish: Publish = Box::new(move |data| {
+            if data == b"rejected" {
+                return Err("invalid".into());
+            }
+            tx.send(("published", started.elapsed().as_secs())).unwrap();
+            Ok(())
+        });
+        let lifetime = Lifetime::new();
+        Updater::new(fetch, publish).configure(&lifetime, "https://example.com/catalog", false);
+        let mut seen = Vec::new();
+        for _ in 0..script.len() + 2 {
+            seen.push(events.recv().await.unwrap());
+        }
+        let refreshed = 2130 + 3 * 3600;
+        assert_eq!(
+            seen,
+            [
+                ("read", 0),
+                ("read", 30),
+                ("read", 90),
+                ("read", 210),
+                ("read", 450),
+                ("read", 930),
+                ("read", 1530),
+                ("read", 2130),
+                ("published", 2130),
+                ("read", refreshed),
+                ("read", refreshed + 30),
+                ("published", refreshed + 30),
+            ]
+        );
     }
 
     /// Go TestCatalogFetcherSources over local mocks and files: `embed`, a URL and a
