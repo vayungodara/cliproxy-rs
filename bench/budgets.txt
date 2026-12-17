@@ -128,6 +128,14 @@ idle.linux.2000.rss_kb    77_492  10
 # the binary grew, which adds mapped binary pages (RssFile), and the catalog data each
 # credential registers grew. Windows (16,744 to 16,872 KB, one outlier at 8,208) is
 # still inside its ceiling of 17,930 and keeps its budget.
+# 2026-12-17: macOS Intel RSS re-measured in #308. A failed catalog read is now retried
+# after 30 s, so the idle scripts set `models.catalog` to the repository's models.json
+# and the read at start succeeds. A successful read parses the document twice (#309),
+# and macOS has no heap trim, so that memory stays resident. Four idle runs on 294c8af5
+# read 12,792, 12,916, 13,072 and 13,160 KB on macos-15-intel, against 11,672, 11,868,
+# 12,216, 12,216 and 12,220 KB over master's last five idle runs, where the read
+# failed; the budget is the median of the four. macos-15 (17,216 and 17,232 KB) and
+# windows-2025 (17,496 and 8,232 KB) stayed inside their ceilings and keep their budgets.
 idle.macos-arm64.1.cpu_ms           20   0
 idle.macos-arm64.1.idle_wakeups      3   0
 idle.macos-arm64.1.threads           6   0
@@ -135,7 +143,7 @@ idle.macos-arm64.1.rss_kb       16_592  10
 idle.macos-x86_64.1.cpu_ms          20   0
 idle.macos-x86_64.1.idle_wakeups     3   0
 idle.macos-x86_64.1.threads          6   0
-idle.macos-x86_64.1.rss_kb      11_336  10
+idle.macos-x86_64.1.rss_kb      12_994  10
 idle.windows.1.cpu_ms         20   0
 idle.windows.1.threads         7   0
 idle.windows.1.rss_kb     16_300  10
