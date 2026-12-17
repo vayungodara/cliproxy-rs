@@ -6,7 +6,10 @@
 #
 # Starts the binary on a config with one OpenAI-compatible API key, one client key and
 # <auth files> Claude credential files (default 1) whose tokens are valid for 30 days,
-# so nothing is due for refresh. After WARMUP seconds (default 30: the startup heap trim
+# so nothing is due for refresh. `models.catalog` names the repository's models.json, so
+# the catalog read at start succeeds, as a download does with a network, and the updater
+# sleeps until its three-hour refresh; a failed read would be retried after 30 seconds,
+# inside the window. After WARMUP seconds (default 30: the startup heap trim
 # runs on the blocking pool 5 to 10 s after start, and its thread exits after a 10 s
 # keep-alive) without any request, it samples for <seconds> (default 30) and
 # prints one JSON line:
@@ -40,6 +43,7 @@ if [[ -z ${BENCH_ISOLATION:-} ]]; then
 fi
 
 BIN=$(realpath "$1")
+CATALOG=$(realpath "$(dirname "${BASH_SOURCE[0]}")/../crates/cpa-core/src/registry/models.json")
 FILES=${2:-1}
 SECONDS_=${3:-30}
 WARMUP=${WARMUP:-30}
@@ -61,6 +65,8 @@ access:
     - "$KEY"
 oauth:
   auth-dir: "$DIR/auth"
+models:
+  catalog: "$CATALOG"
 api-keys:
   openai-compatibility:
     - name: bench
