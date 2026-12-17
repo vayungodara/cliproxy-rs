@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use cpa_core::registry::{catalog_generation, pinned};
+use cpa_core::registry::{catalog_generation, pinned, restore_embedded_catalog};
 
 const EMBEDDED: &str = include_str!("../../cpa-core/src/registry/models.json");
 
@@ -231,6 +231,9 @@ async fn refresh_skips_failing_sources_and_swaps_a_changed_catalog() {
     };
     let meta_before = pinned().channel("meta").len();
     let generation = catalog_generation();
+    // `embed` before any refresh replaced the embedded catalog changes nothing.
+    assert_eq!(restore_embedded_catalog(), Ok(Vec::new()));
+    assert_eq!(catalog_generation(), generation);
 
     // Every source fails: the current catalog stays.
     cpa_server::model_updater::refresh(&urls(&["down", "invalid", "mistyped"])).await;
@@ -309,4 +312,12 @@ async fn refresh_skips_failing_sources_and_swaps_a_changed_catalog() {
     let go = r#"{"id":"g-lenient","object":"","created":0,"owned_by":"google","type":"gemini","context_length":4096,"thinking":{"max":1024},"config":{"override_header":{"X-Test":"ok","x-test":""}}}"#;
     let body = served(addr).await;
     assert!(body.contains(go), "{body}");
+
+    // `embed` after a refresh brings the embedded catalog back.
+    assert_eq!(
+        restore_embedded_catalog(),
+        Ok(vec!["claude".into(), "gemini".into(), "gemini-interactions".into()])
+    );
+    assert_eq!(catalog_generation(), generation + 3);
+    assert!(pinned().lookup("claude-refreshed-1").is_none() && pinned().lookup("g-lenient").is_none());
 }

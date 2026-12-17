@@ -551,7 +551,7 @@ pub(crate) fn claude_family_ids(id: &str) -> Vec<&str> {
 }
 
 /// The static catalog in effect (Go `getModels()`): the embedded models.json until a
-/// remote refresh ([`refresh_catalog`]) replaces it.
+/// remote refresh ([`publish_catalog`]) replaces it.
 pub fn pinned() -> &'static Catalog {
     static EMBEDDED: LazyLock<Catalog> =
         LazyLock::new(|| Catalog::parse(MODELS_JSON).expect("embedded models.json is valid"));
@@ -568,7 +568,7 @@ pub fn pinned() -> &'static Catalog {
 static CURRENT: std::sync::RwLock<Option<&'static Catalog>> = std::sync::RwLock::new(None);
 static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Bumped whenever [`refresh_catalog`] swaps in a different catalog; caches derived from
+/// Bumped whenever [`publish_catalog`] swaps in a different catalog; caches derived from
 /// [`pinned`] key on it.
 pub fn catalog_generation() -> u64 {
     GENERATION.load(std::sync::atomic::Ordering::Acquire)
@@ -651,24 +651,35 @@ fn changed_providers(old: &Catalog, new: &Catalog) -> Vec<String> {
     changed
 }
 
-/// Go `validateCatalogBytes`: whether [`refresh_catalog`] would accept `json`.
-pub fn validate_catalog_json(json: &str) -> Result<(), String> {
-    checked_catalog(json).map(drop)
-}
+/// A models.json that passed [`check_catalog`], parsed once for [`publish_catalog`].
+pub struct CheckedCatalog(Map<String, Value>);
 
-fn checked_catalog(json: &str) -> Result<Map<String, Value>, String> {
+/// Go `validateCatalogBytes`: parses and validates a remote models.json.
+pub fn check_catalog(json: &str) -> Result<CheckedCatalog, String> {
     let root: Map<String, Value> = serde_json::from_str(json).map_err(|e| e.to_string())?;
     check_catalog_members(json)?;
     decode_catalog(&root)?;
     validate_catalog(&root)?;
-    Ok(root)
+    Ok(CheckedCatalog(root))
 }
 
-/// Go `tryRefreshModels` after a fetch: parses and validates a remote models.json,
-/// keeps the current `meta` section when the remote one is empty, and swaps it in when
-/// it differs. Returns the changed providers (Go's refresh callback argument).
-pub fn refresh_catalog(json: &str) -> Result<Vec<String>, String> {
-    let mut root = checked_catalog(json)?;
+/// [`publish_catalog`] of the embedded models.json. While no refresh has replaced the
+/// embedded catalog that publication changes nothing, so it is skipped unparsed.
+pub fn restore_embedded_catalog() -> Result<Vec<String>, String> {
+    if CURRENT
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_none()
+    {
+        return Ok(Vec::new());
+    }
+    publish_catalog(check_catalog(MODELS_JSON)?)
+}
+
+/// Go `tryRefreshModels` after a fetch: keeps the current `meta` section when the
+/// remote one is empty, and swaps the catalog in when it differs. Returns the changed
+/// providers (Go's refresh callback argument).
+pub fn publish_catalog(CheckedCatalog(mut root): CheckedCatalog) -> Result<Vec<String>, String> {
     let old = pinned();
     if root.get("meta").and_then(Value::as_array).is_none_or(Vec::is_empty) && !old.channel("meta").is_empty() {
         let meta = old
