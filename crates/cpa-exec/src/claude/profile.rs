@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use cpa_core::gostr::GoStr;
 use http::HeaderMap;
 use sha2::{Digest, Sha256};
 
@@ -390,16 +391,114 @@ fn scope_key(credential_id: &str, api_key: &str, profile: &Profile) -> [u8; 32] 
 }
 
 /// Go `normalizeClaudeDeviceProfile`: the configured platform, and the baseline
-/// software unless the tuple matches it exactly.
+/// software unless the tuple matches it exactly. A native User-Agent keeps its own
+/// entrypoint and Agent SDK version on the baseline release (1fb379b7).
 fn normalize(mut profile: Profile, baseline: &Profile) -> Profile {
     profile.os = baseline.os.clone();
     profile.arch = baseline.arch.clone();
     if !profile.meets(baseline) {
-        profile.user_agent = baseline.user_agent.clone();
+        let (stable, current) = (baseline.user_agent.trim(), profile.user_agent.trim());
+        profile.user_agent = if native_user_agent(stable) && native_user_agent(current) {
+            let (base_entrypoint, base_sdk) = user_agent_details(stable);
+            let (entrypoint, sdk) = user_agent_details(current);
+            let mut user_agent = stable.to_owned();
+            if !entrypoint.is_empty() && entrypoint != base_entrypoint {
+                user_agent = user_agent_with_entrypoint(&user_agent, &entrypoint);
+            }
+            if !sdk.is_empty() && base_sdk.is_empty() {
+                user_agent = format!(
+                    "{},agent-sdk/{sdk})",
+                    user_agent.strip_suffix(')').unwrap_or(&user_agent)
+                );
+            }
+            user_agent
+        } else {
+            baseline.user_agent.clone()
+        };
         profile.package_version = baseline.package_version.clone();
         profile.runtime_version = baseline.runtime_version.clone();
     }
     profile
+}
+
+/// Go `ClaudeUserAgentWithEntrypoint`: `user_agent` with the entrypoint of its
+/// `(external, <entrypoint>, ...)` comment replaced; unchanged when `entrypoint` is empty
+/// or the User-Agent has no such comment.
+pub(crate) fn user_agent_with_entrypoint(user_agent: &str, entrypoint: &str) -> String {
+    let entrypoint = entrypoint.trim();
+    let Some((prefix, comment)) = user_agent.trim().split_once('(') else {
+        return user_agent.to_owned();
+    };
+    let Some(comment) = comment.strip_suffix(')').filter(|_| !entrypoint.is_empty()) else {
+        return user_agent.to_owned();
+    };
+    let mut fields: Vec<&str> = comment.split(',').collect();
+    if fields.len() < 2 || !fields[0].trim().go_eq_fold("external") {
+        return user_agent.to_owned();
+    }
+    let replaced = format!(" {entrypoint}");
+    fields[1] = &replaced;
+    format!("{prefix}({})", fields.join(","))
+}
+
+/// Go `ApplyClaudeDeviceProfileHeaders` (d30609e1): the stabilized User-Agent with the
+/// confirmed caller's own entrypoint, when both are native Claude Code User-Agents.
+pub(crate) fn stabilized_user_agent(profile: &Profile, request_user_agent: &str) -> String {
+    let (stable, current) = (profile.user_agent.trim(), request_user_agent.trim());
+    if !native_user_agent(stable) || !native_user_agent(current) {
+        return profile.user_agent.clone();
+    }
+    let (entrypoint, sdk) = user_agent_details(current);
+    let (stable_entrypoint, stable_sdk) = user_agent_details(stable);
+    let mut user_agent = stable.to_owned();
+    if !entrypoint.is_empty() && entrypoint != stable_entrypoint {
+        user_agent = user_agent_with_entrypoint(&user_agent, &entrypoint);
+    }
+    // The stored profile is shared by the credential's `cli` callers, so the Agent SDK
+    // version it names is the first caller's; each request sends its own (or none). Go
+    // sends the stored one (docs/DIFFERENCES-FROM-GO.md).
+    if sdk != stable_sdk {
+        user_agent = with_agent_sdk(&user_agent, &sdk);
+    }
+    user_agent
+}
+
+/// `user_agent` with its `agent-sdk/` comment field replaced by `sdk`, or dropped when
+/// `sdk` is empty; a new field goes last, as [`normalize`] adds it.
+fn with_agent_sdk(user_agent: &str, sdk: &str) -> String {
+    let Some((prefix, comment)) = user_agent.split_once('(') else {
+        return user_agent.to_owned();
+    };
+    let Some(comment) = comment.strip_suffix(')') else {
+        return user_agent.to_owned();
+    };
+    let mut fields: Vec<String> = comment
+        .split(',')
+        .filter(|f| f.trim().get(..10).is_none_or(|p| !p.go_eq_fold("agent-sdk/")))
+        .map(str::to_owned)
+        .collect();
+    if !sdk.is_empty() {
+        fields.push(format!("agent-sdk/{sdk}"));
+    }
+    format!("{prefix}({})", fields.join(","))
+}
+
+/// Go `plausibleClaudeDeviceProfileBaseline` (1fb379b7): a `cli` caller at or above the
+/// floor's patch release with the baseline SDK and runtime versions, or another
+/// entrypoint with the exact baseline tuple, may populate the stabilized profile.
+fn plausible_candidate(candidate: &Profile, baseline: &Profile) -> bool {
+    let (Some(version), Some(floor)) = (candidate.version(), baseline.version()) else {
+        return false;
+    };
+    if user_agent_details(&candidate.user_agent).0 != "cli" && !candidate.meets(baseline) {
+        return false;
+    }
+    let floor = if floor == (2, 1, 351) { (2, 1, 321) } else { floor };
+    version.0 == floor.0
+        && version.1 == floor.1
+        && version.2 >= floor.2
+        && candidate.package_version == baseline.package_version
+        && candidate.runtime_version == baseline.runtime_version
 }
 
 /// Go `shouldUpgradeClaudeDeviceProfile`.
@@ -411,15 +510,20 @@ fn should_upgrade(candidate: &Profile, current: &Profile) -> bool {
     }
 }
 
-/// The confirmed caller's own tuple, platform pinned, when it is exactly the baseline.
-fn baseline_candidate(headers: &HeaderMap, settings: &Settings, baseline: &Profile) -> Option<Profile> {
-    candidate(headers, settings)
-        .map(|mut c| {
-            c.os = baseline.os.clone();
-            c.arch = baseline.arch.clone();
-            c
-        })
-        .filter(|c| c.meets(baseline))
+/// The confirmed caller's own tuple, platform pinned and normalized, when it may
+/// populate the stabilized profile, and the profile that scopes the cache entry: the
+/// caller's own, whether or not it qualifies (d30609e1).
+fn stabilized_candidate(headers: &HeaderMap, settings: &Settings, baseline: &Profile) -> (Option<Profile>, Profile) {
+    let Some(raw) = candidate(headers, settings) else {
+        return (None, Profile::default());
+    };
+    let mut pinned = raw.clone();
+    pinned.os = baseline.os.clone();
+    pinned.arch = baseline.arch.clone();
+    if plausible_candidate(&pinned, baseline) {
+        pinned = normalize(pinned, baseline);
+    }
+    (plausible_candidate(&pinned, baseline).then_some(pinned), raw)
 }
 
 /// Go `ResolveClaudeDeviceProfileRequired`: Home KV while a Home client is current,
@@ -501,12 +605,8 @@ pub(crate) async fn resolve_home(
     settings: &Settings,
 ) -> Result<Profile, String> {
     let baseline = Profile::default_for(settings);
-    let candidate = baseline_candidate(headers, settings, &baseline);
-    let scope = scope_string(
-        credential_id,
-        api_key,
-        candidate.as_ref().unwrap_or(&Profile::default()),
-    );
+    let (candidate, scope_profile) = stabilized_candidate(headers, settings, &baseline);
+    let scope = scope_string(credential_id, api_key, &scope_profile);
     let value_key = format!("cpa:claude:device-profile:{}", cpa_home::kv::hash_key_part(&scope));
     let expire = |key: String| async move { client.kv_expire(&key, PROFILE_TTL).await.map_err(|e| e.to_string()) };
     let Some(candidate) = candidate else {
@@ -548,16 +648,12 @@ pub(crate) async fn resolve_home(
 }
 
 /// `resolveClaudeDeviceProfileLocal`: per-credential stabilized profile, 7-day TTL.
-/// Only an exact baseline tuple from a confirmed caller may populate or refresh it.
+/// Only a [`plausible_candidate`] from a confirmed caller may populate or refresh it.
 pub(crate) fn resolve(credential_id: &str, api_key: &str, headers: &HeaderMap, settings: &Settings) -> Profile {
     let now = Instant::now();
     let baseline = Profile::default_for(settings);
-    let candidate = baseline_candidate(headers, settings, &baseline);
-    let key = scope_key(
-        credential_id,
-        api_key,
-        candidate.as_ref().unwrap_or(&Profile::default()),
-    );
+    let (candidate, scope_profile) = stabilized_candidate(headers, settings, &baseline);
+    let key = scope_key(credential_id, api_key, &scope_profile);
     let mut cache = cache().lock().expect("device profile cache");
     cache.retain(|_, e| e.expires > now);
     let cached = cache.get_mut(&key).filter(|e| !e.profile.user_agent.is_empty());
@@ -604,6 +700,36 @@ mod tests {
             BASELINE.user_agent
         );
         assert_eq!(default_version(&Settings::default()), "2.1.351");
+    }
+
+    /// The stored profile's Agent SDK version never reaches another caller: each request
+    /// keeps its own, or none.
+    #[test]
+    fn stabilized_user_agent_keeps_the_callers_agent_sdk() {
+        let profile = Profile {
+            user_agent: "claude-cli/2.1.351 (external, cli,agent-sdk/0.2.1)".into(),
+            ..Profile::default()
+        };
+        for (request, want) in [
+            (
+                "claude-cli/2.1.340 (external, cli)",
+                "claude-cli/2.1.351 (external, cli)",
+            ),
+            (
+                "claude-cli/2.1.340 (external, cli, agent-sdk/0.3.0)",
+                "claude-cli/2.1.351 (external, cli,agent-sdk/0.3.0)",
+            ),
+            (
+                "claude-cli/2.1.340 (external, cli, agent-sdk/0.2.1)",
+                "claude-cli/2.1.351 (external, cli,agent-sdk/0.2.1)",
+            ),
+            (
+                "claude-cli/2.1.340 (external, sdk-cli)",
+                "claude-cli/2.1.351 (external, sdk-cli)",
+            ),
+        ] {
+            assert_eq!(stabilized_user_agent(&profile, request), want, "{request}");
+        }
     }
 
     #[test]

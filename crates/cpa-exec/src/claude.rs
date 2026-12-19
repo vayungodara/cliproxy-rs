@@ -940,6 +940,36 @@ struct Prepared {
     fast: bool,
 }
 
+/// `resolveClaudeWirePolicy`'s policy and cloak settings.
+struct WirePolicy {
+    cloak: bool,
+    strict: bool,
+    words: Vec<String>,
+    cache_user_id: bool,
+    /// The configured cloak entrypoint, `cli` or `sdk-cli`, or empty when unset or
+    /// unrecognized (`claudeCloakSettings.entrypoint`).
+    entrypoint: &'static str,
+}
+
+impl WirePolicy {
+    /// `effectiveEntrypoint`: what a cloaked request claims to be.
+    fn effective_entrypoint(&self) -> &'static str {
+        if self.entrypoint.is_empty() {
+            "cli"
+        } else {
+            self.entrypoint
+        }
+    }
+}
+
+/// The downstream caller that local continuity and thread state belong to: the access
+/// provider and its principal, since two auth plugins may name different users alike.
+/// Without either (the keyless proxy, local-only unless `allow-open-access`) every
+/// caller is one, as in Go.
+fn caller_scope(caller: &cpa_core::exec::Caller) -> String {
+    session::caller_scope(&caller.provider, &caller.principal)
+}
+
 /// `config.NormalizeClaudeFingerprintProfile`: unknown values are the default ("").
 fn normalize_fingerprint_profile(raw: &str) -> &'static str {
     match raw.trim().go_lower().as_str() {
@@ -1154,7 +1184,7 @@ impl<'a> Ctx<'a> {
             api_key,
             base_url,
             today: String::new(),
-            caller_scope: cpa_common::session::caller_scope(&req.caller.principal),
+            caller_scope: caller_scope(&req.caller),
             thread_aliases: if delegation.request_log_provider.is_some() {
                 exec.delegated_thread_aliases.clone()
             } else {
@@ -1230,8 +1260,8 @@ impl<'a> Ctx<'a> {
         })
     }
 
-    /// `resolveClaudeWirePolicy`: (cloak, strict, sensitive words, cache user id).
-    fn wire_policy(&self, confirmed: bool) -> (bool, bool, Vec<String>, bool) {
+    /// `resolveClaudeWirePolicy`.
+    fn wire_policy(&self, confirmed: bool) -> WirePolicy {
         let attr = |k: &str| {
             let a = self.credential.attributes.get(k).map(|s| s.trim()).unwrap_or_default();
             if a.is_empty() {
@@ -1247,12 +1277,18 @@ impl<'a> Ctx<'a> {
             .map(|s| s.split(',').map(|w| w.trim().to_owned()).collect())
             .unwrap_or_default();
         let attr_cache = attr("cloak_cache_user_id").eq_ignore_ascii_case("true");
+        // 63eb891f: config default, then the credential attribute, then the key's cloak.
+        let attr_entrypoint = attr("cloak_entrypoint");
         let mut mode = if self.settings.disable_cloak_mode {
             "never".to_owned()
         } else {
             "auto".to_owned()
         };
         let (mut strict, mut words, mut cache) = (attr_strict, attr_words.clone(), attr_cache);
+        let mut entrypoint = self.settings.cloak_entrypoint.clone();
+        if !attr_entrypoint.is_empty() {
+            entrypoint = attr_entrypoint.clone();
+        }
         if !attr_mode.is_empty() {
             mode = attr_mode.clone();
         }
@@ -1274,9 +1310,16 @@ impl<'a> Ctx<'a> {
             if let Some(v) = c.cache_user_id {
                 cache = v;
             }
+            if !c.entrypoint.trim().is_empty() {
+                entrypoint = c.entrypoint.trim().to_owned();
+            }
         }
-        let configured =
-            key_cloak.is_some() || !attr_mode.is_empty() || attr_strict || !attr_words.is_empty() || attr_cache;
+        let configured = key_cloak.is_some()
+            || !attr_mode.is_empty()
+            || attr_strict
+            || !attr_words.is_empty()
+            || attr_cache
+            || !attr_entrypoint.is_empty();
         let mut cloak = (self.cli_profile || configured) && !confirmed;
         if !confirmed {
             match mode.trim().go_lower().as_str() {
@@ -1285,7 +1328,13 @@ impl<'a> Ctx<'a> {
                 _ => {}
             }
         }
-        (cloak, strict, words, cache)
+        WirePolicy {
+            cloak,
+            strict,
+            words,
+            cache_user_id: cache,
+            entrypoint: cloak::configured_entrypoint(&entrypoint),
+        }
     }
 
     /// Go `derived_session_id` metadata, as the server's `session.Enrich` set it.
@@ -1320,6 +1369,7 @@ impl<'a> Ctx<'a> {
                     execution: &self.execution,
                 },
                 confirmed,
+                &self.session_scope(),
             )
         } else {
             String::new()
@@ -1330,7 +1380,9 @@ impl<'a> Ctx<'a> {
         if self.rebuild_mid_system() {
             body = rebuild_mid_system(&body);
         }
-        let (cloak, strict, words, cache_user_id) = self.wire_policy(confirmed);
+        let wire = self.wire_policy(confirmed);
+        let (cloak, strict) = (wire.cloak, wire.strict);
+        let entrypoint = wire.effective_entrypoint();
         let cch = signing::enabled(&self.api_key, self.cli_profile, self.first_party);
         // v8.0.27 (eb6a768): the caller owns every breakpoint in explicit cache mode.
         let explicit = cloak::explicit_cache_mode(&[&original, &utf8(&req.body), &body]);
@@ -1364,17 +1416,18 @@ impl<'a> Ctx<'a> {
                 body,
                 &cloak::SystemPlan {
                     strict,
+                    identity: cloak::identity_for(entrypoint),
                     billing: cloak::Billing {
                         signed: cch,
                         version: &version,
                         message: "",
-                        entrypoint: "cli",
+                        entrypoint,
                         workload: &workload,
                         subagent,
                         prev_req: &prev,
                         prompt_id: &prompt,
                         turn_origin: if !probe_before && !subagent {
-                            cloak::turn_origin("cli")
+                            cloak::turn_origin(entrypoint)
                         } else {
                             ""
                         },
@@ -1386,6 +1439,10 @@ impl<'a> Ctx<'a> {
                     explicit,
                 },
             );
+            // 4264d35a: non-interactive Claude Code always sends `tools`.
+            if entrypoint == "sdk-cli" {
+                body = cloak::ensure_sdk_cli_empty_tools(body).map_err(plain_error)?;
+            }
             let model = rawjson::string(&body, "model").trim().go_lower();
             if cloak::is_opus55(&model) && !probe_before && !rawjson::get(&body, "fallbacks").exists() {
                 body = rawjson::set_raw(&body, "fallbacks", r#"[{"model":"claude-opus-4-8"}]"#);
@@ -1402,7 +1459,7 @@ impl<'a> Ctx<'a> {
             if !self.cli_profile && needs_fake_user_id(&body) {
                 // Go `injectFakeUserID`: Home KV in Home mode, and its errors fail the
                 // request.
-                let user_id = if cache_user_id {
+                let user_id = if wire.cache_user_id {
                     session::cached_user_id_required(&self.api_key).await
                 } else {
                     session::cached_session_id_required(&self.api_key)
@@ -1483,7 +1540,8 @@ impl<'a> Ctx<'a> {
                 body = rawjson::set_raw(&body, "stream", want);
             }
         }
-        let thread = thread::Thread::of(&body);
+        let thread = thread::Thread::of(&body)
+            .map(|t| t.scoped(format!("{}\0{}", self.caller_scope, self.continuity_identity())));
         let mut reverse = Arc::default();
         if self.cli_profile && cloaked {
             // `prepareClaudeOAuthToolNamesForRequest`: a continuation without tools
@@ -1507,25 +1565,34 @@ impl<'a> Ctx<'a> {
             body = self.apply_identity(&body, &session_id)?;
         }
         if cloaked
-            && !words.is_empty()
-            && let Some(m) = cloak::SensitiveWords::new(&words)
+            && !wire.words.is_empty()
+            && let Some(m) = cloak::SensitiveWords::new(&wire.words)
         {
             body = m.obfuscate(&body);
         }
-        // d30609e1: a stabilized device profile pins the version the billing block names.
+        // d30609e1, 1fb379b7: a stabilized device profile pins the version the billing
+        // block names, and keeps the caller's entrypoint there and in the User-Agent.
         let mut device_profile = None;
         if confirmed && !cloaked && self.settings.header_defaults.stabilize_device_profile {
-            let profile = profile::resolve_required(&self.credential.id, &self.api_key, &req.headers, &self.settings)
-                .await
-                .map_err(|e| ExecError::local(500, FailureScope::Transport, e))?;
-            if let Some(version) = profile.version_string() {
-                body = cloak::rewrite_billing_version(body, &version, cch);
-            }
+            let mut profile =
+                profile::resolve_required(&self.credential.id, &self.api_key, &req.headers, &self.settings)
+                    .await
+                    .map_err(|e| ExecError::local(500, FailureScope::Transport, e))?;
+            profile.user_agent = profile::user_agent_with_entrypoint(&profile.user_agent, &detection.entrypoint);
+            let version = profile.version_string().unwrap_or_default();
+            let entrypoint = detect::user_agent_details(&profile.user_agent).0;
+            body = cloak::rewrite_billing_identity(body, &version, &entrypoint, cch);
             device_profile = Some(profile);
         }
         if cch {
             let fallback = if !detection.helper_profile || rawjson::get(&body, "system").exists() {
-                self.fallback_billing(&req.headers, &body, &detection.entrypoint, &continuity, confirmed)
+                // 63eb891f: a cloaked request bills as the entrypoint it claims.
+                let billed = if cloaked {
+                    entrypoint
+                } else {
+                    detection.entrypoint.as_str()
+                };
+                self.fallback_billing(&req.headers, &body, billed, &continuity, confirmed)
             } else {
                 String::new()
             };
@@ -1580,6 +1647,7 @@ impl<'a> Ctx<'a> {
                 &session_id,
                 cloaked,
                 device_profile,
+                if cloaked { wire.entrypoint } else { "" },
             )
             .await?;
         let fast = fast
@@ -1638,6 +1706,7 @@ impl<'a> Ctx<'a> {
                     execution: &self.execution,
                 },
                 confirmed,
+                &self.session_scope(),
             )
         } else {
             String::new()
@@ -1648,7 +1717,8 @@ impl<'a> Ctx<'a> {
         if self.rebuild_mid_system() {
             body = rebuild_mid_system(&body);
         }
-        let (cloak, strict, words, _) = self.wire_policy(confirmed);
+        let wire = self.wire_policy(confirmed);
+        let (cloak, strict, words) = (wire.cloak, wire.strict, &wire.words);
         let explicit = cloak::explicit_cache_mode(&[&original, &utf8(&req.body), &body]);
         if cloak {
             if !strict && let Some(message) = cloak::invalid_system_block(&body) {
@@ -1656,7 +1726,7 @@ impl<'a> Ctx<'a> {
             }
             body = cloak::relocate_system_for_count(&body, strict, explicit);
             if !words.is_empty()
-                && let Some(m) = cloak::SensitiveWords::new(&words)
+                && let Some(m) = cloak::SensitiveWords::new(words)
             {
                 body = m.obfuscate(&body);
             }
@@ -1698,6 +1768,7 @@ impl<'a> Ctx<'a> {
                 &session_id,
                 cloak,
                 None,
+                if cloak { wire.entrypoint } else { "" },
             )
             .await?;
         Ok(Prepared {
@@ -1724,6 +1795,7 @@ impl<'a> Ctx<'a> {
         session_id: &str,
         cloak: bool,
         resolved: Option<profile::Profile>,
+        cloak_entrypoint: &str,
     ) -> Result<(Vec<(String, String)>, Vec<String>), ExecError> {
         let cpa_session = cpa_common::session::cpa_session_id(req.session.as_deref()).unwrap_or_default();
         // Only a fingerprinted request replaces the caller's identity; an API key without
@@ -1771,6 +1843,7 @@ impl<'a> Ctx<'a> {
             cpa_session: &cpa_session,
             device_profile,
             cached_session_id: &cached_session_id,
+            cloak_entrypoint,
         });
         Ok(headers::wire(h, self.first_party, count_tokens))
     }
@@ -1826,16 +1899,48 @@ impl<'a> Ctx<'a> {
         );
     }
 
-    /// `claudeDiagnosticsCredentialIdentity`.
+    /// `claudeCredentialSessionScope`: the credential a derived session ID belongs to.
+    fn session_scope(&self) -> String {
+        session::credential_scope(
+            &self.credential.id,
+            &identity::account_uuid(self.credential),
+            &self.api_key,
+        )
+    }
+
+    /// `claudeDiagnosticsCredentialIdentity`, plus the account behind a file ID: a new
+    /// login saved under an old file name never continues the old account's
+    /// conversations, while a token refresh within one account keeps them. Go keys the
+    /// file ID alone (docs/DIFFERENCES-FROM-GO.md).
+    /// A UUID OAuth preparation derived from the file ID names no account, so it counts
+    /// as none here; the wire keeps sending it.
+    // ponytail: an OAuth file with neither a real `account_uuid` nor `email` still keys
+    // by its file ID alone; telling a replacement from a refresh there needs a login
+    // lineage.
     fn continuity_identity(&self) -> String {
-        if !self.credential.id.trim().is_empty() {
-            return format!("id:{}", self.credential.id.trim());
+        let id = self.credential.id.trim();
+        let account = Some(identity::account_uuid(self.credential))
+            .filter(|a| id.is_empty() || *a != crate::oauth::derived_account_uuid(&format!("auth-id|{id}")))
+            .unwrap_or_default();
+        if id.is_empty() {
+            return if account.is_empty() {
+                String::new()
+            } else {
+                format!("account:{account}")
+            };
         }
-        let account = identity::account_uuid(self.credential);
-        if !account.is_empty() {
-            return format!("account:{account}");
-        }
-        String::new()
+        let email = self.credential.str("email").map(str::trim).unwrap_or_default();
+        let owner = if !account.is_empty() {
+            format!("account:{account}")
+        } else if !email.is_empty() {
+            format!("email:{email}")
+        } else if cpa_core::registry::dynamic::auth_kind(self.credential) == Some("apikey") {
+            // A configured key is fixed; an OAuth access token rotates on refresh.
+            session::credential_scope("", "", &self.api_key)
+        } else {
+            String::new()
+        };
+        format!("id:{id}\0{owner}")
     }
 
     /// `resolveClaudeContinuityTags`.
@@ -1858,6 +1963,7 @@ impl<'a> Ctx<'a> {
                     execution: &self.execution,
                 },
                 false,
+                &self.session_scope(),
             )
         } else {
             session_id.to_owned()
@@ -1883,7 +1989,7 @@ impl<'a> Ctx<'a> {
         } else if prior && !begun.prompt_id.is_empty() && (has_session || !new_turn) {
             begun.prompt_id.clone()
         } else if !has_execution_metadata && (!has_session || !prior) {
-            session::deterministic_prompt_id(&format!("cpa:prompt:{}", cloak::fingerprint_message(body)))
+            session::deterministic_v4(&format!("cpa:prompt:{}", cloak::fingerprint_message(body)))
         } else {
             begun.prompt_id.clone()
         };

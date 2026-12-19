@@ -12,7 +12,7 @@ use http::HeaderMap;
 
 use super::betas::{self, Requested};
 use super::cloak;
-use super::detect::{header, header_values};
+use super::detect::{header, header_values, raw_header};
 use super::profile::{self, Profile};
 use super::settings::Settings;
 use super::signals;
@@ -176,6 +176,9 @@ pub(crate) struct Plan<'a> {
     /// The key's cached session ID (`CachedSessionIDRequired`), resolved by the caller
     /// when [`needs_cached_session`] says so.
     pub cached_session_id: &'a str,
+    /// The configured cloak entrypoint of a cloaked, unconfirmed request, else empty
+    /// (63eb891f): it picks the betas and names itself in the User-Agent.
+    pub cloak_entrypoint: &'a str,
 }
 
 /// Go `applyClaudeHeaders`: a caller that is neither fingerprinted as Claude Code nor
@@ -216,7 +219,12 @@ pub(crate) fn build(p: &Plan<'_>) -> GoHeader {
 
     let mut base = incoming_betas.clone();
     if !preserve_caller {
-        base = betas::cli(p.body, &requested, p.use_oauth_betas, "cli");
+        let entrypoint = if p.cloak_entrypoint.is_empty() {
+            "cli"
+        } else {
+            p.cloak_entrypoint
+        };
+        base = betas::cli(p.body, &requested, p.use_oauth_betas, entrypoint);
         if p.count_tokens {
             base = betas::count_tokens(p.use_oauth_betas);
             if advisor {
@@ -501,9 +509,22 @@ pub(crate) fn build(p: &Plan<'_>) -> GoHeader {
         h.set("X-Stainless-Arch", &d.arch);
     };
     match device_profile {
-        Some(d) => set_profile(&mut h, &d),
+        Some(mut d) => {
+            // d30609e1: the confirmed caller's own entrypoint stays in the User-Agent.
+            d.user_agent = profile::stabilized_user_agent(&d, raw_header(p.incoming, "user-agent"));
+            set_profile(&mut h, &d);
+        }
         None if stabilize => set_profile(&mut h, &Profile::default_for(p.settings)),
         None => legacy_device_headers(&mut h, p),
+    }
+    if !p.cloak_entrypoint.is_empty() {
+        let current = h.get("User-Agent").to_owned();
+        if !current.is_empty() {
+            h.set(
+                "User-Agent",
+                profile::user_agent_with_entrypoint(&current, p.cloak_entrypoint),
+            );
+        }
     }
     custom_headers(&mut h, p);
     let outgoing = h.get("User-Agent").trim();
@@ -731,6 +752,7 @@ mod tests {
             attributes: &attributes,
             cpa_session: "",
             device_profile: None,
+            cloak_entrypoint: "",
             cached_session_id: "",
         });
         wire(h, true, false).0
@@ -924,6 +946,7 @@ mod version_tests {
             attributes: &attributes,
             cpa_session: "",
             device_profile: None,
+            cloak_entrypoint: "",
             cached_session_id: "",
         });
         let (pairs, _) = wire(h, true, false);

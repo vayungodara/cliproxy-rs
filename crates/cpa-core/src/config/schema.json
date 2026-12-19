@@ -560,6 +560,11 @@
                 },
                 "client-request-id": "string"
               }
+            },
+            "cloak": {
+              "fields": {
+                "entrypoint": "string"
+              }
             }
           }
         },
@@ -1229,7 +1234,8 @@
                           },
                           "cache-user-id": {
                             "optional": "bool"
-                          }
+                          },
+                          "entrypoint": "string"
                         }
                       }
                     },

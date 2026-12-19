@@ -47,9 +47,11 @@ type reply struct {
 }
 
 type scenario struct {
-	Name      string      `json:"name"`
-	Config    string      `json:"config"`
-	AuthFile  string      `json:"auth_file,omitempty"`
+	Name     string `json:"name"`
+	Config   string `json:"config"`
+	AuthFile string `json:"auth_file,omitempty"`
+	// AuthName is the auth file's name, which is the credential ID (default fixture.json).
+	AuthName  string      `json:"auth_name,omitempty"`
 	ClientKey string      `json:"client_key"`
 	Model     string      `json:"model"`
 	Headers   [][2]string `json:"headers"`
@@ -241,7 +243,11 @@ func run(root string, s scenario) result {
 	cfgText := strings.ReplaceAll(s.Config, "AUTH_DIR", filepath.Join(dir, "auth"))
 	must(os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(cfgText), 0o600))
 	if s.AuthFile != "" {
-		must(os.WriteFile(filepath.Join(dir, "auth", "fixture.json"), []byte(s.AuthFile), 0o600))
+		name := s.AuthName
+		if name == "" {
+			name = "fixture.json"
+		}
+		must(os.WriteFile(filepath.Join(dir, "auth", name), []byte(s.AuthFile), 0o600))
 	}
 	cfg, err := config.LoadConfig(filepath.Join(dir, "config.yaml"))
 	must(err)

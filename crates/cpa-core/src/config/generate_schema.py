@@ -106,6 +106,10 @@ put("observability.usage.claude-cache-telemetry", "bool")
 put("routing.cooldown.max-trusted-cooldown", "string")
 put("compaction.summary-max-tokens", "int")
 put("compaction.summary-reasoning-effort", "string")
+# Go v8.1.31 backports cliproxy-rs reads: the cloaked Claude Code flavor (63eb891f).
+put("upstream.claude.cloak.entrypoint", "string")
+claude_key = schema["fields"]["api-keys"]["fields"]["claude"]["list"]["fields"]["keys"]["list"]
+claude_key["fields"]["cloak"]["optional"]["fields"]["entrypoint"] = "string"
 schema["fields"]["worker-threads"] = "int"
 schema["fields"].pop("home", None)
 Path(__file__).with_name("schema.json").write_text(json.dumps(schema, indent=2) + "\n")

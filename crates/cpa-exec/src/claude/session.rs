@@ -50,9 +50,12 @@ impl Inputs<'_> {
     }
 }
 
-/// `ClaudeAgentSessionUUIDForRequest`: unconfirmed callers cannot choose the
-/// identity through the session header or metadata.user_id.
-pub(crate) fn agent_session_uuid(inputs: &Inputs<'_>, confirmed: bool) -> String {
+/// `ClaudeAgentSessionUUIDForRequestWithCredential` (901b3aa6): the session ID sent
+/// upstream. A confirmed caller keeps its own session; an unconfirmed one cannot choose
+/// it through the session header or metadata.user_id, and gets a v4-shaped UUID derived
+/// from its conversation and `credential_scope` ([`credential_scope`]), so two
+/// credentials never send the same session ID for one conversation.
+pub(crate) fn agent_session_uuid(inputs: &Inputs<'_>, confirmed: bool, credential_scope: &str) -> String {
     let mut headers = inputs.headers.clone();
     let (mut original, mut translated) = (inputs.original.to_owned(), inputs.translated.to_owned());
     if !confirmed {
@@ -60,28 +63,75 @@ pub(crate) fn agent_session_uuid(inputs: &Inputs<'_>, confirmed: bool) -> String
         original = rawjson::delete(&original, "metadata.user_id");
         translated = rawjson::delete(&translated, "metadata.user_id");
     }
-    let meta = inputs.meta();
-    let mut identity = shared::extract_session_id(&headers, original.as_bytes(), &meta);
-    if identity.is_empty() && !translated.is_empty() {
-        identity = shared::extract_session_id(&headers, translated.as_bytes(), &meta);
-    }
+    let identity = agent_identity(&headers, &original, &translated, &inputs.meta());
     if identity.is_empty() {
         return new_v4();
     }
-    if let Some(u) = identity
-        .strip_prefix("claude:")
-        .and_then(|s| uuid::Uuid::parse_str(s).ok())
-    {
-        return u.to_string();
+    if confirmed {
+        if let Some(u) = identity
+            .strip_prefix("claude:")
+            .and_then(|s| uuid::Uuid::parse_str(s).ok())
+        {
+            return u.to_string();
+        }
+        if let Ok(u) = uuid::Uuid::parse_str(&identity) {
+            return u.to_string();
+        }
+        return deterministic_v4(&format!("cli-proxy-api\0claude\0agent-conversation\0{identity}"));
     }
-    if let Ok(u) = uuid::Uuid::parse_str(&identity) {
-        return u.to_string();
+    let scope = credential_scope.trim();
+    if scope.is_empty() {
+        return deterministic_v4(&format!("cli-proxy-api\0claude\0agent-conversation\0{identity}"));
     }
-    uuid::Uuid::new_v5(
-        &uuid::Uuid::NAMESPACE_OID,
-        format!("cli-proxy-api\0claude\0agent-conversation\0{identity}").as_bytes(),
-    )
-    .to_string()
+    deterministic_v4(&format!(
+        "cli-proxy-api\0claude\0agent-conversation\0cred\0{scope}\0{identity}"
+    ))
+}
+
+/// `extractClaudeAgentSessionIdentity`: a conversation known only by its messages keeps
+/// its turn-1 hash, so its session does not change after the first reply.
+fn agent_identity(headers: &HeaderMap, original: &str, translated: &str, meta: &Meta<'_>) -> String {
+    let (mut primary, mut fallback) = shared::session_ids(headers, original.as_bytes(), meta);
+    if primary.is_empty() && !translated.is_empty() {
+        (primary, fallback) = shared::session_ids(headers, translated.as_bytes(), meta);
+    }
+    if primary.starts_with("msg:") && fallback.starts_with("msg:") {
+        fallback
+    } else {
+        primary
+    }
+}
+
+/// The local scope of a downstream caller: its access provider and principal exactly as
+/// the host passed them, hashed together, so two plugins never share state through an
+/// empty or equal principal. Only a caller with neither (the keyless proxy) has the
+/// shared empty scope.
+pub(crate) fn caller_scope(provider: &str, principal: &str) -> String {
+    if provider.is_empty() && principal.is_empty() {
+        return String::new();
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"cli-proxy-api:claude-caller-scope:v2\0");
+    hasher.update(provider.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(principal.as_bytes());
+    hex(&hasher.finalize())
+}
+
+/// `claudeCredentialSessionScope`: the credential a derived session ID belongs to.
+// ponytail: Go falls back to the auth index, device ID and file name when the ID is
+// empty; every loaded or synthesized credential here has an ID.
+pub(crate) fn credential_scope(credential_id: &str, account_uuid: &str, api_key: &str) -> String {
+    if !credential_id.trim().is_empty() {
+        return format!("id:{}", credential_id.trim());
+    }
+    if !account_uuid.is_empty() {
+        return format!("account:{account_uuid}");
+    }
+    if api_key.trim().is_empty() {
+        return String::new();
+    }
+    format!("key:{}", hex(&Sha256::digest(api_key.trim().as_bytes())[..16]))
 }
 
 /// A random RFC 4122 v4 UUID.
@@ -207,8 +257,9 @@ where
     read().await?.ok_or_else(|| missing.to_owned())
 }
 
-/// `ClaudeDeterministicPromptID`: a v4-shaped UUID from sha256(seed).
-pub(crate) fn deterministic_prompt_id(seed: &str) -> String {
+/// `ClaudeDeterministicPromptID` and `claudeDeterministicUUIDv4`: a v4-shaped UUID
+/// from sha256(seed).
+pub(crate) fn deterministic_v4(seed: &str) -> String {
     let mut d: [u8; 32] = Sha256::digest(seed.as_bytes()).into();
     d[6] = (d[6] & 0x0f) | 0x40;
     d[8] = (d[8] & 0x3f) | 0x80;
@@ -440,34 +491,85 @@ pub(crate) fn commit(c: &Continuity, message_id: &str, request_id: &str) {
 mod tests {
     use super::*;
 
+    /// The caller scope hashes the provider and principal exactly; only a caller with
+    /// neither shares the empty scope.
     #[test]
-    fn harness_message_hash_identity_matches_go_capture() {
-        // From the Go differential capture: unconfirmed caller with an explicit (and
-        // therefore stripped) session header falls through to the message hash.
+    fn caller_scope_keeps_providers_and_principals_apart() {
+        assert_eq!(caller_scope("", ""), "");
+        let scopes = [
+            caller_scope("plugin-a", ""),
+            caller_scope("plugin-b", ""),
+            caller_scope("plugin-a", "user"),
+            caller_scope("plugin-a", " user"),
+            caller_scope("", "user"),
+        ];
+        for (i, a) in scopes.iter().enumerate() {
+            assert!(!a.is_empty());
+            for b in &scopes[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+    }
+
+    /// Go v8.1.31 `ClaudeAgentSessionUUIDForRequestWithCredential` on the same inputs
+    /// (901b3aa6): an unconfirmed caller's session header is ignored and its session is
+    /// derived per credential; a conversation known by its messages keeps its turn-1 ID.
+    #[test]
+    fn session_ids_match_go_v8_1_31() {
         let body =
             r#"{"model":"claude-sonnet-4-6","max_tokens":17,"messages":[{"role":"user","content":"Local question"}]}"#;
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "x-claude-code-session-id",
-            "11111111-2222-4333-8444-555555555555".parse().unwrap(),
-        );
-        let inputs = Inputs {
-            headers: &headers,
-            original: body,
-            translated: body,
-            derived: "",
-            execution: "",
+        let turn2 = r#"{"model":"claude-sonnet-4-6","max_tokens":17,"messages":[{"role":"user","content":"Local question"},{"role":"assistant","content":"ok"},{"role":"user","content":"more"}]}"#;
+        let header = |name: &str, value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                value.parse().unwrap(),
+            );
+            headers
         };
+        let native = header("x-claude-code-session-id", "11111111-2222-4333-8444-555555555555");
+        let explicit = header("x-session-id", "caller-chosen-session");
+        let explicit_uuid = header("x-session-id", "22222222-3333-4444-8555-666666666666");
+        let none = HeaderMap::new();
+        let fixture = credential_scope("fixture.json", "", "");
+        assert_eq!(fixture, "id:fixture.json");
+        let key = credential_scope("", "", "sk-test-key");
+        let cases: [(&HeaderMap, &str, bool, &str, &str); 10] = [
+            (&native, body, false, &fixture, "12e58d4c-1f6d-48a4-a367-75ead4600030"),
+            (&native, turn2, false, &fixture, "12e58d4c-1f6d-48a4-a367-75ead4600030"),
+            (&native, body, false, "", "0408a946-0d38-41d3-8991-3bf345e16d2d"),
+            (&native, body, false, &key, "91e64e00-723e-43c2-8fd7-d11ac0cfe2db"),
+            (&native, body, true, &fixture, "11111111-2222-4333-8444-555555555555"),
+            (&none, body, true, &fixture, "0408a946-0d38-41d3-8991-3bf345e16d2d"),
+            (&none, turn2, true, &fixture, "0408a946-0d38-41d3-8991-3bf345e16d2d"),
+            (&explicit, body, false, &fixture, "1ad0685a-d5fa-4f06-b9da-139c65bb7f8b"),
+            (
+                &explicit_uuid,
+                body,
+                false,
+                &fixture,
+                "892a5539-0278-4946-92fa-97d84f8e5304",
+            ),
+            (
+                &explicit_uuid,
+                body,
+                true,
+                &fixture,
+                "190e0d8b-9f76-4021-a1bb-00978b8dc25f",
+            ),
+        ];
+        for (i, (headers, body, confirmed, scope, want)) in cases.into_iter().enumerate() {
+            let inputs = Inputs {
+                headers,
+                original: body,
+                translated: body,
+                derived: "",
+                execution: "",
+            };
+            assert_eq!(agent_session_uuid(&inputs, confirmed, scope), want, "case {i}");
+        }
         assert_eq!(
-            agent_session_uuid(&inputs, false),
-            "dd01238e-cdb5-5572-8f27-a28d98fe9075"
-        );
-        assert_eq!(
-            agent_session_uuid(&inputs, true),
-            "11111111-2222-4333-8444-555555555555"
-        );
-        assert_eq!(
-            deterministic_prompt_id("cpa:prompt:Local question"),
+            deterministic_v4("cpa:prompt:Local question"),
             "83ec619f-ab81-4d70-9c67-44c3865291b9"
         );
     }

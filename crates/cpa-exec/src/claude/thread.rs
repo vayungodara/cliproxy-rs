@@ -70,7 +70,7 @@ impl Aliases {
         if tools.kind() == gjson::Kind::Array && !tools.array().is_empty() {
             return None;
         }
-        Some(self.load(&format!("message:{}", thread.previous)).ok_or_else(not_found))
+        Some(self.load(&thread.key(&thread.previous)).ok_or_else(not_found))
     }
 
     /// `rememberClaudeOAuthToolAliases` once the upstream answered `message_id`.
@@ -80,7 +80,7 @@ impl Aliases {
         let keys: Vec<String> = [thread.previous.as_str(), message_id]
             .iter()
             .filter(|id| !id.is_empty())
-            .map(|id| format!("message:{id}"))
+            .map(|id| thread.key(id))
             .collect();
         if !keys.is_empty() {
             self.save(&keys, aliases);
@@ -93,9 +93,23 @@ impl Aliases {
 pub(crate) struct Thread {
     continues: bool,
     previous: String,
+    /// The caller and credential the turn belongs to ([`Thread::scoped`]).
+    scope: String,
 }
 
 impl Thread {
+    /// Keeps this turn's aliases to `scope`, the caller and credential scope: another
+    /// client key, or another account, continuing the same message ID finds none. Go
+    /// keys the message ID alone.
+    pub(crate) fn scoped(mut self, scope: String) -> Self {
+        self.scope = scope;
+        self
+    }
+
+    fn key(&self, message_id: &str) -> String {
+        format!("message:{}\0{message_id}", self.scope)
+    }
+
     /// Per request: a substring scan of `body`; the lookups run only for a body that
     /// may hold a `thread` key.
     pub(crate) fn of(body: &str) -> Option<Self> {
@@ -106,6 +120,7 @@ impl Thread {
         (!kind.str().is_empty()).then(|| Self {
             continues: kind.str() == "continue",
             previous: rawjson::string(body, "thread.previous_message_id"),
+            scope: String::new(),
         })
     }
 }
@@ -130,6 +145,20 @@ mod tests {
 
     fn reverse(alias: &str, name: &str) -> Arc<Reverse> {
         Arc::new([(alias.to_owned(), name.to_owned())].into_iter().collect())
+    }
+
+    /// A turn's aliases answer only a continuation from the same caller and credential.
+    #[test]
+    fn aliases_stay_with_their_caller_and_credential() {
+        let store = Aliases::default();
+        let create = Thread::of(r#"{"thread":{"type":"create"}}"#).unwrap();
+        store.remember(&create.scoped("caller-a\0id:x".into()), &reverse("a", "Read"), "msg-a");
+        let body = r#"{"thread":{"type":"continue","previous_message_id":"msg-a"}}"#;
+        let lookup = |scope: &str| store.for_continuation(&Thread::of(body).unwrap().scoped(scope.into()), body);
+        assert!(lookup("caller-a\0id:x").unwrap().is_ok());
+        for other in ["caller-b\0id:x", "caller-a\0id:y", ""] {
+            assert_eq!(lookup(other).unwrap().unwrap_err().status, 404, "{other:?}");
+        }
     }
 
     /// Go TestClaudeOAuthToolAliasEvictionReturnsThreadNotFound: the oldest key goes
