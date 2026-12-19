@@ -1568,10 +1568,9 @@ struct Drain<T: Fn() -> Duration> {
 /// Go `Service.Shutdown`'s tail: `cleanup` (Home, pprof, discovery) runs while the API
 /// server keeps serving, then the server stops and Codex refreshes finish writing.
 ///
-/// The timeout is read again when HTTP stops, as Go's `Server.Stop` reads the live
-/// config. At 0 the order is v8.0.35's: refreshes finish while the server still serves,
-/// then the caller drops it. Refreshes start during cleanup when the timeout is 0 at the
-/// signal. Positive, the server drains until the earlier of `now + timeout` and Go's 30 s
+/// The timeout is read once cleanup is done, as Go's `Server.Stop` reads the live config.
+/// At 0 the order is v8.0.35's: refreshes finish while the server still serves, then the
+/// caller drops it. Positive, the server drains until the earlier of `now + timeout` and Go's 30 s
 /// deadline, closes whatever HTTP connection is left, and only then do refreshes finish,
 /// so requests the drain lets finish can still refresh their Codex tokens.
 async fn shut_down<S: std::future::Future<Output = io::Result<()>>>(
@@ -1581,35 +1580,23 @@ async fn shut_down<S: std::future::Future<Output = io::Result<()>>>(
     refreshes: impl std::future::Future<Output = ()>,
     drain: Drain<impl Fn() -> Duration>,
 ) {
-    let early = (drain.timeout)().is_zero();
     let mut refreshes = std::pin::pin!(refreshes);
-    {
-        let cleanup = async {
-            cleanup.await;
-            if early {
-                refreshes.as_mut().await;
-            }
-        };
-        tokio::pin!(cleanup);
-        if server_done {
-            cleanup.await;
-        } else {
-            tokio::select! {
-                _ = &mut cleanup => {},
-                _ = server.as_mut() => {
-                    server_done = true;
-                    cleanup.await;
-                }
+    tokio::pin!(cleanup);
+    if server_done {
+        cleanup.await;
+    } else {
+        tokio::select! {
+            () = &mut cleanup => {},
+            _ = server.as_mut() => {
+                server_done = true;
+                cleanup.await;
             }
         }
     }
     if !server_done {
         let timeout = (drain.timeout)();
         if timeout.is_zero() {
-            if early {
-                return;
-            }
-            // Cleared by a reload during cleanup: v8.0.35's order.
+            // v8.0.35's order: refreshes finish while the server still serves.
             tokio::select! {
                 () = refreshes.as_mut() => return,
                 _ = server.as_mut() => {}
@@ -1625,9 +1612,7 @@ async fn shut_down<S: std::future::Future<Output = io::Result<()>>>(
             let _ = server.await;
         }
     }
-    if !early {
-        refreshes.await;
-    }
+    refreshes.await;
 }
 
 #[cfg(test)]
@@ -1648,8 +1633,7 @@ mod tests {
     /// running while refreshes finish (master's order for 0).
     #[tokio::test]
     async fn shut_down_reads_the_timeout_after_cleanup() {
-        // 0 at the signal, 300 ms after cleanup: refreshes ran during cleanup, and the
-        // server still drains to its deadline.
+        // 0 at the signal, 300 ms after cleanup: the server drains, then refreshes run.
         let ms = std::sync::atomic::AtomicU64::new(0);
         let now = tokio::time::Instant::now();
         let (stop, stopped) = tokio::sync::oneshot::channel();
@@ -1674,7 +1658,7 @@ mod tests {
         )
         .await
         .expect("the drain ends at its deadline");
-        assert_eq!(*order.lock().unwrap(), ["refreshes", "server closed"]);
+        assert_eq!(*order.lock().unwrap(), ["server closed", "refreshes"]);
         assert!(now.elapsed() >= Duration::from_millis(290), "{:?}", now.elapsed());
 
         // 300 ms at the signal, 0 after cleanup: refreshes finish while the server serves.
