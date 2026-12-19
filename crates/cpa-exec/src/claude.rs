@@ -922,6 +922,9 @@ struct Ctx<'a> {
     today: String,
     /// The thread continuation aliases of the executor serving the request.
     thread_aliases: Arc<thread::Aliases>,
+    /// `session.CallerScope` of the downstream client key: scopes the local continuity
+    /// store, never the session ID sent upstream.
+    caller_scope: String,
 }
 
 struct Prepared {
@@ -1151,6 +1154,7 @@ impl<'a> Ctx<'a> {
             api_key,
             base_url,
             today: String::new(),
+            caller_scope: cpa_common::session::caller_scope(&req.caller.principal),
             thread_aliases: if delegation.request_log_provider.is_some() {
                 exec.delegated_thread_aliases.clone()
             } else {
@@ -1442,7 +1446,7 @@ impl<'a> Ctx<'a> {
             && (cloaked || (passthrough && !rawjson::get(&body, "diagnostics").exists()));
         if diagnostics_eligible {
             if !continuity.initialized {
-                let begun = session::begin(&self.continuity_identity(), &session_id, false, "");
+                let begun = session::begin(&self.continuity_identity(), &session_id, &self.caller_scope, false, "");
                 diagnostics = begun;
                 diagnostics.initialized = !diagnostics.key.is_empty();
             }
@@ -1863,7 +1867,13 @@ impl<'a> Ctx<'a> {
         // 704d76b3: a confirmed native session counts like execution metadata.
         let has_session = has_execution_metadata || (confirmed && explicit_native_session(headers, body));
         let new_turn = signals::new_prompt_turn(body);
-        let begun = session::begin(&self.continuity_identity(), &session, new_turn, existing_prompt);
+        let begun = session::begin(
+            &self.continuity_identity(),
+            &session,
+            &self.caller_scope,
+            new_turn,
+            existing_prompt,
+        );
         if begun.key.is_empty() {
             return Default::default();
         }

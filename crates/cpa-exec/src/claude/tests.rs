@@ -192,7 +192,7 @@ async fn pipeline_reproduces_go_upstream_captures() {
         // The masked CCH: the v8.1 billing tags change the signed bytes.
         let cch = |b: &str| cch_re.replace_all(b, "cch=<cch>;").into_owned();
         assert_eq!(
-            cch(&v8_1::billing(&prepared.body, go_body)),
+            cch(&v8_1::body(&prepared.body, go_body, name)),
             cch(go_body),
             "{name}: body"
         );
@@ -897,15 +897,19 @@ pub(super) mod v8_1 {
     /// First-party betas v8.1 restores on confirmed passthrough to api.anthropic.com
     /// (704d76b3, claudePassthroughFirstPartyBetas); v8.0.35 forwarded the caller's list.
     const RESTORED_BETAS: [&str; 2] = ["prompt-caching-scope-2026-01-05", "cache-diagnosis-2026-04-07"];
-    /// Billing tags v8.1 adds to main turns, and on native passthrough to api.anthropic.com
-    /// also the continuity tags Claude Code omits behind a proxy.
-    const BILLING_TAGS: [&str; 5] = [
-        "cc_prev_req",
-        "cc_prompt_id",
-        "cc_turn_origin",
-        "cc_prompt_index",
-        "cc_turn_index",
+    /// Billing tags v8.1 adds to signed main turns (Go 1fb379b7 `generateBillingHeaderWithTurn`).
+    const COUNTERS: [&str; 2] = ["cc_prompt_index", "cc_turn_index"];
+    /// Fixtures that send an uncloaked main turn, which v8.1 tags with `cc_turn_origin`.
+    const UNCLOAKED_TURNS: [&str; 4] = [
+        "TestClaudeExecutor_CustomBaseURLOAuthGeneratesMissingCCH",
+        "TestClaudeExecutor_DisabledCloakingSkipsSensitiveWordObfuscation",
+        "TestClaudeExecutor_DisabledCloakingStreamSkipsSensitiveWordObfuscation",
+        "config-oauth-disable-cloak",
     ];
+    /// Fixtures of confirmed Claude Code sent to api.anthropic.com, where v8.1 completes
+    /// the billing tags and adds the `diagnostics` Claude Code omits behind a proxy
+    /// (704d76b3).
+    const PASSTHROUGH: [&str; 2] = ["native-confirmed-stream", "native-signals"];
 
     /// Whether a v8.0.35 golden comparison skips header `name` that Go did not send.
     pub(in crate::claude) fn new_header(name: &str, go_sent: bool) -> bool {
@@ -923,22 +927,35 @@ pub(super) mod v8_1 {
             .join(",")
     }
 
-    /// The Rust body without the billing tags Go's body does not carry, and without the
-    /// diagnostics v8.1 adds to native passthrough when Go's body has none.
-    pub(in crate::claude) fn billing(rust_body: &str, go_body: &str) -> String {
+    /// The Rust body for comparison with fixture `fixture`'s v8.0.x Go body: the v8.1
+    /// additions Go's body lacks are removed at their own paths, the root `diagnostics`
+    /// and the billing tags of `system.0.text`, and only in the fixtures they apply to.
+    /// Every other byte is compared as sent.
+    pub(in crate::claude) fn body(rust_body: &str, go_body: &str, fixture: &str) -> String {
+        use super::super::{cloak::BILLING_PREFIX, rawjson};
+        let passthrough = PASSTHROUGH.contains(&fixture);
         let mut out = rust_body.to_owned();
-        if !go_body.contains("\"diagnostics\"") {
-            out = out.replace(r#","diagnostics":{"previous_message_id":null}"#, "");
-            let re = regex::Regex::new(r#","diagnostics":\{"previous_message_id":"[^"]*"\}"#).unwrap();
-            out = re.replace_all(&out, "").into_owned();
+        if passthrough && !rawjson::get(go_body, "diagnostics").exists() {
+            out = rawjson::delete(&out, "diagnostics");
         }
-        let absent: Vec<&str> = BILLING_TAGS
-            .into_iter()
-            .filter(|tag| !go_body.contains(&format!(" {tag}=")))
-            .collect();
-        if !absent.is_empty() {
-            let re = regex::Regex::new(&format!(r#" (?:{})=[^;"]*;"#, absent.join("|"))).unwrap();
-            out = re.replace_all(&out, "").into_owned();
+        let go_billing = rawjson::string(go_body, "system.0.text");
+        let mut tags = Vec::new();
+        // Counters go with a prompt ID.
+        if passthrough || go_billing.contains(" cc_prompt_id=") {
+            tags.extend(COUNTERS);
+        }
+        if passthrough || UNCLOAKED_TURNS.contains(&fixture) {
+            tags.push("cc_turn_origin");
+        }
+        if passthrough {
+            tags.push("cc_prompt_id");
+        }
+        tags.retain(|tag| !go_billing.contains(&format!(" {tag}=")));
+        let billing = rawjson::get(&out, "system.0.text");
+        if !tags.is_empty() && billing.str().starts_with(BILLING_PREFIX) {
+            let re = regex::Regex::new(&format!(" (?:{})=[^;\"]*;", tags.join("|"))).unwrap();
+            let raw = re.replace_all(billing.json(), "").into_owned();
+            out = rawjson::set_raw(&out, "system.0.text", &raw);
         }
         out
     }
@@ -973,6 +990,30 @@ pub(super) mod v8_1 {
                 *v = betas(v, go_body);
             }
         }
+    }
+
+    /// The adapter forgives a v8.1 difference only at its own path and, for native
+    /// passthrough, only in the fixtures that go through it.
+    #[test]
+    fn differences_stay_at_their_paths() {
+        let go = r#"{"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.280.b43; cc_entrypoint=cli; cch=00000; cc_prompt_id=p; cc_turn_origin=human;"}],"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"ok"}]}]}"#;
+        let counters = go.replace(
+            "cc_turn_origin=human;",
+            "cc_turn_origin=human; cc_prompt_index=0; cc_turn_index=1;",
+        );
+        assert_eq!(body(&counters, go, "cloaked"), go);
+        for unintended in [
+            go.replace(r#""content":"ok""#, r#""content":"ok cc_prompt_index=0;""#),
+            go.replace(
+                r#""content":"ok"}"#,
+                r#""content":"ok","diagnostics":{"previous_message_id":null}}"#,
+            ),
+        ] {
+            assert_ne!(body(&unintended, go, "native-signals"), go, "{unintended}");
+        }
+        let diagnostics = go.replace("]}]}", r#"]}],"diagnostics":{"previous_message_id":null}}"#);
+        assert_ne!(body(&diagnostics, go, "cloaked"), go);
+        assert_eq!(body(&diagnostics, go, "native-signals"), go);
     }
 }
 
@@ -1219,7 +1260,7 @@ async fn scenarios_match_go(fixture: &str, run: &str, selected: fn(&str) -> bool
             go_body = relocated;
         }
         assert_eq!(
-            random_prompt(&normalize_random(&v8_1::billing(&prepared.body, &go_body))),
+            random_prompt(&normalize_random(&v8_1::body(&prepared.body, &go_body, name))),
             random_prompt(&normalize_random(&go_body)),
             "{name}: upstream body"
         );
@@ -1391,6 +1432,74 @@ fn client_request(body: String, headers: http::HeaderMap) -> ExecRequest {
             provider: String::new(),
         },
     })
+}
+
+/// Two client keys on one Claude login that send the same explicit Claude Code
+/// session ID keep separate continuity: caller B's first-party passthrough diagnostics
+/// never carry the message ID caller A's turn committed. The session ID on the wire is
+/// the caller's own in both.
+#[tokio::test]
+async fn continuity_is_scoped_to_the_caller() {
+    let session = "7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f";
+    let user_id = serde_json::to_string(&format!(
+        r#"{{"device_id":"{}","account_uuid":"","session_id":"{session}"}}"#,
+        "b".repeat(64)
+    ))
+    .unwrap();
+    let body = format!(
+        r#"{{"model":"claude-sonnet-4-6","max_tokens":64,"metadata":{{"user_id":{user_id}}},"messages":[{{"role":"user","content":[{{"type":"text","text":"hi"}}]}}]}}"#
+    );
+    let executor = ClaudeExecutor::with_client(wreq::Client::new(), DEFAULT_BASE_URL);
+    let mut credential = harness_credential();
+    credential.id = "continuity-caller-scope".into();
+    let cfg = Config::parse("").unwrap();
+    let prepare = async |principal: &str| {
+        let mut headers = http::HeaderMap::new();
+        for (name, value) in [
+            ("user-agent", "claude-cli/2.1.351 (external, cli)"),
+            ("x-app", "cli"),
+            ("x-stainless-package-version", "0.128.0"),
+            ("x-stainless-runtime-version", "v26.12.1"),
+            ("x-claude-code-session-id", session),
+            ("anthropic-beta", "claude-code-20250219,interleaved-thinking-2025-05-14"),
+        ] {
+            headers.insert(name, value.parse().unwrap());
+        }
+        let mut req = client_request(body.clone(), headers);
+        req.caller.principal = principal.into();
+        let req = enrich(req);
+        let ctx = Ctx::new(&executor, &credential, &req, &cfg, Default::default());
+        let translated =
+            translate::request(&req, ctx.codex, &ctx.base_model, ctx.is_compat, ctx.tool_search()).unwrap();
+        let original = translate::original(
+            &req,
+            &translated,
+            ctx.codex,
+            &ctx.base_model,
+            ctx.is_compat,
+            ctx.tool_search(),
+        )
+        .unwrap();
+        ctx.prepare_messages(&req, &translated, &original, false).await.unwrap()
+    };
+    let a = prepare("caller-a").await;
+    assert!(rawjson::get(&a.body, "diagnostics").exists(), "{}", a.body);
+    session::commit(&a.continuity, "msg_caller_a", "req_caller_a");
+    let again = prepare("caller-a").await;
+    assert_eq!(
+        rawjson::string(&again.body, "diagnostics.previous_message_id"),
+        "msg_caller_a"
+    );
+    let b = prepare("caller-b").await;
+    assert_eq!(
+        rawjson::get(&b.body, "diagnostics").json(),
+        r#"{"previous_message_id":null}"#,
+        "caller B must not see caller A's message"
+    );
+    for prepared in [&a, &b] {
+        let sent = prepared.headers.iter().find(|(k, _)| k == "X-Claude-Code-Session-Id");
+        assert_eq!(sent.map(|(_, v)| v.as_str()), Some(session));
+    }
 }
 
 /// Sends `req` and reads the whole answer, so the turn is committed.

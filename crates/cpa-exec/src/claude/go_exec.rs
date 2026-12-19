@@ -767,7 +767,7 @@ pub(super) async fn replay(test: &str, record: &Value) -> Result<Verdict, String
                 values.iter_mut().for_each(|v| *v = v8_1::betas(v, &go_body));
             }
         }
-        let rust_body = v8_1::billing(&text(&rust.body), &go_body);
+        let rust_body = v8_1::body(&text(&rust.body), &go_body, test);
         sent.push((got, want, rust_body, go_body));
     }
     // Identifiers to keep verbatim: the recorded inputs (config, credential, request,

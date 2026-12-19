@@ -289,13 +289,24 @@ fn store() -> &'static Mutex<Store> {
 }
 
 /// `BeginClaudeContinuityWithCounters`: the key, sequence, previous message and request,
-/// prompt, and the prompt and turn counters of one request generation.
-pub(crate) fn begin(credential: &str, session: &str, new_turn: bool, explicit_prompt: &str) -> Continuity {
+/// prompt, and the prompt and turn counters of one request generation. The key also
+/// holds the downstream `caller_scope`, so two client keys that send the same session ID
+/// on one credential never share a previous message; Go keys only the credential and
+/// the session (docs/DIFFERENCES-FROM-GO.md).
+pub(crate) fn begin(
+    credential: &str,
+    session: &str,
+    caller_scope: &str,
+    new_turn: bool,
+    explicit_prompt: &str,
+) -> Continuity {
     let (credential, session) = (credential.trim(), session.trim());
     if credential.is_empty() || session.is_empty() {
         return Continuity::default();
     }
-    let key = hex(&Sha256::digest(format!("{credential}\0{session}").as_bytes()));
+    let key = hex(&Sha256::digest(
+        format!("{credential}\0{session}\0{}", caller_scope.trim()).as_bytes(),
+    ));
     let now = Instant::now();
     let mut s = store().lock().expect("continuity store");
     if s.last_cleanup
