@@ -141,14 +141,21 @@ idle.linux.2000.rss_kb    77_492  10
 # 12,216, 12,216 and 12,220 KB over master's last five idle runs, where the read
 # failed; the budget is the median of the four. macos-15 (17,216 and 17,232 KB) and
 # windows-2025 (17,496 and 8,232 KB) stayed inside their ceilings and keep their budgets.
+# 2026-12-19: both macOS RSS budgets re-measured in #311. The built-in models.json the
+# idle scripts read at start grew from 150 to 225 models (router-for-me/models 0a760880),
+# and macOS has no heap trim, so the larger parse stays resident. Two idle runs on
+# bdc2c7d read 18,368 and 19,264 KB on macos-15 and 14,268 and 14,484 KB on
+# macos-15-intel, against 17,440 to 17,984 and 12,592 to 13,160 KB on #310; each budget
+# is the median of the two. windows-2025 (17,704 and 8,236 KB) stayed inside its ceiling
+# and keeps its budget.
 idle.macos-arm64.1.cpu_ms           20   0
 idle.macos-arm64.1.idle_wakeups      3   0
 idle.macos-arm64.1.threads           6   0
-idle.macos-arm64.1.rss_kb       16_592  10
+idle.macos-arm64.1.rss_kb       18_816  10
 idle.macos-x86_64.1.cpu_ms          20   0
 idle.macos-x86_64.1.idle_wakeups     3   0
 idle.macos-x86_64.1.threads          6   0
-idle.macos-x86_64.1.rss_kb      12_994  10
+idle.macos-x86_64.1.rss_kb      14_376  10
 idle.windows.1.cpu_ms         20   0
 idle.windows.1.threads         7   0
 idle.windows.1.rss_kb     16_300  10
