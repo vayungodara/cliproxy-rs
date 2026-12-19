@@ -543,7 +543,7 @@ async fn deeply_nested_body_skips_prefix_matching() {
 }
 
 /// Go v8.0.35: a service account whose `base_url` Go's URL parser refuses fails with the
-/// parse error after one token exchange (`oa_sa_escaped_base` in vertex_go_v8.0.35.json); the statusless error starts no retry round and
+/// parse error (naming the v8.1 ba06ec58 `global` default location) after one token exchange (`oa_sa_escaped_base` in vertex_go_v8.0.35.json); the statusless error starts no retry round and
 /// cools the model, so the next request is refused without another token exchange.
 #[tokio::test]
 async fn vertex_openapi_refused_url_cools_the_model_without_retry_rounds() {
@@ -602,7 +602,7 @@ async fn vertex_openapi_refused_url_cools_the_model_without_retry_rounds() {
     .await;
     let body = r#"{"model":"gemini-2.5-flash","messages":[{"role":"user","content":"hi"}]}"#;
     let parse = format!(
-        r#"parse \"http://%31%32%37.0.0.1:{port}/v1/projects/proj-1/locations/us-central1/endpoints/openapi/chat/completions\": invalid URL escape \"%31\""#
+        r#"parse \"http://%31%32%37.0.0.1:{port}/v1/projects/proj-1/locations/global/endpoints/openapi/chat/completions\": invalid URL escape \"%31\""#
     );
     let (status, _, text) = post(&url, "/v1/chat/completions", body).await;
     assert_eq!(status, 500, "{text}");
@@ -680,5 +680,142 @@ async fn vertex_request_scoped_errors_continue_to_the_next_key() {
         assert_eq!(status, want_status, "rule {rule:?}: {text}");
         let keys: Vec<String> = seen.lock().unwrap().iter().filter_map(|s| s.1.clone()).collect();
         assert_eq!(keys, want_keys, "rule {rule:?}");
+    }
+}
+
+/// A runtime with two Gemini or Vertex API keys at `up`, the first preferred, and the
+/// first key's credential ID.
+fn two_keys(provider: &str, up: &str) -> (Arc<cpa_server::Runtime>, String) {
+    let base = if provider == "vertex" {
+        format!("{up}/api")
+    } else {
+        format!("{up}/")
+    };
+    let config = Config::parse(&format!(
+        "{}access:\n  api-keys: [client-key]\napi-keys:\n  {provider}:\n    - base-url: {base}\n      models:\n        - name: gemini-2.5-flash\n      keys:\n        - api-key: key-first\n          priority: 10\n        - api-key: key-second\n",
+        auth_dir_line()
+    ))
+    .unwrap();
+    let credentials = cpa_core::config::credentials::from_config(&config);
+    let first = credentials
+        .iter()
+        .find(|c| c.attributes.get("api_key").map(String::as_str) == Some("key-first"))
+        .unwrap()
+        .id
+        .clone();
+    let executors = Executors {
+        claude: ClaudeExecutor::new("http://127.0.0.1:1").unwrap(),
+        codex: Default::default(),
+        devices: Default::default(),
+        openai: Default::default(),
+        google: Default::default(),
+    };
+    (
+        Arc::new(cpa_server::testing::runtime(config, credentials, executors)),
+        first,
+    )
+}
+
+/// The upstream API key of each request, answering `key-first` with `first` (status,
+/// body) and every other key with [`ANSWER`].
+async fn keyed(first: (u16, String)) -> (String, Arc<Mutex<Vec<String>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let up = serve(axum::Router::new().fallback(move |req: Request| {
+        let (log, first) = (log.clone(), first.clone());
+        async move {
+            let key = req
+                .headers()
+                .get("x-goog-api-key")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            log.lock().unwrap().push(key.clone());
+            let (status, body) = if key == "key-first" {
+                first
+            } else {
+                (200, ANSWER.to_owned())
+            };
+            (
+                axum::http::StatusCode::from_u16(status).unwrap(),
+                [("content-type", "application/json")],
+                body,
+            )
+                .into_response()
+        }
+    }))
+    .await;
+    (up, seen)
+}
+
+/// Go v8.1 cf07c78a: a 200 that ended with MALFORMED_FUNCTION_CALL and no output fails
+/// over to the next key, and the transient 502 does not cool the first key, so the next
+/// request tries it first again. v8.0.35 answered the empty 200.
+#[tokio::test]
+async fn zero_output_answer_fails_over_without_cooling_the_key() {
+    let empty = r#"{"candidates":[{"content":{"role":"model","parts":[]},"finishReason":"MALFORMED_FUNCTION_CALL","index":0}],"usageMetadata":{"promptTokenCount":4,"totalTokenCount":4}}"#;
+    for provider in ["gemini", "vertex"] {
+        let (up, seen) = keyed((200, empty.to_owned())).await;
+        let (rt, first) = two_keys(provider, &up);
+        let url = serve(router(rt.clone())).await;
+        for round in 1..=2 {
+            let (status, _, text) = post(&url, "/v1beta/models/gemini-2.5-flash:generateContent", HI).await;
+            assert_eq!(status, 200, "{provider} round {round}: {text}");
+            assert!(text.contains(r#""text":"ok""#), "{provider} round {round}: {text}");
+            assert!(
+                rt.store().cooldowns(&first).is_empty(),
+                "{provider}: the first key cooled"
+            );
+        }
+        assert_eq!(
+            *seen.lock().unwrap(),
+            ["key-first", "key-second", "key-first", "key-second"],
+            "{provider}"
+        );
+    }
+}
+
+/// Go v8.1 ed1c23f9: a Gemini or Vertex 429 cools the key until its RetryInfo delay,
+/// where v8.0.35 backed off for one second. A stated delay past
+/// `routing.cooldown.max-trusted-cooldown` (one hour by default) is cut to the bound and
+/// the stated reset kept (cliproxy-rs, DIFFERENCES-FROM-GO.md).
+#[tokio::test]
+async fn retry_info_sets_the_cooldown_within_the_trusted_bound() {
+    let hour = std::time::Duration::from_secs(3600);
+    for provider in ["gemini", "vertex"] {
+        for (delay, want_remaining, want_recover) in [
+            ("120s", std::time::Duration::from_secs(120), None),
+            ("7200s", hour, Some(2 * hour)),
+        ] {
+            let quota = format!(
+                r#"{{"error":{{"code":429,"message":"Resource has been exhausted.","status":"RESOURCE_EXHAUSTED","details":[{{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"{delay}"}}]}}}}"#
+            );
+            let (up, _) = keyed((429, quota)).await;
+            let (rt, first) = two_keys(provider, &up);
+            let url = serve(router(rt.clone())).await;
+            let (status, _, text) = post(&url, "/v1beta/models/gemini-2.5-flash:generateContent", HI).await;
+            assert_eq!(status, 200, "{provider} {delay}: the second key answers: {text}");
+            let cooling = rt.store().cooldowns(&first);
+            let remaining = cooling
+                .iter()
+                .map(|c| c.remaining)
+                .max()
+                .expect("the 429 cools the key");
+            assert!(
+                remaining <= want_remaining && remaining + std::time::Duration::from_secs(30) > want_remaining,
+                "{provider} {delay}: {remaining:?}"
+            );
+            let recover = cooling.iter().filter_map(|c| c.recover_in).max();
+            match want_recover {
+                None => assert_eq!(recover, None, "{provider} {delay}"),
+                Some(want) => {
+                    let recover = recover.expect("stated reset kept");
+                    assert!(
+                        recover <= want && recover + std::time::Duration::from_secs(30) > want,
+                        "{provider} {delay}: {recover:?}"
+                    );
+                }
+            }
+        }
     }
 }

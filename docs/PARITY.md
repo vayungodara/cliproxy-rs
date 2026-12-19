@@ -51,8 +51,6 @@ The compatibility target stays v8.0.35. This list covers upstream changes up to 
 Providers and requests:
 
 - Codex CLI's automatic compaction (`compaction_trigger`) is answered locally for `codex-api-key` models with `is-compat: true` (v8.0.64). cliproxy-rs answers it for `openai-compatibility` providers in its own way; see the compaction v2 entry under [Deliberate differences](DIFFERENCES-FROM-GO.md#deliberate-differences).
-- Gemini and Antigravity answers to Chat Completions clients use `finish_reason: "length"` when the token limit is reached. cliproxy-rs sends `"max_tokens"`, as v8.0.35 does (v8.0.68).
-- Vertex credentials default to the `global` location instead of `us-central1` (v8.0.43).
 - `gpt-image-2.6` and `grok-imagine-video-1.5-lite`, which need code and not only catalog entries (v8.0.56, v8.0.51).
 
 Claude, Codex and Antigravity accounts:

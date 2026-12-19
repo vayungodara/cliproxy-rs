@@ -215,6 +215,32 @@ fn recorded_iat(s: &Value) -> Option<i64> {
     serde_json::from_slice::<Value>(&claims).ok()?["iat"].as_i64()
 }
 
+/// v8.1 ba06ec58 (DIFFERENCES-FROM-GO.md): a credential without a location reaches the
+/// global endpoint where the v8.0.35 recordings show the us-central1 default, in the
+/// requests and in errors that quote the URL. Requests to a configured base (`UPSTREAM`)
+/// keep the location their base names.
+fn v81_global_default(cred: &Credential, s: &Value) -> Value {
+    let mut s = s.clone();
+    if cred.str("location").is_some_and(|l| !l.trim().is_empty()) {
+        return s;
+    }
+    let rewrite = |text: &mut Value| {
+        let Some(t) = text.as_str().filter(|t| !t.contains("\r\nHost: UPSTREAM\r\n")) else {
+            return;
+        };
+        *text = Value::String(t.replacen("/locations/us-central1/", "/locations/global/", 1).replacen(
+            "\r\nHost: us-central1-aiplatform.googleapis.com\r\n",
+            "\r\nHost: aiplatform.googleapis.com\r\n",
+            1,
+        ));
+    };
+    s["requests"].as_array_mut().into_iter().flatten().for_each(rewrite);
+    if s["error"]["message"].is_string() {
+        rewrite(&mut s["error"]["message"]);
+    }
+    s
+}
+
 #[tokio::test]
 async fn go_reference_scenarios() {
     let scenarios = fixture()["scenarios"].as_array().unwrap();
@@ -249,6 +275,7 @@ async fn go_reference_scenarios() {
             .replace("PROXY", &proxy.addr);
         let cfg = Config::parse(&config).unwrap();
         let cred = credential(s, &cfg, &plain.addr, &proxy.addr);
+        let s = &v81_global_default(&cred, s);
         if let Some(iat) = recorded_iat(s) {
             NOW.store(iat + 10, Ordering::SeqCst);
         }
@@ -390,6 +417,16 @@ async fn go_reference_scenarios() {
             );
         }
         crate::gemini::tests::check_refused_capture(name, s, &mut events);
+        if name == "key_claude_malformed_execute" {
+            // v8.1 cf07c78a (DIFFERENCES-FROM-GO.md): the zero-output check answers the
+            // 502 v8.0.35's translator gave, and Go v8.1 logs it (`RecordAPIResponseError`).
+            let message = s["error"]["message"].as_str().unwrap().to_owned();
+            assert_eq!(
+                events.pop_front(),
+                Some(crate::gemini::tests::Captured::Error(message)),
+                "{name}: zero-output error capture"
+            );
+        }
         assert!(events.is_empty(), "{name}: extra captures {events:?}");
         plain.task.abort();
         proxy.task.abort();
@@ -466,7 +503,16 @@ fn vertex_import_matches_go() {
             let content = std::fs::read_to_string(entry.path()).unwrap();
             files.insert(entry.file_name().to_string_lossy().into_owned(), Value::String(content));
         }
-        assert_eq!(Value::Object(files), case["files"], "{name}");
+        // v8.1 ba06ec58 (DIFFERENCES-FROM-GO.md): the import writes the global location
+        // where v8.0.35 wrote us-central1.
+        let want_files = serde_json::to_string(&case["files"])
+            .unwrap()
+            .replace(r#"\"location\": \"us-central1\""#, r#"\"location\": \"global\""#);
+        assert_eq!(
+            Value::Object(files),
+            serde_json::from_str::<Value>(&want_files).unwrap(),
+            "{name}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
