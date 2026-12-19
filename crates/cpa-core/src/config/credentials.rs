@@ -148,18 +148,6 @@ struct Key {
     interactions: bool,
 }
 
-const SHARED: &[&str] = &[
-    "priority",
-    "prefix",
-    "proxy-url",
-    "headers",
-    "models",
-    "excluded-models",
-    "disable-cooling",
-    "request-retry",
-    "request-scoped-errors",
-];
-
 fn groups<'a>(cfg: &'a Config, family: &str) -> &'a [Value] {
     cfg.document
         .get("api-keys")
@@ -185,7 +173,7 @@ fn expand(cfg: &Config, family: &str) -> Vec<((usize, usize), serde_yaml_ng::Map
             let mut item = serde_yaml_ng::Mapping::new();
             for (field, value) in group {
                 let name = field.as_str().unwrap_or_default();
-                if name == "base-url" || SHARED.contains(&name) {
+                if name == "base-url" || super::document::is_group_field(family, name) {
                     item.insert(field.clone(), value.clone());
                 }
             }
@@ -275,6 +263,7 @@ fn sanitized(cfg: &Config, family: &str) -> Vec<Key> {
             k.base_url = k.base_url.trim().to_owned();
             k.proxy_url = k.proxy_url.trim().to_owned();
             k.excluded = normalize_excluded(&k.excluded);
+            k.rules = sanitize_rules(&k.rules);
             // SanitizeVertexCompatKeys drops models without a name; since v8.0.35
             // (d9451cb6) a model without an alias stays and registers under its name.
             k.models = std::mem::take(&mut k.models)
@@ -391,6 +380,37 @@ fn excluded_union(lists: &[&[String]]) -> Vec<String> {
         .collect();
     set.sort();
     set
+}
+
+/// Go v8.1 `sanitizeRequestScopedErrorRules` (30a7c3bd), applied to `vertex` keys only:
+/// trimmed non-empty patterns, a trimmed lowercase action, and rules missing a positive
+/// status, a pattern or an action dropped.
+fn sanitize_rules(rules: &[Value]) -> Vec<Value> {
+    let trimmed = |r: &Value, key: &str| -> Vec<Value> {
+        strings(r.get(key))
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(Value::from)
+            .collect()
+    };
+    rules
+        .iter()
+        .filter_map(|r| {
+            let status = int(r.get("status")).unwrap_or(0);
+            let (patterns, regexes) = (trimmed(r, "match"), trimmed(r, "match-regexr"));
+            let action = text(r.get("action")).trim().go_lower();
+            if status <= 0 || (patterns.is_empty() && regexes.is_empty()) || action.is_empty() {
+                return None;
+            }
+            let mut out = serde_yaml_ng::Mapping::new();
+            out.insert("status".into(), status.into());
+            out.insert("match".into(), Value::Sequence(patterns));
+            out.insert("match-regexr".into(), Value::Sequence(regexes));
+            out.insert("action".into(), action.into());
+            Some(Value::Mapping(out))
+        })
+        .collect()
 }
 
 fn rules_json(rules: &[Value]) -> Json {
@@ -703,6 +723,9 @@ fn synthesize(cfg: &Config) -> Vec<(Credential, Option<KeyLocation>)> {
         }
         if let Some(v) = k.request_retry.filter(|v| *v >= 0) {
             meta.insert("request_retry".into(), v.into());
+        }
+        if !k.rules.is_empty() {
+            meta.insert("request_scoped_errors".into(), rules_json(&k.rules));
         }
         let d = Draft {
             origin: k.origin,
@@ -1819,6 +1842,46 @@ mod tests {
                 a["metadata"]
             );
         }
+    }
+
+    /// Go v8.1 30a7c3bd and 4cadbf1e: a Vertex group's `request-scoped-errors` reach
+    /// each key's credential sanitized (a key's own list replaces the group's), and a
+    /// model's `max-context-length` sets its advertised context window.
+    #[test]
+    fn vertex_keys_carry_request_scoped_errors_and_context_length() {
+        let cfg = Config::parse(
+            "api-keys:\n  vertex:\n    - base-url: https://vertex.invalid\n      request-scoped-errors:\n        \
+             - {status: 429, match: [' quota ', ''], action: ' STOP-and-Cooldown '}\n        \
+             - {status: 0, match: [x], action: stop}\n        - {status: 400, match: [' '], action: stop}\n      \
+             models:\n        - {name: gemini-3-pro, alias: g3, max-context-length: 1048576}\n        - {name: gemini-3-flash}\n      \
+             keys:\n        - api-key: vk-group\n        - api-key: vk-own\n          \
+             request-scoped-errors: [{status: 400, match-regexr: ['^bad'], action: continue}]\n",
+        )
+        .unwrap();
+        let creds = from_config(&cfg);
+        let rules = |key: &str| {
+            let c = creds
+                .iter()
+                .find(|c| c.attributes.get("api_key").map(String::as_str) == Some(key))
+                .unwrap();
+            c.metadata.get("request_scoped_errors").cloned()
+        };
+        assert_eq!(
+            rules("vk-group"),
+            Some(serde_json::json!([{"status": 429, "match": ["quota"], "action": "stop-and-cooldown"}]))
+        );
+        assert_eq!(
+            rules("vk-own"),
+            Some(serde_json::json!([{"status": 400, "match-regexr": ["^bad"], "action": "continue"}]))
+        );
+        let vertex = creds.iter().find(|c| c.provider == "vertex").unwrap();
+        let aliases = crate::registry::dynamic::global_aliases(&cfg);
+        let windows: BTreeMap<String, i64> = crate::registry::dynamic::models_for(&cfg, &aliases, vertex, 0)
+            .into_iter()
+            .map(|m| (m.id, m.max_context_length))
+            .collect();
+        assert_eq!(windows["g3"], 1_048_576);
+        assert_eq!(windows["gemini-3-flash"], 0);
     }
 
     /// Go v8.0.35 `buildVertexCompatConfigModels` after the config load's sanitizer

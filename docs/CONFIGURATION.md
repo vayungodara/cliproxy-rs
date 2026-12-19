@@ -216,6 +216,51 @@ The key is read once at start from the `-config` file (`./config.yaml` by defaul
 
 This setting exists only in cliproxy-rs. CLIProxyAPI starts with it in the file and keeps it through v0 Management API saves, but any v8 configuration write comments it out, and uploading a whole `config.yaml` that contains it is refused. With a config shared between the two servers, use `TOKIO_WORKER_THREADS`. See [DIFFERENCES-FROM-GO.md](DIFFERENCES-FROM-GO.md).
 
+## CLIProxyAPI v8.1 settings
+
+A config written for CLIProxyAPI v8.1.31 loads, in the current or the older flat layout, and saves through the v8 Management API keep its v8.1 settings instead of moving them into comments. Saves through the older `/v0/management` key-list endpoints still drop the v8.1 fields of the list they rewrite. Values are checked as Go checks them; for example, a `disable-image-generation` other than `true`, `false`, `chat` or `passthrough` refuses the config. Two v8.1 settings work as in Go:
+
+- `request-scoped-errors` on a `vertex` group or key ([`30a7c3bd`](https://github.com/router-for-me/CLIProxyAPI/commit/30a7c3bd)) classifies that key's upstream errors, as on the other providers' keys. A key's own list replaces the group's. Patterns are trimmed and rules without a positive `status`, a pattern or an `action` are dropped, as in Go.
+- `max-context-length` on a `vertex` model ([`4cadbf1e`](https://github.com/router-for-me/CLIProxyAPI/commit/4cadbf1e)) sets the context window the model list reports.
+
+The others are accepted but do nothing yet. Each one a config sets is named in a warning when the config loads or reloads, such as `config: server.shutdown-timeout (CLIProxyAPI v8.1) is not supported yet and has no effect`. The warning never includes the value.
+
+| Setting | Go commit |
+|---|---|
+| `server.server-id` (Go writes it on start) | [`69607634`](https://github.com/router-for-me/CLIProxyAPI/commit/69607634) |
+| `server.shutdown-timeout` | [`73b86c7f`](https://github.com/router-for-me/CLIProxyAPI/commit/73b86c7f) |
+| `server.kv-store` | [`ec14dc47`](https://github.com/router-for-me/CLIProxyAPI/commit/ec14dc47), [`1d16ee48`](https://github.com/router-for-me/CLIProxyAPI/commit/1d16ee48) |
+| `server.response-compression`, `upstream.codex.upstream-request-compression`, `upstream.codex.upstream-request-compression-min-bytes`, `upstream.codex.websocket-compression` | [`064e008b`](https://github.com/router-for-me/CLIProxyAPI/commit/064e008b) |
+| `upstream.claude.upstream-request-compression` | [`57bf1812`](https://github.com/router-for-me/CLIProxyAPI/commit/57bf1812) |
+| `routing.session-affinity-rebind-on-models` | [`e4c08be1`](https://github.com/router-for-me/CLIProxyAPI/commit/e4c08be1) |
+| `routing.cooldown.status-code` | [`b2e05a91`](https://github.com/router-for-me/CLIProxyAPI/commit/b2e05a91) |
+| `requests.payload.replace` | [`f00a3d39`](https://github.com/router-for-me/CLIProxyAPI/commit/f00a3d39), [`cc1d5d78`](https://github.com/router-for-me/CLIProxyAPI/commit/cc1d5d78), [`25501b6b`](https://github.com/router-for-me/CLIProxyAPI/commit/25501b6b), [`9f6672f5`](https://github.com/router-for-me/CLIProxyAPI/commit/9f6672f5) |
+| `multimedia.codex-video` | [`d07379ab`](https://github.com/router-for-me/CLIProxyAPI/commit/d07379ab) |
+| `client.codex.extra-user-agents` | [`fa312c2b`](https://github.com/router-for-me/CLIProxyAPI/commit/fa312c2b) |
+| `client.claude.show-codex-commentary` | [`cc4b9949`](https://github.com/router-for-me/CLIProxyAPI/commit/cc4b9949) |
+| `upstream.claude.server-side-fallback` | [`fa11a573`](https://github.com/router-for-me/CLIProxyAPI/commit/fa11a573) |
+| `upstream.claude.cloak` and, on Claude keys, `cloak.entrypoint`, `cloak.system-prompt-prefix`, `cloak.system-prompt-prefix-file` | [`63eb891f`](https://github.com/router-for-me/CLIProxyAPI/commit/63eb891f) |
+| `cloak.cache-ttl` (`upstream.claude.cloak` and Claude keys) | [`bb282dba`](https://github.com/router-for-me/CLIProxyAPI/commit/bb282dba) |
+| `cloak.caller-system-as-reminder` (`upstream.claude.cloak` and Claude keys) | [`0fa60fe5`](https://github.com/router-for-me/CLIProxyAPI/commit/0fa60fe5) |
+| `upstream.claude.header-defaults.native-entrypoints` | [`6d4102f3`](https://github.com/router-for-me/CLIProxyAPI/commit/6d4102f3) |
+| `oauth.providers.claude.oauth-include-create-api-key` | [`d0ee9ca7`](https://github.com/router-for-me/CLIProxyAPI/commit/d0ee9ca7) |
+| `upstream.meta` (its `connection-pool`) | [`d8981c87`](https://github.com/router-for-me/CLIProxyAPI/commit/d8981c87) |
+| `connection-pool` on any `api-keys` group or key | [`bf834311`](https://github.com/router-for-me/CLIProxyAPI/commit/bf834311), [`8643ea56`](https://github.com/router-for-me/CLIProxyAPI/commit/8643ea56) |
+| `disable-image-generation` on a `codex` group or key | [`a44702ef`](https://github.com/router-for-me/CLIProxyAPI/commit/a44702ef) |
+| `http-to-websockets` on `codex`, `xai` and `meta` keys | [`39c5cfce`](https://github.com/router-for-me/CLIProxyAPI/commit/39c5cfce) |
+| `allow-vertex-signatures` on `gemini` and `interactions` groups and keys | [`fcf3cfc2`](https://github.com/router-for-me/CLIProxyAPI/commit/fcf3cfc2) |
+| `stream-function-call-arguments` on `vertex` groups and keys | [`60c4f9a7`](https://github.com/router-for-me/CLIProxyAPI/commit/60c4f9a7) |
+| `openapi` on `vertex` keys and models and on `oauth.model-alias` and `oauth.settings` entries, `openapi-location` on `vertex` keys | [`d44f8682`](https://github.com/router-for-me/CLIProxyAPI/commit/d44f8682) |
+| `thinking.modes` on `api-keys` models | [`d059100f`](https://github.com/router-for-me/CLIProxyAPI/commit/d059100f) |
+| `sensitive-words-replace`, `sensitive-patterns-replace` (Antigravity, Devin, Claude key `cloak`) | [`9a7e1e6b`](https://github.com/router-for-me/CLIProxyAPI/commit/9a7e1e6b), [`905e70c4`](https://github.com/router-for-me/CLIProxyAPI/commit/905e70c4) |
+| `oauth.providers.antigravity`: `refresh-mode`, `refresh-lead`, `gzip-request-min-bytes`, `preserve-stream-usage-metadata`, `user-agent-platform`, `strict-hub-envelope`, `connection-pool.reuse-within-turn`, `connection-pool.share-with-probes` | [`dfeb3a86`](https://github.com/router-for-me/CLIProxyAPI/commit/dfeb3a86) |
+| `oauth.providers.antigravity.tos-pause-window` | [`5a351d95`](https://github.com/router-for-me/CLIProxyAPI/commit/5a351d95) |
+| `oauth.providers.antigravity`: `aicode-endpoint-mode`, `skip-refresh-on-tos-violation` | [`b90c5a58`](https://github.com/router-for-me/CLIProxyAPI/commit/b90c5a58) |
+| `oauth.providers.devin.model-level-cooling` | [`1c0d1cd5`](https://github.com/router-for-me/CLIProxyAPI/commit/1c0d1cd5) |
+| `oauth.providers.google-ultra` | [`8aaf875c`](https://github.com/router-for-me/CLIProxyAPI/commit/8aaf875c) |
+
+Two `gemini`, `interactions` or `vertex` keys that differ only in `connection-pool` count as one key here, as in Go v8.0.35; Go v8.1 keeps both.
+
 ## Environment
 
 - `MANAGEMENT_PASSWORD`: the management key, instead of `management.secret-key`.

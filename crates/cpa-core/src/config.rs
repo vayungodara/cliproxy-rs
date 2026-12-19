@@ -22,6 +22,7 @@ mod schema;
 mod text;
 mod timestamp;
 mod trusted;
+mod unsupported;
 mod validate;
 pub use binary::{PLAIN as PLAIN_SCALAR, double_quoted as yaml_double_quoted};
 pub use document::{ConfigDocument, archive_comments, credential_error, is_v8_layout, v8_group_error, v8_layout_error};
@@ -988,6 +989,9 @@ impl Config {
     /// bytes it parsed.
     pub fn load_text(path: &Path, text: &str) -> anyhow::Result<Self> {
         let mut config = Self::parse(text)?;
+        for key in config.unsupported_keys() {
+            tracing::warn!("config: {key} (CLIProxyAPI v8.1) is not supported yet and has no effect");
+        }
         if !config.management.secret_key.is_empty() && !is_bcrypt(&config.management.secret_key) {
             let hash = bcrypt::hash(&config.management.secret_key, 10)?;
             // Go hashes in memory and persists best-effort (a read-only mount starts).
@@ -1062,6 +1066,12 @@ impl Config {
             plugin_configs,
             derived: Derived::default(),
         })
+    }
+
+    /// CLIProxyAPI v8.1 settings this config sets that load but have no behaviour yet
+    /// (docs/CONFIGURATION.md), as v8 paths with list items written `[]`.
+    pub fn unsupported_keys(&self) -> std::collections::BTreeSet<String> {
+        unsupported::present(&self.document)
     }
 
     /// `access.allow-open-access` (cliproxy-rs only, off by default): with no client keys,
@@ -2038,5 +2048,143 @@ oauth-excluded-models: {{c: [{numbers}]}}
             .map(|m| (m.id, m.display_name))
             .collect();
         assert!(models.contains(&("0x1F/a".into(), "1.50".into())), "{models:?}");
+    }
+}
+
+#[cfg(test)]
+mod v81_tests {
+    use super::*;
+
+    /// A config written for CLIProxyAPI v8.1.31. cliproxy-rs 0.4.7 refuses it: the
+    /// Vertex group's `connection-pool` is an unsupported group field, and without it
+    /// `request-scoped-errors` is an unknown setting.
+    const V81: &str = r#"
+config-version: 8
+server:
+  server-id: 9b2f3c1e-4d5a-4b6c-8d7e-0f1a2b3c4d5e
+  shutdown-timeout: 30
+  kv-store: {path: kv.db, sync-mode: interval, ttl-refresh-threshold: 0.5}
+  response-compression: {enabled: true, min-bytes: 1024}
+routing:
+  session-affinity-rebind-on-models: [claude-*]
+  cooldown: {status-code: 529}
+requests:
+  payload:
+    replace:
+      - models: [{name: gpt-*}]
+        target: {role: user, positions: [1]}
+        replacements: [{secret: redacted}, {pattern: "a+", replacement: b}]
+upstream:
+  claude:
+    server-side-fallback: false
+    cloak: {cache-ttl: 1h}
+    header-defaults: {native-entrypoints: [cli]}
+  meta:
+    connection-pool: {enabled: true}
+api-keys:
+  vertex:
+    - name: vertex-1
+      base-url: https://vertex.invalid
+      request-scoped-errors:
+        - {status: 429, match: [quota], action: stop}
+      connection-pool: {enabled: true, idle-conn-timeout: 300s}
+      stream-function-call-arguments: true
+      models:
+        - {name: gemini-3-pro, alias: g3, max-context-length: 1048576}
+      keys:
+        - api-key: vk-fake
+          openapi-location: us
+  codex:
+    - name: codex-1
+      base-url: https://codex.invalid
+      disable-image-generation: chat
+      keys:
+        - api-key: ck-fake
+          connection-pool: {enabled: false}
+          http-to-websockets: true
+          models:
+            - {name: gpt-6, thinking: {levels: [high], modes: [ultra]}}
+"#;
+
+    #[test]
+    fn v81_config_loads_and_names_keys_without_behaviour() {
+        let cfg = Config::parse(V81).unwrap();
+        let unsupported: Vec<String> = cfg.unsupported_keys().into_iter().collect();
+        assert_eq!(
+            unsupported,
+            [
+                "api-keys.codex[].disable-image-generation",
+                "api-keys.codex[].keys[].connection-pool",
+                "api-keys.codex[].keys[].http-to-websockets",
+                "api-keys.codex[].keys[].models[].thinking.modes",
+                "api-keys.vertex[].connection-pool",
+                "api-keys.vertex[].keys[].openapi-location",
+                "api-keys.vertex[].stream-function-call-arguments",
+                "requests.payload.replace",
+                "routing.cooldown.status-code",
+                "routing.session-affinity-rebind-on-models",
+                "server.kv-store",
+                "server.response-compression",
+                "server.server-id",
+                "server.shutdown-timeout",
+                "upstream.claude.cloak",
+                "upstream.claude.header-defaults.native-entrypoints",
+                "upstream.claude.server-side-fallback",
+                "upstream.meta",
+            ]
+        );
+        // Strict validation (management writes) accepts the file too, and the v8
+        // migration keeps every key instead of moving it into a comment.
+        schema::validate(&cfg.document, true).unwrap();
+        let mut migrated = cfg.document.clone();
+        assert!(schema::archive_unknown(&mut migrated).is_empty());
+    }
+
+    /// The new keys are typed as in Go, and Go's per-provider group fields stay narrow.
+    #[test]
+    fn v81_keys_keep_go_types_and_group_rules() {
+        let refused = |from: &str, to: &str| {
+            assert!(V81.contains(from));
+            Config::parse(&V81.replace(from, to)).err().map(|e| e.to_string())
+        };
+        // Go refuses this mode (parseDisableImageGenerationNode).
+        let e = refused("disable-image-generation: chat", "disable-image-generation: sometimes").unwrap();
+        assert!(e.contains("disable-image-generation"), "{e}");
+        assert!(refused("shutdown-timeout: 30", "shutdown-timeout: [30]").is_some());
+        // `stream-function-call-arguments` is a group field for vertex only.
+        let e = refused(
+            "      disable-image-generation: chat\n",
+            "      stream-function-call-arguments: true\n",
+        )
+        .unwrap();
+        assert!(e.contains("group field stream-function-call-arguments"), "{e}");
+    }
+
+    /// Go v8.1.31 `buildV8Paths`: the new flat legacy keys move to their v8 paths, and a
+    /// legacy `vertex-api-key` entry's rules and pool become group settings.
+    #[test]
+    fn v81_legacy_keys_move_to_v8_paths() {
+        let cfg = Config::parse(
+            "shutdown-timeout: 15\ncooldown-status-code: 529\ncodex: {upstream-request-compression: true}\n\
+             claude: {server-side-fallback: true, oauth-include-create-api-key: false}\n\
+             vertex-api-key:\n  - api-key: vk-fake\n    base-url: https://vertex.invalid\n    \
+             request-scoped-errors: [{status: 400, match: [x], action: continue}]\n    connection-pool: {enabled: true}\n",
+        )
+        .unwrap();
+        let doc = cfg.document.as_mapping().unwrap();
+        for (path, want) in [
+            ("server.shutdown-timeout", "15"),
+            ("routing.cooldown.status-code", "529"),
+            ("upstream.codex.upstream-request-compression", "true"),
+            ("upstream.claude.server-side-fallback", "true"),
+            ("oauth.providers.claude.oauth-include-create-api-key", "false"),
+        ] {
+            let got = lookup(doc, path).map(go_string);
+            assert_eq!(got.as_deref(), Some(want), "{path}");
+        }
+        let group = &cfg.document["api-keys"]["vertex"][0];
+        assert_eq!(group["request-scoped-errors"][0]["action"].as_str(), Some("continue"));
+        assert_eq!(group["connection-pool"]["enabled"].as_bool(), Some(true));
+        assert!(group["keys"][0].get("request-scoped-errors").is_none());
     }
 }
