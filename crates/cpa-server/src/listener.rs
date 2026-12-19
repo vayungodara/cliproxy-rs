@@ -184,11 +184,15 @@ pub async fn serve_draining(
         let (app, management, tls) = (app.clone(), management.clone(), tls.clone());
         let deadline = tokio::time::Instant::now() + HANDSHAKE_DEADLINE;
         tokio::spawn(async move {
+            let mut watcher = watcher;
             let Some(acceptor) = tls else {
                 let mut first = [0u8; 1];
-                match tokio::time::timeout_at(deadline, stream.peek(&mut first)).await {
-                    Ok(Ok(n)) if n > 0 => {}
-                    _ => return,
+                let peeked = before_drain(&mut watcher, async {
+                    matches!(tokio::time::timeout_at(deadline, stream.peek(&mut first)).await, Ok(Ok(n)) if n > 0)
+                        .then_some(())
+                });
+                if peeked.await.is_none() {
+                    return;
                 }
                 if crate::resp::is_resp_prefix(first[0]) {
                     drop(watcher);
@@ -199,7 +203,7 @@ pub async fn serve_draining(
                 }
                 return serve_connection(stream, peer, app, false, watcher).await;
             };
-            let Some(mut tls) = handshake(&acceptor, stream, peer, deadline).await else {
+            let Some(mut tls) = before_drain(&mut watcher, handshake(&acceptor, stream, peer, deadline)).await else {
                 return;
             };
             match tls.ssl().selected_alpn_protocol() {
@@ -207,9 +211,14 @@ pub async fn serve_draining(
                 Some(b"http/1.1") => return serve_connection(tls, peer, app, false, watcher).await,
                 _ => {}
             }
-            let first = match tokio::time::timeout_at(deadline, tokio::io::AsyncReadExt::read_u8(&mut tls)).await {
-                Ok(Ok(byte)) => byte,
-                _ => return,
+            let read = before_drain(&mut watcher, async {
+                tokio::time::timeout_at(deadline, tokio::io::AsyncReadExt::read_u8(&mut tls))
+                    .await
+                    .ok()?
+                    .ok()
+            });
+            let Some(first) = read.await else {
+                return;
             };
             let io = Prefixed {
                 first: Some(first),
@@ -229,6 +238,21 @@ pub async fn serve_draining(
     let _ = drain.send(());
     drain.closed().await;
     Ok(())
+}
+
+/// Runs a protocol-detection step (sniffing, the TLS handshake) unless the server starts
+/// draining first: a connection that has sent no request yet then closes instead of
+/// holding the drain until the handshake deadline, as Go's `Shutdown` closes new idle
+/// connections.
+async fn before_drain<T>(
+    watcher: &mut tokio::sync::watch::Receiver<()>,
+    step: impl std::future::Future<Output = Option<T>>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        out = step => out,
+        Ok(()) = watcher.changed() => None,
+    }
 }
 
 /// A stream whose first byte was already read for sniffing (Go `bufferedConn`).
@@ -637,8 +661,9 @@ mod tests {
     }
 
     /// Go v8.1 `Server.Stop` with `server.shutdown-timeout` (73b86c7f), a listed
-    /// addition: a drain refuses new connections, closes idle keep-alive ones, lets the
-    /// in-flight request finish and returns without waiting for an upgraded WebSocket.
+    /// addition: a drain refuses new connections, closes idle keep-alive ones and ones
+    /// that have sent nothing yet, lets the in-flight request finish and returns without
+    /// waiting for an upgraded WebSocket.
     #[tokio::test]
     async fn drain_finishes_in_flight_requests_only() {
         use std::time::Duration;
@@ -673,6 +698,9 @@ mod tests {
             let _ = stopped.await;
         }));
 
+        // Connected but silent: still in protocol detection, which must not hold the drain
+        // until the 10 s handshake deadline.
+        let _silent = TcpStream::connect(addr).await.unwrap();
         let mut idle = TcpStream::connect(addr).await.unwrap();
         idle.write_all(b"GET /peer HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
         let mut buf = [0u8; 512];
@@ -705,7 +733,7 @@ mod tests {
         assert!(String::from_utf8_lossy(&reply).ends_with("done"), "{reply:?}");
         tokio::time::timeout(Duration::from_secs(2), server)
             .await
-            .expect("the drain does not wait for the WebSocket")
+            .expect("the drain waits only for HTTP requests in flight")
             .unwrap()
             .unwrap();
         socket.send(wreq::ws::message::Message::text("ping")).await.unwrap();

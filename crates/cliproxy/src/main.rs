@@ -1530,8 +1530,6 @@ async fn serve(
         }
         pprof.shutdown().await;
         advertiser.shutdown().await;
-        // A Codex refresh holding a credential file's lock writes its tokens first.
-        rt.shutdown_codex_refreshes().await;
     };
     tokio::pin!(cleanup);
     if server_done {
@@ -1552,6 +1550,9 @@ async fn serve(
         let _ = tokio::time::timeout(drain, &mut server).await;
     }
     drop(server);
+    // After the drain, so requests it lets finish can still refresh Codex tokens. A
+    // refresh holding a credential file's lock writes its tokens first.
+    rt.shutdown_codex_refreshes().await;
     served
 }
 
