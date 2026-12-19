@@ -207,7 +207,26 @@ pub async fn serve_draining(
                 return;
             };
             match tls.ssl().selected_alpn_protocol() {
-                Some(b"h2") => return serve_connection(tls, peer, app, true, watcher).await,
+                Some(b"h2") => {
+                    // x/net http2 `prefaceTimeout`: the client preface within 10 s. Read its
+                    // first byte here, where a drain can close the connection: hyper's
+                    // graceful_shutdown would keep waiting for the preface.
+                    let preface = tokio::time::Instant::now() + HANDSHAKE_DEADLINE;
+                    let read = before_drain(&mut watcher, async {
+                        tokio::time::timeout_at(preface, tokio::io::AsyncReadExt::read_u8(&mut tls))
+                            .await
+                            .ok()?
+                            .ok()
+                    });
+                    let Some(first) = read.await else {
+                        return;
+                    };
+                    let io = Prefixed {
+                        first: Some(first),
+                        inner: tls,
+                    };
+                    return serve_connection(io, peer, app, true, watcher).await;
+                }
                 Some(b"http/1.1") => return serve_connection(tls, peer, app, false, watcher).await,
                 _ => {}
             }
@@ -658,6 +677,41 @@ mod tests {
             let reply = socket.recv().await.unwrap().unwrap().into_text().unwrap();
             assert_eq!(reply.as_str(), "ping", "{scheme}");
         }
+    }
+
+    /// A drain closes an HTTPS connection that negotiated h2 but has not sent its
+    /// preface, instead of waiting for it.
+    #[tokio::test]
+    async fn drain_closes_h2_connection_awaiting_preface() {
+        let dir = std::env::temp_dir().join(format!("cpa-tls-drain-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cert, key) = self_signed(&dir);
+        let acceptor = tls_acceptor(&cfg(&format!(
+            "server: {{tls: {{enable: true, cert: {cert}, key: {key}}}}}\n"
+        )))
+        .unwrap()
+        .unwrap();
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(serve_draining(tcp, app(), Some(acceptor), None, async {
+            let _ = stopped.await;
+        }));
+        let mut connector = SslConnector::builder(SslMethod::tls()).unwrap();
+        connector.set_verify(SslVerifyMode::NONE);
+        connector.set_alpn_protos(b"\x02h2").unwrap();
+        let ssl = connector.build().configure().unwrap().into_ssl("127.0.0.1").unwrap();
+        let mut tls = tokio_btls::SslStream::new(ssl, TcpStream::connect(addr).await.unwrap()).unwrap();
+        std::pin::Pin::new(&mut tls).connect().await.unwrap();
+        assert_eq!(tls.ssl().selected_alpn_protocol(), Some(&b"h2"[..]));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        stop.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .expect("the drain closes a connection still awaiting its preface")
+            .unwrap()
+            .unwrap();
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Go v8.1 `Server.Stop` with `server.shutdown-timeout` (73b86c7f), a listed
