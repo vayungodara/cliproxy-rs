@@ -74,10 +74,15 @@
 # afc8474, +14 KB .text (+16 KB binary, +6 KB archive) over master's build at 80ce87c
 # in this job (30_131_831 to 30_146_167); the lines below are that job's measurements.
 # The rest of the rise came with master's changes since #148's line.
-size.x86_64-unknown-linux-gnu.binary_bytes   44_725_616  2
-size.x86_64-unknown-linux-gnu.text_bytes     30_146_167  2
-size.x86_64-unknown-linux-gnu.rodata_bytes    8_492_512  2
-size.x86_64-unknown-linux-gnu.archive_bytes  19_024_966  2
+# 2026-12-19: built-in model catalogs from router-for-me/models 0a760880 instead of Go
+# v8.0.35's (#311): +476,659 bytes of embedded JSON in .rodata (models.json +52,915,
+# Codex client catalog +419,065, Devin +4,679). At 6ade9f3 this job read .rodata
+# 8_975_840, over the old budget; the lines below are that job's measurements. The rest
+# of the rise came with master's changes since #255's line.
+size.x86_64-unknown-linux-gnu.binary_bytes   45_336_664  2
+size.x86_64-unknown-linux-gnu.text_bytes     30_255_607  2
+size.x86_64-unknown-linux-gnu.rodata_bytes    8_975_840  2
+size.x86_64-unknown-linux-gnu.archive_bytes  19_186_212  2
 # Crates linked into the binary in two or more versions; a new one fails until it is
 # justified here. 2026-10-05: base64, block-buffer, cpufeatures, crypto-common, digest,
 # getrandom, hashbrown (3), rand, rand_core, sha2, thiserror.

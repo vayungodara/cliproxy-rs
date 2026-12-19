@@ -451,7 +451,7 @@ mod tests {
     #[test]
     fn resolved_models_match_go() {
         // Go recorded this against its v8.0.35 catalogs; the binary embeds newer ones.
-        cpa_core::registry::go_v8035::install();
+        let _go = cpa_core::registry::go_v8035::models_on_this_thread();
         let fixture: Value = serde_json::from_str(include_str!("../tests/fixtures/server_go.json")).unwrap();
         let cfg = Config::parse(fixture["resolved_config"].as_str().unwrap()).unwrap();
         let synthesized = credentials::from_config(&cfg);

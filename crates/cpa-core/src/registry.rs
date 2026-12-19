@@ -553,6 +553,10 @@ pub(crate) fn claude_family_ids(id: &str) -> Vec<&str> {
 /// The static catalog in effect (Go `getModels()`): the embedded models.json until a
 /// remote refresh ([`publish_catalog`]) replaces it.
 pub fn pinned() -> &'static Catalog {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(catalog) = go_v8035::THREAD_MODELS.with(std::cell::Cell::get) {
+        return catalog;
+    }
     static EMBEDDED: LazyLock<Catalog> =
         LazyLock::new(|| Catalog::parse(MODELS_JSON).expect("embedded models.json is valid"));
     CURRENT
@@ -571,9 +575,32 @@ pub mod go_v8035 {
         include_bytes!("../tests/fixtures/go-v8.0.35-catalogs/codex_client_models.json");
     pub const DEVIN_MODELS_JSON: &[u8] = include_bytes!("../tests/fixtures/go-v8.0.35-catalogs/devin_models.json");
 
+    thread_local! {
+        pub(super) static THREAD_MODELS: std::cell::Cell<Option<&'static super::Catalog>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// Makes Go's models.json [`super::pinned`] on this thread until the guard drops, for
+    /// unit tests: tests sharing a process (`cargo test`) never see it, and the catalog
+    /// generation is unchanged.
+    #[must_use]
+    pub fn models_on_this_thread() -> impl Drop {
+        static GO: std::sync::LazyLock<super::Catalog> =
+            std::sync::LazyLock::new(|| super::Catalog::parse(MODELS_JSON).unwrap());
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                THREAD_MODELS.with(|c| c.set(None));
+            }
+        }
+        THREAD_MODELS.with(|c| c.set(Some(&GO)));
+        Reset
+    }
+
     /// Publishes Go's models.json and Devin catalog process-wide, as a remote refresh
-    /// would. Tests sharing a process (`cargo test`) see them too; CI runs each test in
-    /// its own process (nextest).
+    /// would, for integration tests whose servers read them from other threads. Other
+    /// tests in the same process (`cargo test`) see them too; CI runs each test in its own
+    /// process (nextest).
     pub fn install() {
         super::publish_catalog(super::check_catalog(MODELS_JSON).unwrap()).unwrap();
         super::devin::global().load(DEVIN_MODELS_JSON, "go v8.0.35").unwrap();
@@ -930,8 +957,7 @@ mod tests {
 
     #[test]
     fn embedded_catalog_channel_sizes() {
-        // The embedded file itself: Go-recorded tests in this binary publish Go's catalog.
-        let catalog = Catalog::parse(MODELS_JSON).unwrap();
+        let catalog = pinned();
         let sizes: Vec<(&str, usize)> = catalog.channels.iter().map(|(n, m)| (n.as_str(), m.len())).collect();
         // router-for-me/models 0a760880 (.github/scripts/sync-catalogs.sh).
         assert_eq!(

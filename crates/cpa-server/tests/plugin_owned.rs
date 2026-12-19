@@ -684,7 +684,7 @@ async fn a_plugin_scheduler_picks_rejects_or_delegates() {
             let alpha = wreq::Client::new()
                 .post(format!("http://{}/backend-api/codex/alpha/search", env.proxy))
                 .header("x-custom", "v")
-                .body(r#"{"id":"s-1","model":"gpt-5.5","query":"q"}"#)
+                .body(r#"{"id":"s-1","model":"gpt-6-luna","query":"q"}"#)
                 .send()
                 .await
                 .unwrap();
@@ -801,7 +801,7 @@ async fn a_plugin_scheduler_picks_rejects_or_delegates() {
             // Under session affinity Alpha's selector argument is the route model.
             assert_eq!(
                 alpha().await["Options"]["Metadata"]["session_affinity_model"],
-                "gpt-5.5"
+                "gpt-6-luna"
             );
             env.finish().await;
             continue;

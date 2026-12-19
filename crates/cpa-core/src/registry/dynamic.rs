@@ -2065,13 +2065,11 @@ mod tests {
 
     #[test]
     fn oauth_claude_registers_go_catalog_minus_disabled() {
-        // Go's v8.0.35 catalog, as the Go-recorded tests in this binary use (vertex_openapi_models_follow_go).
-        crate::registry::go_v8035::install();
         let cfg = Config::default();
         let live = file("a.json", serde_json::json!({"type":"claude"}), &[]);
         let off = file("b.json", serde_json::json!({"type":"claude","disabled":true}), &[]);
         let r = Registry::build(&cfg, &[live, off]);
-        assert_eq!(r.available().count(), 19, "Go registers the 19-model Claude catalog");
+        assert_eq!(r.available().count(), 20, "Go registers the 20-model Claude catalog");
         assert_eq!(r.providers("claude-sonnet-4-6"), ["claude"]);
         assert!(r.has_client("a.json") && !r.has_client("b.json"));
         assert!(r.providers("gpt-5.5").is_empty());
