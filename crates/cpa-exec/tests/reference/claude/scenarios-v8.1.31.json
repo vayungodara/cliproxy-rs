@@ -1,0 +1,958 @@
+[
+ {
+  "name": "sdk-cli-cloak-no-tools",
+  "config": "config-version: 8\naccess:\n  api-keys: [client-key-1]\noauth:\n  auth-dir: AUTH_DIR\nupstream:\n  claude:\n    cloak:\n      entrypoint: sdk-cli\n",
+  "client_key": "client-key-1",
+  "model": "claude-sonnet-4-6",
+  "headers": [
+   [
+    "Authorization",
+    "Bearer client-key-1"
+   ],
+   [
+    "Content-Type",
+    "application/json"
+   ],
+   [
+    "Anthropic-Version",
+    "2023-06-01"
+   ],
+   [
+    "User-Agent",
+    "curl/8.7.1"
+   ]
+  ],
+  "body": "{\"model\": \"claude-sonnet-4-6\", \"metadata\": {\"user_id\": \"caller\"}, \"max_tokens\": 64, \"system\": \"be concise\", \"messages\": [{\"role\": \"user\", \"content\": \"hello 8890\"}], \"temperature\": 1}",
+  "stream": false,
+  "count": false,
+  "reply": {
+   "status": 200,
+   "content_type": "application/json",
+   "body": "{\"id\":\"msg_go_fixture\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}",
+   "headers": [
+    [
+     "Request-Id",
+     "req_fixture_01"
+    ]
+   ]
+  },
+  "auth_file": "{\"type\": \"claude\", \"access_token\": \"sk-ant-oat01-FAKE-LOCAL-ONLY\", \"refresh_token\": \"sk-ant-ort01-FAKE-LOCAL-ONLY\", \"id_token\": \"\", \"email\": \"fixture@example.invalid\", \"account_uuid\": \"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\", \"organization_uuid\": \"12345678-1234-4234-8234-123456789abc\", \"organization_name\": \"Fixture\", \"claude_device_ids\": [\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"], \"expired\": \"2099-01-01T00:00:00Z\", \"last_refresh\": \"2026-10-01T00:00:00Z\"}",
+  "auth_name": "sdk-cli-cloak-no-tools.json"
+ },
+ {
+  "name": "sdk-cli-cloak-system-last",
+  "config": "config-version: 8\naccess:\n  api-keys: [client-key-1]\noauth:\n  auth-dir: AUTH_DIR\nupstream:\n  claude:\n    cloak:\n      entrypoint: sdk-cli\n",
+  "client_key": "client-key-1",
+  "model": "claude-sonnet-4-6",
+  "headers": [
+   [
+    "Authorization",
+    "Bearer client-key-1"
+   ],
+   [
+    "Content-Type",
+    "application/json"
+   ],
+   [
+    "Anthropic-Version",
+    "2023-06-01"
+   ],
+   [
+    "User-Agent",
+    "curl/8.7.1"
+   ]
+  ],
+  "body": "{\"model\": \"claude-sonnet-4-6\", \"max_tokens\": 64, \"messages\": [{\"role\": \"user\", \"content\": \"hello system last\"}], \"system\": \"be concise\"}",
+  "stream": true,
+  "count": false,
+  "reply": {
+   "status": 200,
+   "content_type": "text/event-stream",
+   "body": "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_go_stream\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":0}}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+  },
+  "auth_file": "{\"type\": \"claude\", \"access_token\": \"sk-ant-oat01-FAKE-LOCAL-ONLY\", \"refresh_token\": \"sk-ant-ort01-FAKE-LOCAL-ONLY\", \"id_token\": \"\", \"email\": \"fixture@example.invalid\", \"account_uuid\": \"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\", \"organization_uuid\": \"12345678-1234-4234-8234-123456789abc\", \"organization_name\": \"Fixture\", \"claude_device_ids\": [\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"], \"expired\": \"2099-01-01T00:00:00Z\", \"last_refresh\": \"2026-10-01T00:00:00Z\"}",
+  "auth_name": "sdk-cli-cloak-system-last.json"
+ },
+ {
+  "name": "sdk-cli-cloak-no-system",
+  "config": "config-version: 8\naccess:\n  api-keys: [client-key-1]\noauth:\n  auth-dir: AUTH_DIR\nupstream:\n  claude:\n    cloak:\n      entrypoint: sdk-cli\n",
+  "client_key": "client-key-1",
+  "model": "claude-sonnet-4-6",
+  "headers": [
+   [
+    "Authorization",
+    "Bearer client-key-1"
+   ],
+   [
+    "Content-Type",
+    "application/json"
+   ],
+   [
+    "Anthropic-Version",
+    "2023-06-01"
+   ],
+   [
+    "User-Agent",
+    "curl/8.7.1"
+   ]
+  ],
+  "body": "{\"model\": \"claude-sonnet-4-6\", \"max_tokens\": 64, \"messages\": [{\"role\": \"user\", \"content\": \"hello no system\"}]}",
+  "stream": false,
+  "count": false,
+  "reply": {
+   "status": 200,
+   "content_type": "application/json",
+   "body": "{\"id\":\"msg_go_fixture\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}",
+   "headers": [
+    [
+     "Request-Id",
+     "req_fixture_01"
+    ]
+   ]
+  },
+  "auth_file": "{\"type\": \"claude\", \"access_token\": \"sk-ant-oat01-FAKE-LOCAL-ONLY\", \"refresh_token\": \"sk-ant-ort01-FAKE-LOCAL-ONLY\", \"id_token\": \"\", \"email\": \"fixture@example.invalid\", \"account_uuid\": \"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\", \"organization_uuid\": \"12345678-1234-4234-8234-123456789abc\", \"organization_name\": \"Fixture\", \"claude_device_ids\": [\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"], \"expired\": \"2099-01-01T00:00:00Z\", \"last_refresh\": \"2026-10-01T00:00:00Z\"}",
+  "auth_name": "sdk-cli-cloak-no-system.json"
+ },
+ {
+  "name": "apikey-cloak-sdk-cli-caller-tools",
+  "config": "config-version: 8\naccess:\n  api-keys: [client-key-1]\noauth:\n  auth-dir: AUTH_DIR\napi-keys:\n  claude:\n    - base-url: https://api.anthropic.com\n      keys:\n        - api-key: sk-ant-api03-FAKE-LOCAL-ONLY\n          cloak:\n            mode: always\n            entrypoint: SDK-CLI\n",
+  "client_key": "client-key-1",
+  "model": "claude-sonnet-4-6",
+  "headers": [
+   [
+    "Authorization",
+    "Bearer client-key-1"
+   ],
+   [
+    "Content-Type",
+    "application/json"
+   ],
+   [
+    "Anthropic-Version",
+    "2023-06-01"
+   ],
+   [
+    "User-Agent",
+    "curl/8.7.1"
+   ]
+  ],
+  "body": "{\"model\": \"claude-sonnet-4-6\", \"max_tokens\": 64, \"tools\": [{\"name\": \"echo\", \"description\": \"echo input\", \"input_schema\": {\"type\": \"object\", \"properties\": {\"text\": {\"type\": \"string\"}}}}], \"system\": \"be concise\", \"messages\": [{\"role\": \"user\", \"content\": \"hello tools\"}]}",
+  "stream": false,
+  "count": false,
+  "reply": {
+   "status": 200,
+   "content_type": "application/json",
+   "body": "{\"id\":\"msg_go_fixture\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}",
+   "headers": [
+    [
+     "Request-Id",
+     "req_fixture_01"
+    ]
+   ]
+  }
+ },
+ {
+  "name": "sdk-cli-cloak-duplicate-key",
+  "config": "config-version: 8\naccess:\n  api-keys: [client-key-1]\noauth:\n  auth-dir: AUTH_DIR\nupstream:\n  claude:\n    cloak:\n      entrypoint: sdk-cli\n",
+  "client_key": "client-key-1",
+  "model": "claude-sonnet-4-6",
+  "headers": [
+   [
+    "Authorization",
+    "Bearer client-key-1"
+   ],
+   [
+    "Content-Type",
+    "application/json"
+   ],
+   [
+    "Anthropic-Version",
+    "2023-06-01"
+   ],
+   [
+    "User-Agent",
+    "curl/8.7.1"
+   ]
+  ],
+  "body": "{\"model\": \"claude-sonnet-4-6\", \"max_tokens\": 64, \"max_tokens\": 64, \"system\": \"be concise\", \"messages\": [{\"role\": \"user\", \"content\": \"hello dup\"}], \"temperature\": 1}",
+  "stream": false,
+  "count": false,
+  "reply": {
+   "status": 200,
+   "content_type": "application/json",
+   "body": "{\"id\":\"msg_go_fixture\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}",
+   "headers": [
+    [
+     "Request-Id",
+     "req_fixture_01"
+    ]
+   ]
+  },
+  "auth_file": "{\"type\": \"claude\", \"access_token\": \"sk-ant-oat01-FAKE-LOCAL-ONLY\", \"refresh_token\": \"sk-ant-ort01-FAKE-LOCAL-ONLY\", \"id_token\": \"\", \"email\": \"fixture@example.invalid\", \"account_uuid\": \"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\", \"organization_uuid\": \"12345678-1234-4234-8234-123456789abc\", \"organization_name\": \"Fixture\", \"claude_device_ids\": [\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"], \"expired\": \"2099-01-01T00:00:00Z\", \"last_refresh\": \"2026-10-01T00:00:00Z\"}",
+  "auth_name": "sdk-cli-cloak-duplicate-key.json"
+ },
+ {
+  "name": "sdk-cli-cloak-caller-identity",
+  "config": "config-version: 8\naccess:\n  api-keys: [client-key-1]\noauth:\n  auth-dir: AUTH_DIR\nupstream:\n  claude:\n    cloak:\n      entrypoint: sdk-cli\n",
+  "client_key": "client-key-1",
+  "model": "claude-sonnet-4-6",
+  "headers": [
+   [
+    "Authorization",
+    "Bearer client-key-1"
+   ],
+   [
+    "Content-Type",
+    "application/json"
+   ],
+   [
+    "Anthropic-Version",
+    "2023-06-01"
+   ],
+   [
+    "User-Agent",
+    "curl/8.7.1"
+   ]
+  ],
+  "body": "{\"model\": \"claude-sonnet-4-6\", \"max_tokens\": 64, \"system\": [{\"type\": \"text\", \"text\": \"You are a Claude agent, built on Anthropic's Claude Agent SDK.\"}, {\"type\": \"text\", \"text\": \"You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.\"}, {\"type\": \"text\", \"text\": \"be concise\"}], \"messages\": [{\"role\": \"user\", \"content\": \"hello identity\"}]}",
+  "stream": false,
+  "count": false,
+  "reply": {
+   "status": 200,
+   "content_type": "application/json",
+   "body": "{\"id\":\"msg_go_fixture\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}",
+   "headers": [
+    [
+     "Request-Id",
+     "req_fixture_01"
+    ]
+   ]
+  },
+  "auth_file": "{\"type\": \"claude\", \"access_token\": \"sk-ant-oat01-FAKE-LOCAL-ONLY\", \"refresh_token\": \"sk-ant-ort01-FAKE-LOCAL-ONLY\", \"id_token\": \"\", \"email\": \"fixture@example.invalid\", \"account_uuid\": \"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\", \"organization_uuid\": \"12345678-1234-4234-8234-123456789abc\", \"organization_name\": \"Fixture\", \"claude_device_ids\": [\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"], \"expired\": \"2099-01-01T00:00:00Z\", \"last_refresh\": \"2026-10-01T00:00:00Z\"}",
+  "auth_name": "sdk-cli-cloak-caller-identity.json"
+ },
+ {
+  "name": "sdk-cli-count",
+  "config": "config-version: 8\naccess:\n  api-keys: [client-key-1]\noauth:\n  auth-dir: AUTH_DIR\nupstream:\n  claude:\n    cloak:\n      entrypoint: sdk-cli\n",
+  "client_key": "client-key-1",
+  "model": "claude-sonnet-4-6",
+  "headers": [
+   [
+    "Authorization",
+    "Bearer client-key-1"
+   ],
+   [
+    "Content-Type",
+    "application/json"
+   ],
+   [
+    "Anthropic-Version",
+    "2023-06-01"
+   ],
+   [
+    "User-Agent",
+    "curl/8.7.1"
+   ]
+  ],
+  "body": "{\"model\": \"claude-sonnet-4-6\", \"system\": \"be concise\", \"messages\": [{\"role\": \"user\", \"content\": \"count me\"}]}",
+  "stream": false,
+  "count": true,
+  "reply": {
+   "status": 200,
+   "content_type": "application/json",
+   "body": "{\"input_tokens\":42}"
+  },
+  "auth_file": "{\"type\": \"claude\", \"access_token\": \"sk-ant-oat01-FAKE-LOCAL-ONLY\", \"refresh_token\": \"sk-ant-ort01-FAKE-LOCAL-ONLY\", \"id_token\": \"\", \"email\": \"fixture@example.invalid\", \"account_uuid\": \"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\", \"organization_uuid\": \"12345678-1234-4234-8234-123456789abc\", \"organization_name\": \"Fixture\", \"claude_device_ids\": [\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"], \"expired\": \"2099-01-01T00:00:00Z\", \"last_refresh\": \"2026-10-01T00:00:00Z\"}",
+  "auth_name": "sdk-cli-count.json"
+ },
+ {
+  "name": "apikey-cloak-sdk-cli",
+  "config": "config-version: 8\naccess:\n  api-keys: [client-key-1]\noauth:\n  auth-dir: AUTH_DIR\napi-keys:\n  claude:\n    - base-url: https://api.anthropic.com\n      keys:\n        - api-key: sk-ant-api03-FAKE-LOCAL-ONLY\n          cloak:\n            mode: always\n            entrypoint: SDK-CLI\n",
+  "client_key": "client-key-1",
+  "model": "claude-sonnet-4-6",
+  "headers": [
+   [
+    "Authorization",
+    "Bearer client-key-1"
+   ],
+   [
+    "Content-Type",
+    "application/json"
+   ],
+   [
+    "Anthropic-Version",
+    "2023-06-01"
+   ],
+   [
+    "User-Agent",
+    "curl/8.7.1"
+   ]
+  ],
+  "body": "{\"model\": \"claude-sonnet-4-6\", \"max_tokens\": 64, \"system\": \"be concise\", \"messages\": [{\"role\": \"user\", \"content\": \"hello key\"}]}",
+  "stream": false,
+  "count": false,
+  "reply": {
+   "status": 200,
+   "content_type": "application/json",
+   "body": "{\"id\":\"msg_go_fixture\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}",
+   "headers": [
+    [
+     "Request-Id",
+     "req_fixture_01"
+    ]
+   ]
+  }
+ },
+ {
+  "name": "cloak-entrypoint-explicit-cli",
+  "config": "config-version: 8\naccess:\n  api-keys: [client-key-1]\noauth:\n  auth-dir: AUTH_DIR\nupstream:\n  claude:\n    cloak:\n      entrypoint: ' CLI '\n",
+  "client_key": "client-key-1",
+  "model": "claude-sonnet-4-6",
+  "headers": [
+   [
+    "Authorization",
+    "Bearer client-key-1"
+   ],
+   [
+    "Content-Type",
+    "application/json"
+   ],
+   [
+    "Anthropic-Version",
+    "2023-06-01"
+   ],
+   [
+    "User-Agent",
+    "curl/8.7.1"
+   ]
+  ],
+  "body": "{\"model\": \"claude-sonnet-4-6\", \"max_tokens\": 64, \"system\": \"be concise\", \"messages\": [{\"role\": \"user\", \"content\": \"hello cli\"}]}",
+  "stream": false,
+  "count": false,
+  "reply": {
+   "status": 200,
+   "content_type": "application/json",
+   "body": "{\"id\":\"msg_go_fixture\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}",
+   "headers": [
+    [
+     "Request-Id",
+     "req_fixture_01"
+    ]
+   ]
+  },
+  "auth_file": "{\"type\": \"claude\", \"access_token\": \"sk-ant-oat01-FAKE-LOCAL-ONLY\", \"refresh_token\": \"sk-ant-ort01-FAKE-LOCAL-ONLY\", \"id_token\": \"\", \"email\": \"fixture@example.invalid\", \"account_uuid\": \"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\", \"organization_uuid\": \"12345678-1234-4234-8234-123456789abc\", \"organization_name\": \"Fixture\", \"claude_device_ids\": [\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"], \"expired\": \"2099-01-01T00:00:00Z\", \"last_refresh\": \"2026-10-01T00:00:00Z\"}",
+  "auth_name": "cloak-entrypoint-explicit-cli.json"
+ },
+ {
+  "name": "cloak-entrypoint-unknown",
+  "config": "config-version: 8\naccess:\n  api-keys: [client-key-1]\noauth:\n  auth-dir: AUTH_DIR\nupstream:\n  claude:\n    cloak:\n      entrypoint: desktop\n",
+  "client_key": "client-key-1",
+  "model": "claude-sonnet-4-6",
+  "headers": [
+   [
+    "Authorization",
+    "Bearer client-key-1"
+   ],
+   [
+    "Content-Type",
+    "application/json"
+   ],
+   [
+    "Anthropic-Version",
+    "2023-06-01"
+   ],
+   [
+    "User-Agent",
+    "curl/8.7.1"
+   ]
+  ],
+  "body": "{\"model\": \"claude-sonnet-4-6\", \"max_tokens\": 64, \"system\": \"be concise\", \"messages\": [{\"role\": \"user\", \"content\": \"hello unknown\"}]}",
+  "stream": false,
+  "count": false,
+  "reply": {
+   "status": 200,
+   "content_type": "application/json",
+   "body": "{\"id\":\"msg_go_fixture\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}",
+   "headers": [
+    [
+     "Request-Id",
+     "req_fixture_01"
+    ]
+   ]
+  },
+  "auth_file": "{\"type\": \"claude\", \"access_token\": \"sk-ant-oat01-FAKE-LOCAL-ONLY\", \"refresh_token\": \"sk-ant-ort01-FAKE-LOCAL-ONLY\", \"id_token\": \"\", \"email\": \"fixture@example.invalid\", \"account_uuid\": \"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\", \"organization_uuid\": \"12345678-1234-4234-8234-123456789abc\", \"organization_name\": \"Fixture\", \"claude_device_ids\": [\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"], \"expired\": \"2099-01-01T00:00:00Z\", \"last_refresh\": \"2026-10-01T00:00:00Z\"}",
+  "auth_name": "cloak-entrypoint-unknown.json"
+ },
+ {
+  "name": "stabilized-sdk-cli-older",
+  "config": "config-version: 8\naccess:\n  api-keys: [client-key-1]\noauth:\n  auth-dir: AUTH_DIR\nupstream:\n  claude:\n    header-defaults:\n      stabilize-device-profile: true\n",
+  "client_key": "client-key-1",
+  "model": "claude-sonnet-4-6",
+  "headers": [
+   [
+    "Authorization",
+    "Bearer client-key-1"
+   ],
+   [
+    "Content-Type",
+    "application/json"
+   ],
+   [
+    "Anthropic-Version",
+    "2023-06-01"
+   ],
+   [
+    "User-Agent",
+    "claude-cli/2.1.330 (external, sdk-cli)"
+   ],
+   [
+    "X-App",
+    "cli"
+   ],
+   [
+    "Anthropic-Beta",
+    "claude-code-20250219,interleaved-thinking-2025-05-14,effort-2025-11-24"
+   ],
+   [
+    "X-Claude-Code-Session-Id",
+    "11111111-2222-4333-8444-555555555555"
+   ],
+   [
+    "X-Stainless-Timeout",
+    "300"
+   ],
+   [
+    "X-Stainless-Os",
+    "Linux"
+   ],
+   [
+    "X-Stainless-Arch",
+    "x64"
+   ],
+   [
+    "X-Stainless-Package-Version",
+    "0.128.0"
+   ],
+   [
+    "X-Stainless-Runtime-Version",
+    "v26.12.1"
+   ],
+   [
+    "X-Client-Request-Id",
+    "9b6a3f8e-1c2d-4e5f-8a9b-0c1d2e3f4a5b"
+   ]
+  ],
+  "body": "{\"model\": \"claude-sonnet-4-6\", \"max_tokens\": 64, \"system\": [{\"type\": \"text\", \"text\": \"x-anthropic-billing-header: cc_version=2.1.330.abc; cc_entrypoint=sdk-cli; cch=00000;\"}, {\"type\": \"text\", \"text\": \"You are a Claude agent, built on Anthropic's Claude Agent SDK.\"}], \"metadata\": {\"user_id\": \"{\\\"device_id\\\":\\\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\\\",\\\"account_uuid\\\":\\\"\\\",\\\"session_id\\\":\\\"11111111-2222-4333-8444-555555555555\\\"}\"}, \"messages\": [{\"role\": \"user\", \"content\": \"native hello\"}]}",
+  "stream": false,
+  "count": false,
+  "reply": {
+   "status": 200,
+   "content_type": "application/json",
+   "body": "{\"id\":\"msg_go_fixture\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}",
+   "headers": [
+    [
+     "Request-Id",
+     "req_fixture_01"
+    ]
+   ]
+  },
+  "auth_file": "{\"type\": \"claude\", \"access_token\": \"sk-ant-oat01-FAKE-LOCAL-ONLY\", \"refresh_token\": \"sk-ant-ort01-FAKE-LOCAL-ONLY\", \"id_token\": \"\", \"email\": \"fixture@example.invalid\", \"account_uuid\": \"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\", \"organization_uuid\": \"12345678-1234-4234-8234-123456789abc\", \"organization_name\": \"Fixture\", \"claude_device_ids\": [\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"], \"expired\": \"2099-01-01T00:00:00Z\", \"last_refresh\": \"2026-10-01T00:00:00Z\"}",
+  "auth_name": "stabilized-sdk-cli-older.json"
+ },
+ {
+  "name": "stabilized-billing-entrypoint-mismatch",
+  "config": "config-version: 8\naccess:\n  api-keys: [client-key-1]\noauth:\n  auth-dir: AUTH_DIR\nupstream:\n  claude:\n    header-defaults:\n      stabilize-device-profile: true\n",
+  "client_key": "client-key-1",
+  "model": "claude-sonnet-4-6",
+  "headers": [
+   [
+    "Authorization",
+    "Bearer client-key-1"
+   ],
+   [
+    "Content-Type",
+    "application/json"
+   ],
+   [
+    "Anthropic-Version",
+    "2023-06-01"
+   ],
+   [
+    "User-Agent",
+    "claude-cli/2.1.351 (external,sdk-cli)"
+   ],
+   [
+    "X-App",
+    "cli"
+   ],
+   [
+    "Anthropic-Beta",
+    "claude-code-20250219,interleaved-thinking-2025-05-14,effort-2025-11-24"
+   ],
+   [
+    "X-Claude-Code-Session-Id",
+    "11111111-2222-4333-8444-555555555555"
+   ],
+   [
+    "X-Stainless-Timeout",
+    "300"
+   ],
+   [
+    "X-Stainless-Os",
+    "Linux"
+   ],
+   [
+    "X-Stainless-Arch",
+    "x64"
+   ],
+   [
+    "X-Stainless-Package-Version",
+    "0.128.0"
+   ],
+   [
+    "X-Stainless-Runtime-Version",
+    "v26.12.1"
+   ],
+   [
+    "X-Client-Request-Id",
+    "9b6a3f8e-1c2d-4e5f-8a9b-0c1d2e3f4a5b"
+   ]
+  ],
+  "body": "{\"model\": \"claude-sonnet-4-6\", \"max_tokens\": 64, \"system\": [{\"type\": \"text\", \"text\": \"x-anthropic-billing-header: cc_version=2.1.351.abc; cc_entrypoint=cli; cch=00000; cc_turn_origin=human;\"}, {\"type\": \"text\", \"text\": \"You are a Claude agent, built on Anthropic's Claude Agent SDK.\"}], \"metadata\": {\"user_id\": \"{\\\"device_id\\\":\\\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\\\",\\\"account_uuid\\\":\\\"\\\",\\\"session_id\\\":\\\"11111111-2222-4333-8444-555555555555\\\"}\"}, \"messages\": [{\"role\": \"user\", \"content\": \"native hello\"}]}",
+  "stream": false,
+  "count": false,
+  "reply": {
+   "status": 200,
+   "content_type": "application/json",
+   "body": "{\"id\":\"msg_go_fixture\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}",
+   "headers": [
+    [
+     "Request-Id",
+     "req_fixture_01"
+    ]
+   ]
+  },
+  "auth_file": "{\"type\": \"claude\", \"access_token\": \"sk-ant-oat01-FAKE-LOCAL-ONLY\", \"refresh_token\": \"sk-ant-ort01-FAKE-LOCAL-ONLY\", \"id_token\": \"\", \"email\": \"fixture@example.invalid\", \"account_uuid\": \"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\", \"organization_uuid\": \"12345678-1234-4234-8234-123456789abc\", \"organization_name\": \"Fixture\", \"claude_device_ids\": [\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"], \"expired\": \"2099-01-01T00:00:00Z\", \"last_refresh\": \"2026-10-01T00:00:00Z\"}",
+  "auth_name": "stabilized-billing-entrypoint-mismatch.json"
+ },
+ {
+  "name": "stabilized-cli-agent-sdk",
+  "config": "config-version: 8\naccess:\n  api-keys: [client-key-1]\noauth:\n  auth-dir: AUTH_DIR\nupstream:\n  claude:\n    header-defaults:\n      stabilize-device-profile: true\n",
+  "client_key": "client-key-1",
+  "model": "claude-sonnet-4-6",
+  "headers": [
+   [
+    "Authorization",
+    "Bearer client-key-1"
+   ],
+   [
+    "Content-Type",
+    "application/json"
+   ],
+   [
+    "Anthropic-Version",
+    "2023-06-01"
+   ],
+   [
+    "User-Agent",
+    "claude-cli/2.1.330 (external, cli, agent-sdk/0.2.1)"
+   ],
+   [
+    "X-App",
+    "cli"
+   ],
+   [
+    "Anthropic-Beta",
+    "claude-code-20250219,interleaved-thinking-2025-05-14,effort-2025-11-24"
+   ],
+   [
+    "X-Claude-Code-Session-Id",
+    "11111111-2222-4333-8444-555555555555"
+   ],
+   [
+    "X-Stainless-Timeout",
+    "300"
+   ],
+   [
+    "X-Stainless-Os",
+    "Linux"
+   ],
+   [
+    "X-Stainless-Arch",
+    "x64"
+   ],
+   [
+    "X-Stainless-Package-Version",
+    "0.128.0"
+   ],
+   [
+    "X-Stainless-Runtime-Version",
+    "v26.12.1"
+   ],
+   [
+    "X-Client-Request-Id",
+    "9b6a3f8e-1c2d-4e5f-8a9b-0c1d2e3f4a5b"
+   ]
+  ],
+  "body": "{\"model\": \"claude-sonnet-4-6\", \"max_tokens\": 64, \"system\": [{\"type\": \"text\", \"text\": \"x-anthropic-billing-header: cc_version=2.1.330.abc; cc_entrypoint=cli; cch=00000;\"}, {\"type\": \"text\", \"text\": \"You are a Claude agent, built on Anthropic's Claude Agent SDK.\"}], \"metadata\": {\"user_id\": \"{\\\"device_id\\\":\\\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\\\",\\\"account_uuid\\\":\\\"\\\",\\\"session_id\\\":\\\"11111111-2222-4333-8444-555555555555\\\"}\"}, \"messages\": [{\"role\": \"user\", \"content\": \"native hello\"}]}",
+  "stream": false,
+  "count": false,
+  "reply": {
+   "status": 200,
+   "content_type": "application/json",
+   "body": "{\"id\":\"msg_go_fixture\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}",
+   "headers": [
+    [
+     "Request-Id",
+     "req_fixture_01"
+    ]
+   ]
+  },
+  "auth_file": "{\"type\": \"claude\", \"access_token\": \"sk-ant-oat01-FAKE-LOCAL-ONLY\", \"refresh_token\": \"sk-ant-ort01-FAKE-LOCAL-ONLY\", \"id_token\": \"\", \"email\": \"fixture@example.invalid\", \"account_uuid\": \"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\", \"organization_uuid\": \"12345678-1234-4234-8234-123456789abc\", \"organization_name\": \"Fixture\", \"claude_device_ids\": [\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"], \"expired\": \"2099-01-01T00:00:00Z\", \"last_refresh\": \"2026-10-01T00:00:00Z\"}",
+  "auth_name": "stabilized-cli-agent-sdk.json"
+ },
+ {
+  "name": "stabilized-sdk-cli-count",
+  "config": "config-version: 8\naccess:\n  api-keys: [client-key-1]\noauth:\n  auth-dir: AUTH_DIR\nupstream:\n  claude:\n    header-defaults:\n      stabilize-device-profile: true\n",
+  "client_key": "client-key-1",
+  "model": "claude-sonnet-4-6",
+  "headers": [
+   [
+    "Authorization",
+    "Bearer client-key-1"
+   ],
+   [
+    "Content-Type",
+    "application/json"
+   ],
+   [
+    "Anthropic-Version",
+    "2023-06-01"
+   ],
+   [
+    "User-Agent",
+    "claude-cli/2.1.351 (external, sdk-cli)"
+   ],
+   [
+    "X-App",
+    "cli"
+   ],
+   [
+    "Anthropic-Beta",
+    "claude-code-20250219,interleaved-thinking-2025-05-14,effort-2025-11-24"
+   ],
+   [
+    "X-Claude-Code-Session-Id",
+    "11111111-2222-4333-8444-555555555555"
+   ],
+   [
+    "X-Stainless-Timeout",
+    "300"
+   ],
+   [
+    "X-Stainless-Os",
+    "Linux"
+   ],
+   [
+    "X-Stainless-Arch",
+    "x64"
+   ],
+   [
+    "X-Stainless-Package-Version",
+    "0.128.0"
+   ],
+   [
+    "X-Stainless-Runtime-Version",
+    "v26.12.1"
+   ],
+   [
+    "X-Client-Request-Id",
+    "9b6a3f8e-1c2d-4e5f-8a9b-0c1d2e3f4a5b"
+   ]
+  ],
+  "body": "{\"model\": \"claude-sonnet-4-6\", \"messages\": [{\"role\": \"user\", \"content\": \"count native\"}]}",
+  "stream": false,
+  "count": true,
+  "reply": {
+   "status": 200,
+   "content_type": "application/json",
+   "body": "{\"input_tokens\":42}"
+  },
+  "auth_file": "{\"type\": \"claude\", \"access_token\": \"sk-ant-oat01-FAKE-LOCAL-ONLY\", \"refresh_token\": \"sk-ant-ort01-FAKE-LOCAL-ONLY\", \"id_token\": \"\", \"email\": \"fixture@example.invalid\", \"account_uuid\": \"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\", \"organization_uuid\": \"12345678-1234-4234-8234-123456789abc\", \"organization_name\": \"Fixture\", \"claude_device_ids\": [\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"], \"expired\": \"2099-01-01T00:00:00Z\", \"last_refresh\": \"2026-10-01T00:00:00Z\"}",
+  "auth_name": "stabilized-sdk-cli-count.json"
+ },
+ {
+  "name": "session-credential-a",
+  "config": "config-version: 8\naccess:\n  api-keys: [client-key-1]\noauth:\n  auth-dir: AUTH_DIR\n",
+  "client_key": "client-key-1",
+  "model": "claude-sonnet-4-6",
+  "headers": [
+   [
+    "Authorization",
+    "Bearer client-key-1"
+   ],
+   [
+    "Content-Type",
+    "application/json"
+   ],
+   [
+    "Anthropic-Version",
+    "2023-06-01"
+   ],
+   [
+    "User-Agent",
+    "curl/8.7.1"
+   ]
+  ],
+  "body": "{\"model\": \"claude-sonnet-4-6\", \"max_tokens\": 64, \"messages\": [{\"role\": \"user\", \"content\": \"same conversation\"}]}",
+  "stream": false,
+  "count": false,
+  "reply": {
+   "status": 200,
+   "content_type": "application/json",
+   "body": "{\"id\":\"msg_go_fixture\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}",
+   "headers": [
+    [
+     "Request-Id",
+     "req_fixture_01"
+    ]
+   ]
+  },
+  "auth_file": "{\"type\": \"claude\", \"access_token\": \"sk-ant-oat01-FAKE-LOCAL-ONLY\", \"refresh_token\": \"sk-ant-ort01-FAKE-LOCAL-ONLY\", \"id_token\": \"\", \"email\": \"fixture@example.invalid\", \"account_uuid\": \"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\", \"organization_uuid\": \"12345678-1234-4234-8234-123456789abc\", \"organization_name\": \"Fixture\", \"claude_device_ids\": [\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"], \"expired\": \"2099-01-01T00:00:00Z\", \"last_refresh\": \"2026-10-01T00:00:00Z\"}",
+  "auth_name": "cred-a.json"
+ },
+ {
+  "name": "session-credential-b",
+  "config": "config-version: 8\naccess:\n  api-keys: [client-key-1]\noauth:\n  auth-dir: AUTH_DIR\n",
+  "client_key": "client-key-1",
+  "model": "claude-sonnet-4-6",
+  "headers": [
+   [
+    "Authorization",
+    "Bearer client-key-1"
+   ],
+   [
+    "Content-Type",
+    "application/json"
+   ],
+   [
+    "Anthropic-Version",
+    "2023-06-01"
+   ],
+   [
+    "User-Agent",
+    "curl/8.7.1"
+   ]
+  ],
+  "body": "{\"model\": \"claude-sonnet-4-6\", \"max_tokens\": 64, \"messages\": [{\"role\": \"user\", \"content\": \"same conversation\"}]}",
+  "stream": false,
+  "count": false,
+  "reply": {
+   "status": 200,
+   "content_type": "application/json",
+   "body": "{\"id\":\"msg_go_fixture\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}",
+   "headers": [
+    [
+     "Request-Id",
+     "req_fixture_01"
+    ]
+   ]
+  },
+  "auth_file": "{\"type\": \"claude\", \"access_token\": \"sk-ant-oat01-FAKE-LOCAL-ONLY\", \"refresh_token\": \"sk-ant-ort01-FAKE-LOCAL-ONLY\", \"id_token\": \"\", \"email\": \"fixture@example.invalid\", \"account_uuid\": \"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\", \"organization_uuid\": \"12345678-1234-4234-8234-123456789abc\", \"organization_name\": \"Fixture\", \"claude_device_ids\": [\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"], \"expired\": \"2099-01-01T00:00:00Z\", \"last_refresh\": \"2026-10-01T00:00:00Z\"}",
+  "auth_name": "cred-b.json"
+ },
+ {
+  "name": "session-credential-a-turn-2",
+  "config": "config-version: 8\naccess:\n  api-keys: [client-key-1]\noauth:\n  auth-dir: AUTH_DIR\n",
+  "client_key": "client-key-1",
+  "model": "claude-sonnet-4-6",
+  "headers": [
+   [
+    "Authorization",
+    "Bearer client-key-1"
+   ],
+   [
+    "Content-Type",
+    "application/json"
+   ],
+   [
+    "Anthropic-Version",
+    "2023-06-01"
+   ],
+   [
+    "User-Agent",
+    "curl/8.7.1"
+   ]
+  ],
+  "body": "{\"model\": \"claude-sonnet-4-6\", \"max_tokens\": 64, \"messages\": [{\"role\": \"user\", \"content\": \"same conversation\"}, {\"role\": \"assistant\", \"content\": \"ok\"}, {\"role\": \"user\", \"content\": \"next\"}]}",
+  "stream": false,
+  "count": false,
+  "reply": {
+   "status": 200,
+   "content_type": "application/json",
+   "body": "{\"id\":\"msg_go_fixture\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}",
+   "headers": [
+    [
+     "Request-Id",
+     "req_fixture_01"
+    ]
+   ]
+  },
+  "auth_file": "{\"type\": \"claude\", \"access_token\": \"sk-ant-oat01-FAKE-LOCAL-ONLY\", \"refresh_token\": \"sk-ant-ort01-FAKE-LOCAL-ONLY\", \"id_token\": \"\", \"email\": \"fixture@example.invalid\", \"account_uuid\": \"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\", \"organization_uuid\": \"12345678-1234-4234-8234-123456789abc\", \"organization_name\": \"Fixture\", \"claude_device_ids\": [\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"], \"expired\": \"2099-01-01T00:00:00Z\", \"last_refresh\": \"2026-10-01T00:00:00Z\"}",
+  "auth_name": "cred-a.json"
+ },
+ {
+  "name": "session-explicit-header",
+  "config": "config-version: 8\naccess:\n  api-keys: [client-key-1]\noauth:\n  auth-dir: AUTH_DIR\n",
+  "client_key": "client-key-1",
+  "model": "claude-sonnet-4-6",
+  "headers": [
+   [
+    "Authorization",
+    "Bearer client-key-1"
+   ],
+   [
+    "Content-Type",
+    "application/json"
+   ],
+   [
+    "Anthropic-Version",
+    "2023-06-01"
+   ],
+   [
+    "User-Agent",
+    "curl/8.7.1"
+   ],
+   [
+    "X-Session-Id",
+    "caller-chosen-session"
+   ]
+  ],
+  "body": "{\"model\": \"claude-sonnet-4-6\", \"max_tokens\": 64, \"messages\": [{\"role\": \"user\", \"content\": \"explicit\"}]}",
+  "stream": false,
+  "count": false,
+  "reply": {
+   "status": 200,
+   "content_type": "application/json",
+   "body": "{\"id\":\"msg_go_fixture\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}",
+   "headers": [
+    [
+     "Request-Id",
+     "req_fixture_01"
+    ]
+   ]
+  },
+  "auth_file": "{\"type\": \"claude\", \"access_token\": \"sk-ant-oat01-FAKE-LOCAL-ONLY\", \"refresh_token\": \"sk-ant-ort01-FAKE-LOCAL-ONLY\", \"id_token\": \"\", \"email\": \"fixture@example.invalid\", \"account_uuid\": \"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\", \"organization_uuid\": \"12345678-1234-4234-8234-123456789abc\", \"organization_name\": \"Fixture\", \"claude_device_ids\": [\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"], \"expired\": \"2099-01-01T00:00:00Z\", \"last_refresh\": \"2026-10-01T00:00:00Z\"}",
+  "auth_name": "cred-a.json"
+ },
+ {
+  "name": "session-count",
+  "config": "config-version: 8\naccess:\n  api-keys: [client-key-1]\noauth:\n  auth-dir: AUTH_DIR\n",
+  "client_key": "client-key-1",
+  "model": "claude-sonnet-4-6",
+  "headers": [
+   [
+    "Authorization",
+    "Bearer client-key-1"
+   ],
+   [
+    "Content-Type",
+    "application/json"
+   ],
+   [
+    "Anthropic-Version",
+    "2023-06-01"
+   ],
+   [
+    "User-Agent",
+    "curl/8.7.1"
+   ]
+  ],
+  "body": "{\"model\": \"claude-sonnet-4-6\", \"messages\": [{\"role\": \"user\", \"content\": \"count session\"}]}",
+  "stream": false,
+  "count": true,
+  "reply": {
+   "status": 200,
+   "content_type": "application/json",
+   "body": "{\"input_tokens\":42}"
+  },
+  "auth_file": "{\"type\": \"claude\", \"access_token\": \"sk-ant-oat01-FAKE-LOCAL-ONLY\", \"refresh_token\": \"sk-ant-ort01-FAKE-LOCAL-ONLY\", \"id_token\": \"\", \"email\": \"fixture@example.invalid\", \"account_uuid\": \"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\", \"organization_uuid\": \"12345678-1234-4234-8234-123456789abc\", \"organization_name\": \"Fixture\", \"claude_device_ids\": [\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"], \"expired\": \"2099-01-01T00:00:00Z\", \"last_refresh\": \"2026-10-01T00:00:00Z\"}",
+  "auth_name": "cred-a.json"
+ },
+ {
+  "name": "session-confirmed-native",
+  "config": "config-version: 8\naccess:\n  api-keys: [client-key-1]\noauth:\n  auth-dir: AUTH_DIR\n",
+  "client_key": "client-key-1",
+  "model": "claude-sonnet-4-6",
+  "headers": [
+   [
+    "Authorization",
+    "Bearer client-key-1"
+   ],
+   [
+    "Content-Type",
+    "application/json"
+   ],
+   [
+    "Anthropic-Version",
+    "2023-06-01"
+   ],
+   [
+    "User-Agent",
+    "claude-cli/2.1.351 (external, cli)"
+   ],
+   [
+    "X-App",
+    "cli"
+   ],
+   [
+    "Anthropic-Beta",
+    "claude-code-20250219,interleaved-thinking-2025-05-14,effort-2025-11-24"
+   ],
+   [
+    "X-Claude-Code-Session-Id",
+    "11111111-2222-4333-8444-555555555555"
+   ],
+   [
+    "X-Stainless-Timeout",
+    "300"
+   ],
+   [
+    "X-Stainless-Os",
+    "Linux"
+   ],
+   [
+    "X-Stainless-Arch",
+    "x64"
+   ],
+   [
+    "X-Stainless-Package-Version",
+    "0.128.0"
+   ],
+   [
+    "X-Stainless-Runtime-Version",
+    "v26.12.1"
+   ],
+   [
+    "X-Client-Request-Id",
+    "9b6a3f8e-1c2d-4e5f-8a9b-0c1d2e3f4a5b"
+   ]
+  ],
+  "body": "{\"model\": \"claude-sonnet-4-6\", \"max_tokens\": 64, \"system\": [{\"type\": \"text\", \"text\": \"x-anthropic-billing-header: cc_version=2.1.351.abc; cc_entrypoint=cli; cch=00000;\"}, {\"type\": \"text\", \"text\": \"You are a Claude agent, built on Anthropic's Claude Agent SDK.\"}], \"metadata\": {\"user_id\": \"{\\\"device_id\\\":\\\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\\\",\\\"account_uuid\\\":\\\"\\\",\\\"session_id\\\":\\\"11111111-2222-4333-8444-555555555555\\\"}\"}, \"messages\": [{\"role\": \"user\", \"content\": \"native hello\"}]}",
+  "stream": false,
+  "count": false,
+  "reply": {
+   "status": 200,
+   "content_type": "application/json",
+   "body": "{\"id\":\"msg_go_fixture\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}",
+   "headers": [
+    [
+     "Request-Id",
+     "req_fixture_01"
+    ]
+   ]
+  },
+  "auth_file": "{\"type\": \"claude\", \"access_token\": \"sk-ant-oat01-FAKE-LOCAL-ONLY\", \"refresh_token\": \"sk-ant-ort01-FAKE-LOCAL-ONLY\", \"id_token\": \"\", \"email\": \"fixture@example.invalid\", \"account_uuid\": \"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\", \"organization_uuid\": \"12345678-1234-4234-8234-123456789abc\", \"organization_name\": \"Fixture\", \"claude_device_ids\": [\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"], \"expired\": \"2099-01-01T00:00:00Z\", \"last_refresh\": \"2026-10-01T00:00:00Z\"}",
+  "auth_name": "cred-a.json"
+ }
+]

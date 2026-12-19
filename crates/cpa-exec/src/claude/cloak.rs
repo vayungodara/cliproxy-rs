@@ -9,6 +9,11 @@ use super::signals;
 use crate::rawjson::{self, js_string};
 
 pub(crate) const CLI_IDENTITY: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
+/// The identity of non-interactive Claude Code (`claude -p`, the Agent SDK CLI), which
+/// a cloak with the `sdk-cli` entrypoint claims (63eb891f).
+pub(crate) const SDK_CLI_IDENTITY: &str = "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
+const AGENT_SDK_IDENTITY: &str =
+    "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.";
 pub(crate) const BILLING_PREFIX: &str = "x-anthropic-billing-header:";
 const FINGERPRINT_SALT: &str = "59cf53e54c78";
 pub(crate) const CONTEXT_MANAGEMENT: &str = r#"{"edits":[{"type":"clear_thinking_20251015","keep":"all"}]}"#;
@@ -114,6 +119,125 @@ pub(crate) fn turn_origin(entrypoint: &str) -> &'static str {
         "sdk-cli" | "sdk-ts" | "sdk-py" => "sdk",
         _ => "human",
     }
+}
+
+/// `resolveConfiguredClaudeCloakEntrypoint`: a configured cloak entrypoint, `cli` or
+/// `sdk-cli`, or empty when unset. An unrecognized value is logged once and reads as
+/// unset, so the cloak stays `cli`.
+pub(crate) fn configured_entrypoint(raw: &str) -> &'static str {
+    let trimmed = raw.trim();
+    match trimmed.go_lower().as_str() {
+        "" => "",
+        "cli" => "cli",
+        "sdk-cli" => "sdk-cli",
+        _ => {
+            static WARNED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+                std::sync::OnceLock::new();
+            let first = WARNED
+                .get_or_init(Default::default)
+                .lock()
+                .expect("cloak entrypoint warnings")
+                .insert(trimmed.to_owned());
+            if first {
+                tracing::warn!(
+                    "unrecognized claude cloak entrypoint {trimmed:?} (supported: \"cli\", \"sdk-cli\"); falling back to \"cli\""
+                );
+            }
+            ""
+        }
+    }
+}
+
+/// `claudeCodeIdentityForEntrypoint`.
+pub(crate) fn identity_for(entrypoint: &str) -> &'static str {
+    if entrypoint.trim().go_eq_fold("sdk-cli") {
+        SDK_CLI_IDENTITY
+    } else {
+        CLI_IDENTITY
+    }
+}
+
+/// `isClaudeCodeIdentitySystemText`: any of the Claude Code identity prompts.
+pub(crate) fn is_identity(text: &str) -> bool {
+    matches!(text.trim(), CLI_IDENTITY | SDK_CLI_IDENTITY | AGENT_SDK_IDENTITY)
+}
+
+/// `ensureClaudeSDKCLIEmptyToolsDoc` (4264d35a): a cloaked `sdk-cli` request without
+/// `tools` gets `"tools": []`, as native non-interactive Claude Code sends it: right
+/// after `system`, with a `metadata` that came before `system` moved after it. Without
+/// `system`, with `system` last and no `metadata`, or with an empty or duplicate
+/// member name, `tools` goes last.
+///
+/// Per request: one walk over the top-level members, then a delete and an append for
+/// each member that moves, a handful in a Claude request.
+pub(crate) fn ensure_sdk_cli_empty_tools(body: String) -> Result<String, String> {
+    if rawjson::get(&body, "tools").exists() {
+        return Ok(body);
+    }
+    let root = rawjson::parse(&body);
+    if root.kind() != gjson::Kind::Object {
+        return Ok(body);
+    }
+    let mut members: Vec<(String, String)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let (mut system, mut metadata, mut reorder) = (None, None, true);
+    root.each(|key, value| {
+        let key = key.str().to_owned();
+        if key.is_empty() || !seen.insert(key.clone()) {
+            reorder = false;
+        }
+        if key == "system" && system.is_none() {
+            system = Some(members.len());
+        }
+        if key == "metadata" && metadata.is_none() {
+            metadata = Some(members.len());
+        }
+        members.push((key, value.json().to_owned()));
+        true
+    });
+    let set_tools = |json: &[u8]| {
+        cpa_common::json::try_set_raw(json, "tools", "[]")
+            .map_err(|e| format!("inject empty tools for sdk-cli cloak: {e}"))
+    };
+    let system = match system {
+        Some(i) if reorder && (i + 1 < members.len() || metadata.is_some()) => i,
+        _ => return set_tools(body.as_bytes()).map(utf8),
+    };
+    let moved: Vec<&(String, String)> = metadata
+        .filter(|&m| m < system)
+        .map(|m| &members[m])
+        .into_iter()
+        .chain(&members[system + 1..])
+        .collect();
+    let path = |key: &str| format!(":{}", path_escape(key));
+    let mut out = body.into_bytes();
+    for (key, _) in &moved {
+        out = cpa_common::json::try_delete(&out, &path(key))
+            .map_err(|e| format!("reorder {key:?} for sdk-cli empty tools: {e}"))?;
+    }
+    out = set_tools(&out)?;
+    for (key, raw) in &moved {
+        out = cpa_common::json::try_set_raw(&out, &path(key), raw)
+            .map_err(|e| format!("restore {key:?} after sdk-cli empty tools: {e}"))?;
+    }
+    Ok(utf8(out))
+}
+
+fn utf8(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+/// gjson `Escape`: a backslash before each character that is not safe in a path key.
+fn path_escape(key: &str) -> String {
+    let safe = |c: u8| c.is_ascii_alphanumeric() || c <= b' ' || c > b'~' || matches!(c, b'_' | b'-' | b':');
+    let mut out = String::with_capacity(key.len());
+    for c in key.chars() {
+        if c.is_ascii() && !safe(c as u8) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// `extractClaudeBillingTagValue`: the trimmed value of `key=` in a billing block, where
@@ -248,6 +372,75 @@ pub(crate) fn rewrite_billing_version(body: String, target: &str, allow_signed: 
     set_billing_text(&body, &updated, string_system)
 }
 
+/// `rewriteClaudeBillingHeaderIdentityDoc` (1fb379b7): a stabilized device profile also
+/// names the caller's entrypoint, so the billing block's `cc_entrypoint` follows it, and
+/// `cc_turn_origin` with it. A signed block is left alone unless `allow_signed`.
+pub(crate) fn rewrite_billing_identity(body: String, version: &str, entrypoint: &str, allow_signed: bool) -> String {
+    if !allow_signed {
+        let system = rawjson::get(&body, "system");
+        let signed = match system.kind() {
+            gjson::Kind::Array => {
+                let first = rawjson::get(&body, "system.0.text");
+                has_cch_digits(first.json()) || has_cch_digits(first.str())
+            }
+            gjson::Kind::String => has_cch_digits(system.json()) || has_cch_digits(system.str()),
+            _ => false,
+        };
+        if signed {
+            return body;
+        }
+    }
+    let body = if version.trim().is_empty() {
+        body
+    } else {
+        rewrite_billing_version(body, version, allow_signed)
+    };
+    if entrypoint.is_empty() {
+        return body;
+    }
+    let mut billing = rawjson::string(&body, "system.0.text");
+    if billing.is_empty() {
+        billing = rawjson::string(&body, "system");
+    }
+    if !billing.starts_with(BILLING_PREFIX) {
+        return body;
+    }
+    const MARKER: &str = "cc_entrypoint=";
+    let Some(at) = billing.find(MARKER) else {
+        return body;
+    };
+    let start = at + MARKER.len();
+    let end = billing[start..]
+        .find([';', ' ', '\t'])
+        .map_or(billing.len(), |i| start + i);
+    if billing[start..end].trim() == entrypoint {
+        return body;
+    }
+    let path = if rawjson::get(&body, "system.0.text").kind() == gjson::Kind::String {
+        "system.0.text"
+    } else {
+        "system"
+    };
+    let mut updated = format!("{}{entrypoint}{}", &billing[..start], &billing[end..]);
+    let origin = turn_origin(entrypoint);
+    let existing = billing_tag(&updated, "cc_turn_origin");
+    if !existing.is_empty() && existing != origin {
+        updated = rewrite_tag(&updated, "cc_turn_origin", origin);
+    }
+    rawjson::set_str(&body, path, &updated)
+}
+
+/// `rewriteClaudeBillingTag`: the value after the first `key=`, up to `;`, replaced.
+fn rewrite_tag(billing: &str, key: &str, value: &str) -> String {
+    let needle = format!("{key}=");
+    let Some(at) = billing.find(&needle) else {
+        return billing.to_owned();
+    };
+    let start = at + needle.len();
+    let end = billing[start..].find(';').map_or(billing.len(), |i| start + i);
+    format!("{}{value}{}", &billing[..start], &billing[end..])
+}
+
 /// Writes the billing block back: into `system.0.text`, or as the one block of a system
 /// that was a string.
 pub(crate) fn set_billing_text(body: &str, text: &str, string_system: bool) -> String {
@@ -320,7 +513,7 @@ impl Forwarded {
 /// `collectForwardedClaudeSystemPromptBlocksWithCache`.
 pub(crate) fn forwarded_system_blocks(body: &str) -> Vec<Forwarded> {
     let system = rawjson::get(body, "system");
-    let keep = |t: &str| !t.trim().is_empty() && !t.trim_start().starts_with(BILLING_PREFIX) && t != CLI_IDENTITY;
+    let keep = |t: &str| !t.trim().is_empty() && !t.trim_start().starts_with(BILLING_PREFIX) && !is_identity(t);
     match system.kind() {
         gjson::Kind::Array => system
             .array()
@@ -599,6 +792,8 @@ pub(crate) fn inject_current_date(body: &str, date: &str, explicit: bool) -> Str
 
 pub(crate) struct SystemPlan<'a> {
     pub strict: bool,
+    /// The Claude Code identity text ([`identity_for`]).
+    pub identity: &'a str,
     pub billing: Billing<'a>,
     /// The session-pinned date, else today's.
     pub date: &'a str,
@@ -623,7 +818,7 @@ pub(crate) fn install_system(body: String, plan: &SystemPlan<'_>) -> String {
     };
     let mut blocks = vec![
         text_block(&billing_header(&billing), None),
-        text_block(CLI_IDENTITY, if plan.explicit { None } else { EPHEMERAL }),
+        text_block(plan.identity, if plan.explicit { None } else { EPHEMERAL }),
     ];
     if is_fable51(rawjson::get(&body, "model").str()) && !signals::probe_or_helper(&body) {
         blocks.push(text_block(FABLE_REPORTING, None));

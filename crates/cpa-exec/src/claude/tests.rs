@@ -681,6 +681,17 @@ async fn v8_0_35_payload_barrier_scenarios_match_go() {
     scenarios_match_go(fixture, "v8.0.35", |_| true).await;
 }
 
+/// The Claude Code identity items of Go v8.1.31 (scenarios-v8.1.31.json), compared
+/// byte for byte: the cloak entrypoint with the Agent SDK identity (63eb891f) and its
+/// empty `tools` (4264d35a), the caller's entrypoint under `stabilize-device-profile`
+/// (d30609e1, 1fb379b7), and per-credential session IDs (901b3aa6).
+#[tokio::test]
+async fn v8_1_31_identity_scenarios_match_go() {
+    let fixture = include_str!("testdata/go_executor_v8.1.31.json");
+    assert!(fixture.contains(r#""source": "CLIProxyAPI v8.1.31 "#));
+    scenarios_match_go(fixture, "v8.1.31", |_| true).await;
+}
+
 /// `upstream.claude.tool-search` on Responses requests (Go v8.0.35): native tool search
 /// on Anthropic's origin and on keys with `native-tool-search`, the pre-tool_search
 /// translation elsewhere, for legacy models and with the switch off.
@@ -957,7 +968,23 @@ pub(super) mod v8_1 {
             let raw = re.replace_all(billing.json(), "").into_owned();
             out = rawjson::set_raw(&out, "system.0.text", &raw);
         }
+        let session_re = regex::Regex::new(r#"session_id\\?":\\?"([0-9a-f-]{36})"#).unwrap();
+        if let (Some(go), Some(rust)) = (session_re.captures(go_body), session_re.captures(&out)) {
+            let (go, rust) = (go[1].to_owned(), rust[1].to_owned());
+            if session(&rust, &go) {
+                out = out.replace(&rust, &go);
+            }
+        }
         out
+    }
+
+    /// Whether Go's session ID `go` is the UUIDv5 v8.0.x derived for a caller without its
+    /// own session ID, and `rust` the v4 v8.1.31 derives in its place. v8.1.31 derives a per-credential v4 instead (901b3aa6, checked exactly by the
+    /// v8.1.31 recording), so an older golden forgives only that value; a caller's own
+    /// session ID is still compared as sent.
+    pub(in crate::claude) fn session(rust: &str, go: &str) -> bool {
+        let version = |id: &str| uuid::Uuid::parse_str(id).map_or(0, |u| u.get_version_num());
+        version(go) == 5 && version(rust) == 4
     }
 
     /// Rust's Anthropic-Beta value without the restored first-party betas Go's `go_value`
@@ -980,9 +1007,17 @@ pub(super) mod v8_1 {
             .find(|(k, _)| k.eq_ignore_ascii_case("anthropic-beta"))
             .map(|(_, v)| v.clone())
             .unwrap_or_default();
+        let go_session = theirs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("x-claude-code-session-id"))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
         for (k, v) in ours.iter_mut() {
             if k.eq_ignore_ascii_case("anthropic-beta") {
                 *v = restored(v, &go_betas);
+            }
+            if k.eq_ignore_ascii_case("x-claude-code-session-id") && session(v, &go_session) {
+                v.clone_from(&go_session);
             }
         }
         for (k, v) in ours.iter_mut().chain(theirs.iter_mut()) {
@@ -1124,9 +1159,19 @@ async fn scenarios_match_go(fixture: &str, run: &str, selected: fn(&str) -> bool
             // store. One name per run keeps a run's date pins and prompt IDs to itself:
             // the 6fecc6e and v8.0.27 fixtures send the same requests on different
             // dates, and whichever ran first used to pin its date for the other.
-            std::fs::write(dir.join("auth").join(format!("fixture-{run}.json")), auth).unwrap();
+            // A recording that names its file keeps that name: the per-credential
+            // session IDs (901b3aa6) derive from it.
+            let file = scenario["auth_name"]
+                .as_str()
+                .map_or_else(|| format!("fixture-{run}.json"), str::to_owned);
+            std::fs::write(dir.join("auth").join(file), auth).unwrap();
         }
-        let cfg = go_config(&text);
+        // A v8.1.31 recording ran on Go's own 2.1.351 baseline; older ones pin theirs.
+        let cfg = if run == "v8.1.31" {
+            Config::parse(&text).unwrap()
+        } else {
+            go_config(&text)
+        };
         let credential = cpa_core::config::credentials::load(&cfg)
             .into_iter()
             .find(|c| c.provider == "claude")
@@ -1259,8 +1304,15 @@ async fn scenarios_match_go(fixture: &str, run: &str, selected: fn(&str) -> bool
             assert_ne!(relocated, go_body, "{name}: Go kept no caller system text top-level");
             go_body = relocated;
         }
+        // A v8.1.31 recording is compared as sent; older ones without the v8.1 additions.
+        let exact = run == "v8.1.31";
+        let ours_body = if exact {
+            prepared.body.clone()
+        } else {
+            v8_1::body(&prepared.body, &go_body, name)
+        };
         assert_eq!(
-            random_prompt(&normalize_random(&v8_1::body(&prepared.body, &go_body, name))),
+            random_prompt(&normalize_random(&ours_body)),
             random_prompt(&normalize_random(&go_body)),
             "{name}: upstream body"
         );
@@ -1278,14 +1330,18 @@ async fn scenarios_match_go(fixture: &str, run: &str, selected: fn(&str) -> bool
             .iter()
             .map(|h| (h[0].as_str().unwrap().to_owned(), h[1].as_str().unwrap().to_owned()))
             .collect();
-        v8_1::headers(&mut ours, &mut theirs, &go_body);
+        if !exact {
+            v8_1::headers(&mut ours, &mut theirs, &go_body);
+        }
         let names = |h: &[(String, String)]| h.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>();
         assert_eq!(names(&ours), names(&theirs), "{name}: header names and casing");
         for ((k, a), (_, b)) in ours.iter().zip(&theirs) {
             if k.eq_ignore_ascii_case("x-client-request-id") && b != "9b6a3f8e-1c2d-4e5f-8a9b-0c1d2e3f4a5b" {
                 continue;
             }
-            if k == "X-Claude-Code-Session-Id" && name.starts_with("apikey-cloak") {
+            // An API key's cloaked session, and an unsigned request's prompt ID, are
+            // random on both sides.
+            if (k == "X-Claude-Code-Session-Id" || k == "x-claude-code-prompt-id") && name.starts_with("apikey-cloak") {
                 continue;
             }
             // The default User-Agent names the build: CLIProxyAPI/dev in Go's generator.

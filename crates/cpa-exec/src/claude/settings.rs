@@ -36,12 +36,16 @@ pub(crate) struct Cloak {
     pub strict_mode: bool,
     pub sensitive_words: Vec<String>,
     pub cache_user_id: Option<bool>,
+    /// `cloak.entrypoint` (63eb891f), as written.
+    pub entrypoint: String,
 }
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Settings {
     pub header_defaults: HeaderDefaults,
     pub disable_cloak_mode: bool,
+    /// `upstream.claude.cloak.entrypoint` (63eb891f), as written.
+    pub cloak_entrypoint: String,
     pub model_level_cooling: bool,
     /// `upstream.claude.tool-search`: Codex client tool_search on Responses routes.
     pub tool_search: bool,
@@ -79,6 +83,7 @@ impl Settings {
             stabilize_device_profile: flag(h.and_then(|h| h.get("stabilize-device-profile"))),
         };
         s.disable_cloak_mode = flag(claude.and_then(|c| c.get("disable-claude-cloak-mode")));
+        s.cloak_entrypoint = text(claude.and_then(|c| at(c, &["cloak", "entrypoint"])));
         s.model_level_cooling = flag(claude.and_then(|c| c.get("model-level-cooling")));
         s.tool_search = flag(claude.and_then(|c| c.get("tool-search")));
         s
@@ -117,6 +122,7 @@ fn keys(doc: &Value) -> Vec<ClaudeKey> {
                     .map(str::to_owned)
                     .collect(),
                 cache_user_id: c.get("cache-user-id").and_then(Value::as_bool),
+                entrypoint: text(c.get("entrypoint")),
             });
             out.push(ClaudeKey {
                 api_key: text(key.get("api-key")),

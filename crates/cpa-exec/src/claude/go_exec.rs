@@ -758,6 +758,13 @@ pub(super) async fn replay(test: &str, record: &Value) -> Result<Verdict, String
         }
         // The v8.1 Claude Code fingerprint is a listed addition over these goldens.
         got.retain(|k, _| !v8_1::new_header(k, want.contains_key(k)));
+        if let (Some([go_session]), Some([rust_session])) = (
+            want.get("x-claude-code-session-id").map(Vec::as_slice),
+            got.get_mut("x-claude-code-session-id").map(Vec::as_mut_slice),
+        ) && v8_1::session(rust_session, go_session)
+        {
+            rust_session.clone_from(go_session);
+        }
         let go_betas = want.get("anthropic-beta").map(|v| v.join(",")).unwrap_or_default();
         if let Some(values) = got.get_mut("anthropic-beta") {
             values.iter_mut().for_each(|v| *v = v8_1::restored(v, &go_betas));

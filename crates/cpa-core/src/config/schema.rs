@@ -504,6 +504,22 @@ mod tests {
         crate::config::Config::parse(text).unwrap();
     }
 
+    /// Go v8.1.31's `cloak.entrypoint`, under `upstream.claude` and a Claude key's `cloak`
+    /// (63eb891f), is read by the Claude executor: strict management writes accept it and
+    /// the v8 migration keeps it. The rest of v8.1's cloak block is still unknown.
+    #[test]
+    fn cloak_entrypoint_is_known() {
+        let on = yaml(
+            "upstream:\n  claude:\n    cloak:\n      entrypoint: sdk-cli\napi-keys:\n  claude:\n    - keys:\n        - api-key: k\n          cloak:\n            entrypoint: cli\n",
+        );
+        validate(&on, true).unwrap();
+        let mut migrated = on.clone();
+        assert!(archive_unknown(&mut migrated).is_empty());
+        assert_eq!(migrated, on);
+        let other = yaml("upstream:\n  claude:\n    cloak:\n      cache-ttl: 1h\n");
+        assert!(validate(&other, true).is_err());
+    }
+
     /// `oauth.providers.codex.chatgpt-keep-alive` is a cliproxy-rs addition in the schema:
     /// strict management writes accept it as a bool, still reject other keys Go does not
     /// know, and the v8 migration keeps it instead of commenting it out.

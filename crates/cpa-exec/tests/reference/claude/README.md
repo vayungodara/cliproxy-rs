@@ -247,3 +247,32 @@ RSFIX_REFERENCE="v8.0.35 ($(git -C "$reference" rev-parse HEAD))" \
 RSFIX_FILES=claude_executor_tool_search_test.go RSFIX_EXTRA=zz_rsfix_tool_search_test.go \
   python3 "$crate/tests/reference/claude/unit/record.py" "$reference" "$crate/src/claude/testdata/go_unit_tool_search.json"
 ```
+
+## v8.1.31 recording
+
+`../../../src/claude/testdata/go_executor_v8.1.31.json` runs `scenarios-v8.1.31.json`
+through v8.1.31's executor with the same `main.go`, in a module whose `replace` points at
+a v8.1.31 checkout (4bcc50d0). It covers the Claude Code identity items of v8.1.31: the
+`sdk-cli` cloak's empty `tools` and Agent SDK identity (4264d35a, 63eb891f), the caller's
+entrypoint in a stabilized profile (d30609e1, 1fb379b7) and per-credential session IDs
+(901b3aa6). A scenario's optional `auth_name` names its credential, so two credentials can
+send the same request. The config is not pinned to the v8.0.35 baseline, and
+`claude::tests::v8_1_31_identity_scenarios_match_go` compares every byte except the
+random session and prompt IDs of a cloaked API key.
+
+```sh
+go run . "$crate/tests/reference/claude/scenarios-v8.1.31.json" \
+  "$crate/src/claude/testdata/go_executor_v8.1.31.json" "v8.1.31 ($(git -C "$reference" rev-parse HEAD))"
+```
+
+`../../../src/claude/testdata/go_device_profile_home.json` replays its own scenarios through
+v8.1.31's `resolveClaudeDeviceProfileHome` with v8.0.35's 2.1.280 baseline configured.
+`unit/zz_rsfix_profile_home_test.go` records it from inside the reference:
+
+```sh
+cp "$crate/tests/reference/claude/unit/zz_rsfix_profile_home_test.go" "$reference/internal/runtime/executor/helps/"
+golden="$crate/src/claude/testdata/go_device_profile_home.json"
+(cd "$reference" && ZZ_IN="$golden" ZZ_OUT="$golden" ZZ_SOURCE="CLIProxyAPI v8.1.31 ($(git -C "$reference" rev-parse HEAD)) resolveClaudeDeviceProfileHome, with v8.0.35's 2.1.280 baseline configured" \
+  go test -run TestZZProfileHome ./internal/runtime/executor/helps/)
+rm "$reference/internal/runtime/executor/helps/zz_rsfix_profile_home_test.go"
+```
