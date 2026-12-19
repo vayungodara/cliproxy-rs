@@ -244,7 +244,18 @@ pub(crate) struct Continuity {
     pub previous_message_id: String,
     pub previous_request_id: String,
     pub prompt_id: String,
+    /// `cc_prompt_index`: 0-based per user prompt of the session (704d76b3).
+    pub prompt_index: u64,
+    /// `cc_turn_index`: 1-based within the prompt.
+    pub turn_index: u64,
+    /// The session already has a committed response, even one whose message or request
+    /// ID was not kept.
+    pub has_prior_committed: bool,
     pub initialized: bool,
+    /// Commit the counters with the response (Go `claudeDiagnosticsRequestState.hasCounters`).
+    pub counters: bool,
+    /// Payload rules rewrote `diagnostics`: keep the stored previous message ID.
+    pub skip_message_id: bool,
 }
 
 #[derive(Default)]
@@ -252,6 +263,9 @@ struct Entry {
     previous_message_id: String,
     previous_request_id: String,
     prompt_id: String,
+    prompt_index: u64,
+    turn_index: u64,
+    has_prompt: bool,
     pinned_date: String,
     minimum_sequence: u64,
     committed_sequence: u64,
@@ -274,7 +288,8 @@ fn store() -> &'static Mutex<Store> {
     STORE.get_or_init(Mutex::default)
 }
 
-/// `BeginClaudeContinuity`. Returns (key, sequence, previous message, previous request, prompt).
+/// `BeginClaudeContinuityWithCounters`: the key, sequence, previous message and request,
+/// prompt, and the prompt and turn counters of one request generation.
 pub(crate) fn begin(credential: &str, session: &str, new_turn: bool, explicit_prompt: &str) -> Continuity {
     let (credential, session) = (credential.trim(), session.trim());
     if credential.is_empty() || session.is_empty() {
@@ -310,13 +325,26 @@ pub(crate) fn begin(credential: &str, session: &str, new_turn: bool, explicit_pr
         };
     }
     let explicit = explicit_prompt.trim();
-    let prompt = if !explicit.is_empty() && valid_prompt_id(explicit) {
-        explicit.go_lower()
+    let (prompt, new_prompt) = if !explicit.is_empty() && valid_prompt_id(explicit) {
+        let explicit = explicit.go_lower();
+        let new_prompt = entry.has_prompt && !explicit.go_eq_fold(&entry.prompt_id);
+        (explicit, new_prompt)
     } else if new_turn || entry.prompt_id.is_empty() {
-        new_v4()
+        (new_v4(), entry.has_prompt)
     } else {
-        entry.prompt_id.clone()
+        (entry.prompt_id.clone(), false)
     };
+    let (prompt_index, turn_index) = if !entry.has_prompt {
+        (0, 1)
+    } else if new_prompt {
+        (entry.prompt_index + 1, 1)
+    } else {
+        (entry.prompt_index, (entry.turn_index + 1).max(2))
+    };
+    let has_prior_committed = entry.committed_sequence > 0
+        || entry.has_prompt
+        || !entry.previous_message_id.is_empty()
+        || !entry.previous_request_id.is_empty();
     entry.last_access = access;
     entry.expires = Some(now + CONTINUITY_TTL);
     Continuity {
@@ -325,7 +353,10 @@ pub(crate) fn begin(credential: &str, session: &str, new_turn: bool, explicit_pr
         previous_message_id: entry.previous_message_id.clone(),
         previous_request_id: entry.previous_request_id.clone(),
         prompt_id: prompt,
-        initialized: false,
+        prompt_index,
+        turn_index,
+        has_prior_committed,
+        ..Continuity::default()
     }
 }
 
@@ -354,9 +385,11 @@ pub(crate) fn pin_date(key: &str, date: &str) -> String {
     entry.pinned_date.clone()
 }
 
-/// `CommitClaudeContinuity` after a completed response.
-pub(crate) fn commit(key: &str, sequence: u64, message_id: &str, request_id: &str, prompt_id: &str) {
-    let (key, message_id, request_id) = (key.trim(), message_id.trim(), request_id.trim());
+/// `CommitClaudeContinuityWithOptions` after a completed response: the counters only
+/// when `c.counters`, the message ID unless `c.skip_message_id`.
+pub(crate) fn commit(c: &Continuity, message_id: &str, request_id: &str) {
+    let (key, sequence, prompt_id) = (c.key.trim(), c.sequence, c.prompt_id.as_str());
+    let (message_id, request_id) = (message_id.trim(), request_id.trim());
     if key.is_empty() || sequence == 0 || message_id.is_empty() {
         return;
     }
@@ -371,7 +404,9 @@ pub(crate) fn commit(key: &str, sequence: u64, message_id: &str, request_id: &st
     {
         return;
     }
-    entry.previous_message_id = message_id.into();
+    if !c.skip_message_id {
+        entry.previous_message_id = message_id.into();
+    }
     entry.previous_request_id = if valid_request_id(request_id) {
         request_id.into()
     } else {
@@ -379,6 +414,11 @@ pub(crate) fn commit(key: &str, sequence: u64, message_id: &str, request_id: &st
     };
     if valid_prompt_id(prompt_id.trim()) {
         entry.prompt_id = prompt_id.trim().go_lower();
+    }
+    if c.counters {
+        entry.prompt_index = c.prompt_index;
+        entry.turn_index = c.turn_index.max(1);
+        entry.has_prompt = true;
     }
     entry.committed_sequence = sequence;
     entry.last_access = access;

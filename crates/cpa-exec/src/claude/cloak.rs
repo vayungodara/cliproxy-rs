@@ -102,7 +102,37 @@ pub(crate) struct Billing<'a> {
     pub subagent: bool,
     pub prev_req: &'a str,
     pub prompt_id: &'a str,
-    pub human_turn: bool,
+    /// `cc_turn_origin`: `human`, `sdk`, or empty for none.
+    pub turn_origin: &'a str,
+    /// `cc_prompt_index` and `cc_turn_index`, sent only on first-party upstreams.
+    pub turn_counters: Option<(u64, u64)>,
+}
+
+/// `claudeTurnOriginForEntrypoint` (704d76b3): SDK entrypoints start `sdk` turns.
+pub(crate) fn turn_origin(entrypoint: &str) -> &'static str {
+    match entrypoint.trim().go_lower().as_str() {
+        "sdk-cli" | "sdk-ts" | "sdk-py" => "sdk",
+        _ => "human",
+    }
+}
+
+/// `extractClaudeBillingTagValue`: the trimmed value of `key=` in a billing block, where
+/// the key follows the prefix's colon, a `;` or whitespace.
+pub(crate) fn billing_tag<'a>(billing: &'a str, key: &str) -> &'a str {
+    if !billing.starts_with(BILLING_PREFIX) || key.is_empty() {
+        return "";
+    }
+    let needle = format!("{key}=");
+    let mut from = BILLING_PREFIX.len();
+    while let Some(rel) = billing[from..].find(&needle) {
+        let at = from + rel;
+        if matches!(billing.as_bytes()[at - 1], b':' | b';' | b' ' | b'\t') {
+            let value = &billing[at + needle.len()..];
+            return value[..value.find(';').unwrap_or(value.len())].trim();
+        }
+        from = at + needle.len();
+    }
+    ""
 }
 
 /// `generateBillingHeader`.
@@ -129,11 +159,103 @@ pub(crate) fn billing_header(b: &Billing<'_>) -> String {
         if !b.prompt_id.is_empty() {
             s.push_str(&format!(" cc_prompt_id={};", b.prompt_id));
         }
-        if b.human_turn {
-            s.push_str(" cc_turn_origin=human;");
+        if matches!(b.turn_origin, "human" | "sdk") {
+            s.push_str(&format!(" cc_turn_origin={};", b.turn_origin));
+            if let Some((prompt, turn)) = b.turn_counters.filter(|_| !b.prompt_id.is_empty()) {
+                s.push_str(&format!(" cc_prompt_index={prompt}; cc_turn_index={};", turn.max(1)));
+            }
         }
     }
     s
+}
+
+/// `claudeBillingRawHasCCHDigits`: a `cch=` followed by five lowercase hex digits and `;`.
+fn has_cch_digits(text: &str) -> bool {
+    let raw = text.as_bytes();
+    let mut from = 0;
+    while let Some(rel) = text[from..].find("cch=") {
+        let digits = from + rel + 4;
+        let end = digits + 5;
+        if end < raw.len()
+            && raw[end] == b';'
+            && raw[digits..end].iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return true;
+        }
+        from = digits;
+    }
+    false
+}
+
+/// `rewriteClaudeBillingHeaderVersion`: `cc_version=<version>.<hash>` moved to `target`
+/// with its hash recomputed, only when the incoming hash reproduces from `message`.
+fn rewrite_version(billing: &str, message: &str, target: &str) -> Option<String> {
+    let target = target.trim();
+    if target.is_empty() || !billing.starts_with(BILLING_PREFIX) {
+        return None;
+    }
+    let key = "cc_version=";
+    let mut from = BILLING_PREFIX.len();
+    let start = loop {
+        let at = from + billing[from..].find(key)?;
+        if matches!(billing.as_bytes()[at - 1], b':' | b';' | b' ' | b'\t') {
+            break at + key.len();
+        }
+        from = at + key.len();
+    };
+    let end = billing[start..]
+        .find([';', ' ', '\t', '\r', '\n'])
+        .map_or(billing.len(), |i| start + i);
+    let (version, hash) = billing[start..end].rsplit_once('.')?;
+    let semver = version.split('.').count() == 3
+        && version
+            .split('.')
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    let hex = hash.len() == 3 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    if version.is_empty() || !semver || !hex || version == target || fingerprint(message, version) != hash {
+        return None;
+    }
+    Some(format!(
+        "{}{target}.{}{}",
+        &billing[..start],
+        fingerprint(message, target),
+        &billing[end..]
+    ))
+}
+
+/// `rewriteClaudeBillingHeaderVersionDoc` (d30609e1): a stabilized device profile pins
+/// a confirmed native client to another version, so its billing block follows. A signed
+/// block is left alone unless `allow_signed`; a string system becomes one text block.
+pub(crate) fn rewrite_billing_version(body: String, target: &str, allow_signed: bool) -> String {
+    let system = rawjson::get(&body, "system");
+    let (text, string_system) = match system.kind() {
+        gjson::Kind::Array => {
+            let first = rawjson::get(&body, "system.0.text");
+            if first.kind() != gjson::Kind::String {
+                return body;
+            }
+            (first.str().to_owned(), false)
+        }
+        gjson::Kind::String => (system.str().to_owned(), true),
+        _ => return body,
+    };
+    if !text.starts_with(BILLING_PREFIX) || (!allow_signed && has_cch_digits(&text)) {
+        return body;
+    }
+    let Some(updated) = rewrite_version(&text, &fingerprint_message(&body), target) else {
+        return body;
+    };
+    set_billing_text(&body, &updated, string_system)
+}
+
+/// Writes the billing block back: into `system.0.text`, or as the one block of a system
+/// that was a string.
+pub(crate) fn set_billing_text(body: &str, text: &str, string_system: bool) -> String {
+    if string_system {
+        rawjson::set_raw(body, "system", &format!("[{}]", text_block(text, None)))
+    } else {
+        rawjson::set_str(body, "system.0.text", text)
+    }
 }
 
 pub(crate) fn first_user_index(body: &str) -> Option<usize> {
@@ -985,12 +1107,38 @@ mod tests {
             subagent: false,
             prev_req: "",
             prompt_id: "83ec619f-ab81-4d70-9c67-44c3865291b9",
-            human_turn: true,
+            turn_origin: "human",
+            turn_counters: None,
         };
         assert_eq!(
             billing_header(&b),
             "x-anthropic-billing-header: cc_version=2.1.280.b43; cc_entrypoint=cli; cch=00000; cc_prompt_id=83ec619f-ab81-4d70-9c67-44c3865291b9; cc_turn_origin=human;"
         );
+        // 704d76b3: first-party upstreams also get the prompt and turn counters, SDK
+        // entrypoints an sdk turn origin; neither appears unsigned.
+        let counted = Billing {
+            version: "2.1.351",
+            prev_req: "req_011CabcDEF",
+            turn_origin: turn_origin("sdk-cli"),
+            turn_counters: Some((2, 3)),
+            ..b
+        };
+        assert_eq!(
+            billing_header(&counted),
+            "x-anthropic-billing-header: cc_version=2.1.351.1e0; cc_entrypoint=cli; cch=00000; cc_prev_req=req_011CabcDEF; cc_prompt_id=83ec619f-ab81-4d70-9c67-44c3865291b9; cc_turn_origin=sdk; cc_prompt_index=2; cc_turn_index=3;"
+        );
+        assert_eq!(
+            billing_header(&Billing {
+                signed: false,
+                ..counted
+            }),
+            "x-anthropic-billing-header: cc_version=2.1.351.1e0; cc_entrypoint=cli;"
+        );
+        let text = billing_header(&counted);
+        assert_eq!(billing_tag(&text, "cc_entrypoint"), "cli");
+        assert_eq!(billing_tag(&text, "cc_turn_index"), "3");
+        assert_eq!(billing_tag(&text, "turn_index"), "");
+        assert_eq!(billing_tag("cc_entrypoint=cli;", "cc_entrypoint"), "");
     }
 
     #[test]

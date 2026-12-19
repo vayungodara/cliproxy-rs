@@ -14,10 +14,6 @@ pub(super) const GO_BASELINE: [(&str, &str); 3] = [
     ("runtime-version", "v26.3.0"),
 ];
 
-pub(super) fn go_settings() -> Settings {
-    Settings::from_config(&go_config(""))
-}
-
 pub(super) fn go_config(yaml: &str) -> Config {
     go_config_checked(yaml).unwrap()
 }
@@ -191,17 +187,31 @@ async fn pipeline_reproduces_go_upstream_captures() {
                 .await
                 .unwrap()
         };
-        assert_eq!(prepared.body, case["upstream_body"].as_str().unwrap(), "{name}: body");
-        let go: Vec<(String, String)> = case["upstream_headers"]
+        let go_body = case["upstream_body"].as_str().unwrap();
+        // The masked CCH: the v8.1 billing tags change the signed bytes.
+        let cch = |b: &str| {
+            regex::Regex::new(r"cch=[0-9a-f]{5};")
+                .unwrap()
+                .replace_all(b, "cch=<cch>;")
+                .into_owned()
+        };
+        assert_eq!(
+            cch(&v8_1::billing(&prepared.body, go_body)),
+            cch(go_body),
+            "{name}: body"
+        );
+        let mut go: Vec<(String, String)> = case["upstream_headers"]
             .as_array()
             .unwrap()
             .iter()
             .map(|h| (h[0].as_str().unwrap().to_owned(), h[1].as_str().unwrap().to_owned()))
             .filter(|(k, _)| k != "Host" && k != "Content-Length")
             .collect();
+        let mut headers = prepared.headers.clone();
+        v8_1::headers(&mut headers, &mut go, go_body);
         let names = |h: &[(String, String)]| h.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>();
-        assert_eq!(names(&prepared.headers), names(&go), "{name}: header order and casing");
-        for ((k, ours), (_, theirs)) in prepared.headers.iter().zip(&go) {
+        assert_eq!(names(&headers), names(&go), "{name}: header order and casing");
+        for ((k, ours), (_, theirs)) in headers.iter().zip(&go) {
             if k == "x-client-request-id" {
                 assert!(uuid::Uuid::parse_str(ours).is_ok(), "{name}: request id");
                 continue;
@@ -214,10 +224,12 @@ async fn pipeline_reproduces_go_upstream_captures() {
             .iter()
             .map(|h| h[0].as_str().unwrap())
             .collect();
-        assert_eq!(
-            prepared.order, order,
-            "{name}: wire order including Host/Content-Length"
-        );
+        let order_ours: Vec<_> = prepared
+            .order
+            .iter()
+            .filter(|k| !v8_1::new_header(k, order.iter().any(|o| o.eq_ignore_ascii_case(k))))
+            .collect();
+        assert_eq!(order_ours, order, "{name}: wire order including Host/Content-Length");
     }
 }
 
@@ -863,6 +875,109 @@ const RELOCATES_API_KEY_SYSTEM: &[&str] = &[
     "apikey-cloak-effort-directive",
 ];
 
+/// The Claude Code 2.1.351 fingerprint of Go v8.1.31 (b4e7dbd2, 704d76b3, 53e6d28d,
+/// 1fb379b7), a listed addition over the v8.0.35 goldens (docs/DIFFERENCES-FROM-GO.md).
+/// A golden comparison drops what it changed from both sides; the Go v8.1.31 tests
+/// ported in betas.rs, headers.rs, cloak.rs and session.rs check those parts instead.
+pub(super) mod v8_1 {
+    /// Headers Go v8.0.35 never sent.
+    const NEW_HEADERS: [&str; 4] = [
+        "x-claude-1p-request-class",
+        "x-claude-code-prompt-id",
+        "x-claude-code-request-class",
+        "x-claude-code-sandy-plover",
+    ];
+    /// Betas whose slot or gate moved: thinking-token-count and tool-provenance after
+    /// advisor-tool, mid-conversation-system only when requested, thinking-binding for
+    /// every non-probe progress-display request with thinking on, message-threads for a
+    /// body with a thread.
+    const MOVED_BETAS: [&str; 5] = [
+        "thinking-token-count-2026-05-13",
+        "tool-provenance-2026-10-26",
+        "mid-conversation-system-2026-04-07",
+        "thinking-binding-controls-2026-08-01",
+        "message-threads-2026-08-12",
+    ];
+    /// First-party betas v8.1 restores on confirmed passthrough to api.anthropic.com
+    /// (704d76b3, claudePassthroughFirstPartyBetas); v8.0.35 forwarded the caller's list.
+    const RESTORED_BETAS: [&str; 2] = ["prompt-caching-scope-2026-01-05", "cache-diagnosis-2026-04-07"];
+    /// Billing tags v8.1 adds to main turns, and on native passthrough to api.anthropic.com
+    /// also the continuity tags Claude Code omits behind a proxy.
+    const BILLING_TAGS: [&str; 5] = [
+        "cc_prev_req",
+        "cc_prompt_id",
+        "cc_turn_origin",
+        "cc_prompt_index",
+        "cc_turn_index",
+    ];
+
+    /// Whether a v8.0.35 golden comparison skips header `name` that Go did not send.
+    pub(in crate::claude) fn new_header(name: &str, go_sent: bool) -> bool {
+        !go_sent && NEW_HEADERS.iter().any(|h| h.eq_ignore_ascii_case(name))
+    }
+
+    /// An Anthropic-Beta value without the moved betas, and without claude-code on a
+    /// quota probe, which 2.1.321 sends without it.
+    pub(in crate::claude) fn betas(value: &str, go_body: &str) -> String {
+        let probe = super::super::signals::quota_probe(go_body);
+        value
+            .split(',')
+            .filter(|b| !MOVED_BETAS.contains(b) && !(probe && *b == "claude-code-20250219"))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// The Rust body without the billing tags Go's body does not carry, and without the
+    /// diagnostics v8.1 adds to native passthrough when Go's body has none.
+    pub(in crate::claude) fn billing(rust_body: &str, go_body: &str) -> String {
+        let mut out = rust_body.to_owned();
+        if !go_body.contains("\"diagnostics\"") {
+            out = out.replace(r#","diagnostics":{"previous_message_id":null}"#, "");
+            let re = regex::Regex::new(r#","diagnostics":\{"previous_message_id":"[^"]*"\}"#).unwrap();
+            out = re.replace_all(&out, "").into_owned();
+        }
+        for tag in BILLING_TAGS {
+            if !go_body.contains(&format!(" {tag}=")) {
+                let re = regex::Regex::new(&format!(r#" {tag}=[^;"]*;"#)).unwrap();
+                out = re.replace_all(&out, "").into_owned();
+            }
+        }
+        out
+    }
+
+    /// Rust's Anthropic-Beta value without the restored first-party betas Go's `go_value`
+    /// lacks.
+    pub(in crate::claude) fn restored(value: &str, go_value: &str) -> String {
+        value
+            .split(',')
+            .filter(|b| !RESTORED_BETAS.contains(b) || go_value.split(',').any(|g| g == *b))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// Both header lists in the v8.0.35 shape: Rust's new headers dropped and the moved
+    /// betas filtered on both sides.
+    pub(in crate::claude) fn headers(ours: &mut Vec<(String, String)>, theirs: &mut [(String, String)], go_body: &str) {
+        let go_sent: Vec<String> = theirs.iter().map(|(k, _)| k.to_ascii_lowercase()).collect();
+        ours.retain(|(k, _)| !new_header(k, go_sent.contains(&k.to_ascii_lowercase())));
+        let go_betas = theirs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("anthropic-beta"))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        for (k, v) in ours.iter_mut() {
+            if k.eq_ignore_ascii_case("anthropic-beta") {
+                *v = restored(v, &go_betas);
+            }
+        }
+        for (k, v) in ours.iter_mut().chain(theirs.iter_mut()) {
+            if k.eq_ignore_ascii_case("anthropic-beta") {
+                *v = betas(v, go_body);
+            }
+        }
+    }
+}
+
 /// Go v8.0.27's upstream body with the caller system blocks it left top-level (those
 /// after the billing, Claude Code identity and Fable blocks) moved into one system
 /// turn each after the leading user run (the first user turn and the user turns and
@@ -1106,7 +1221,7 @@ async fn scenarios_match_go(fixture: &str, run: &str, selected: fn(&str) -> bool
             go_body = relocated;
         }
         assert_eq!(
-            random_prompt(&normalize_random(&prepared.body)),
+            random_prompt(&normalize_random(&v8_1::billing(&prepared.body, &go_body))),
             random_prompt(&normalize_random(&go_body)),
             "{name}: upstream body"
         );
@@ -1118,12 +1233,13 @@ async fn scenarios_match_go(fixture: &str, run: &str, selected: fn(&str) -> bool
         );
         let mut ours: Vec<(String, String)> = prepared.headers.clone();
         ours.sort_by(|a, b| a.0.cmp(&b.0));
-        let theirs: Vec<(String, String)> = upstream["headers"]
+        let mut theirs: Vec<(String, String)> = upstream["headers"]
             .as_array()
             .unwrap()
             .iter()
             .map(|h| (h[0].as_str().unwrap().to_owned(), h[1].as_str().unwrap().to_owned()))
             .collect();
+        v8_1::headers(&mut ours, &mut theirs, &go_body);
         let names = |h: &[(String, String)]| h.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>();
         assert_eq!(names(&ours), names(&theirs), "{name}: header names and casing");
         for ((k, a), (_, b)) in ours.iter().zip(&theirs) {
@@ -1501,7 +1617,7 @@ async fn older_claude_code_tool_continuation_is_cloaked_with_a_stable_prefix() {
     };
     for body in [cold, warm] {
         assert!(rawjson::string(body, "system.0.text").starts_with(cloak::BILLING_PREFIX));
-        assert!(rawjson::string(body, "system.0.text").contains("cc_version=2.1.321."));
+        assert!(rawjson::string(body, "system.0.text").contains("cc_version=2.1.351."));
         assert_eq!(rawjson::string(body, "system.1.text"), cloak::CLI_IDENTITY);
     }
     // The tool call keeps its id and input under the session's alias for the tool, the

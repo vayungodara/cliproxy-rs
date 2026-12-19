@@ -287,13 +287,14 @@ fn helper_headers(headers: &HeaderMap, settings: &Settings) -> bool {
         raw_header(headers, "x-stainless-package-version"),
         raw_header(headers, "x-stainless-runtime-version"),
     );
+    // Go 1fb379b7: the baseline's SDK and runtime versions on any release from the floor.
     let exact = candidate.0.is_some()
-        && candidate.0 == profile::version(&baseline.user_agent)
+        && profile::plausible_user_agent(user_agent, settings)
         && candidate.1 == baseline.package_version
         && candidate.2 == baseline.runtime_version;
     // A newer release's helper is confirmed with its own versions, as its main requests
     // are (docs/DIFFERENCES-FROM-GO.md); the measured beta and body shapes still guard.
-    let newer = profile::newer_than_baseline(user_agent, settings) && profile::stainless_versions_ok(headers);
+    let newer = profile::newer_than_floor(user_agent, settings) && profile::stainless_versions_ok(headers);
     if !exact && !newer {
         return false;
     }
@@ -316,11 +317,22 @@ fn helper_session(headers: &HeaderMap, payload: &str) -> bool {
         return false;
     }
     let identity = user_id.str();
-    if !keys_exactly(identity, &["device_id", "account_uuid", "session_id"])
-        && !keys_exactly(
-            identity,
-            &["device_id", "account_uuid", "session_id", "parent_session_id"],
-        )
+    // Claude Code 2.1.351 adds cc_entrypoint, which must name the User-Agent's entrypoint
+    // (Go 1fb379b7).
+    let entrypoint = rawjson::get(identity, "cc_entrypoint");
+    if entrypoint.exists()
+        && (entrypoint.kind() != gjson::Kind::String
+            || entrypoint.str().is_empty()
+            || entrypoint.str() != user_agent_details(raw_header(headers, "user-agent")).0)
+    {
+        return false;
+    }
+    let base = ["device_id", "account_uuid", "session_id"];
+    let with = |extra: &[&str]| keys_exactly(identity, &[&base[..], extra].concat());
+    if !with(&[])
+        && !with(&["parent_session_id"])
+        && !with(&["cc_entrypoint"])
+        && !with(&["parent_session_id", "cc_entrypoint"])
     {
         return false;
     }

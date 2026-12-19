@@ -16,11 +16,12 @@ use sha2::{Digest, Sha256};
 use super::detect::{NATIVE_ENTRYPOINTS, header, native_user_agent, raw_header, user_agent_details};
 use super::settings::Settings;
 
-/// Claude Code 2.1.321 / @anthropic-ai/sdk 0.128.0 on Node v26.12.1, macOS arm64.
-/// Measured 2026-11-09 from the official 2.1.321 release against a local mock
-/// upstream; Anthropic refuses 2.1.280 for claude-fable-5-2 (needs 2.1.290+).
+/// Claude Code 2.1.351 / @anthropic-ai/sdk 0.128.0 on Node v26.12.1, macOS arm64: Go
+/// v8.1.31's baseline (1fb379b7, a listed v8.1 addition). 2.1.321 was measured on
+/// 2026-11-09 against a local mock upstream; Anthropic refuses 2.1.280 for
+/// claude-fable-5-2 (needs 2.1.290+).
 pub(crate) const BASELINE: Baseline = Baseline {
-    user_agent: "claude-cli/2.1.321 (external, cli)",
+    user_agent: "claude-cli/2.1.351 (external, cli)",
     package_version: "0.128.0",
     runtime_version: "v26.12.1",
     os: "MacOS",
@@ -87,6 +88,11 @@ impl Profile {
         version(&self.user_agent)
     }
 
+    /// The version as `major.minor.patch` (Go `ClaudeDeviceProfile.Version`).
+    pub fn version_string(&self) -> Option<String> {
+        self.version().map(|(a, b, c)| format!("{a}.{b}.{c}"))
+    }
+
     /// Exact software tuple of the measured baseline.
     fn meets(&self, baseline: &Profile) -> bool {
         matches!((self.version(), baseline.version()), (Some(a), Some(b)) if a == b)
@@ -97,25 +103,32 @@ impl Profile {
 
 /// `DefaultClaudeVersion`: the billing `cc_version` prefix.
 pub(crate) fn default_version(settings: &Settings) -> String {
-    match Profile::default_for(settings).version() {
-        Some((a, b, c)) => format!("{a}.{b}.{c}"),
-        None => "2.1.321".into(),
+    Profile::default_for(settings)
+        .version_string()
+        .unwrap_or_else(|| "2.1.351".into())
+}
+
+/// The lowest native release that keeps passthrough: the baseline, except that the
+/// built-in 2.1.351 baseline keeps the 2.1.321 floor (Go 1fb379b7 `plausibleClaudeCodeVersion`).
+fn floor(settings: &Settings) -> Option<Version> {
+    match Profile::default_for(settings).version()? {
+        (2, 1, 351) => Some((2, 1, 321)),
+        baseline => Some(baseline),
     }
 }
 
-/// Native Claude Code at or above the baseline within the baseline's major version
-/// keeps native passthrough. Go accepts only patch releases of the baseline's
-/// major.minor line, so a newer minor release was rewritten to the older baseline
-/// identity and cloaked like a third-party client (docs/DIFFERENCES-FROM-GO.md).
-/// With `stabilize-device-profile` Go's rule stays: a stabilized profile forwards only
-/// the exact baseline tuple, so a newer release would send its body under baseline
-/// headers.
+/// Native Claude Code at or above the [`floor`] within its major version keeps native
+/// passthrough. Go accepts only patch releases of the floor's major.minor line, so a
+/// newer minor release was rewritten to the older baseline identity and cloaked like a
+/// third-party client (docs/DIFFERENCES-FROM-GO.md). With `stabilize-device-profile`
+/// Go's rule stays: a stabilized profile sends the baseline tuple, so a newer release
+/// would send its body under baseline headers.
 pub(crate) fn plausible_user_agent(user_agent: &str, settings: &Settings) -> bool {
     let user_agent = user_agent.trim();
     if !native_user_agent(user_agent) {
         return false;
     }
-    match (version(user_agent), Profile::default_for(settings).version()) {
+    match (version(user_agent), floor(settings)) {
         (Some(c), Some(b)) if settings.header_defaults.stabilize_device_profile => {
             c.0 == b.0 && c.1 == b.1 && c.2 >= b.2
         }
@@ -147,27 +160,28 @@ fn stainless_versions(headers: &HeaderMap) -> (bool, bool) {
 /// version headers. Detection and the refused-version log both use it.
 pub(crate) fn accepted_user_agent(headers: &HeaderMap, user_agent: &str, settings: &Settings) -> bool {
     plausible_user_agent(user_agent, settings)
-        && (!newer_than_baseline(user_agent, settings) || stainless_versions_ok(headers))
+        && (!newer_than_floor(user_agent, settings) || stainless_versions_ok(headers))
 }
 
 /// The `cc_version` of a billing block cliproxy-rs adds: the forwarded release's own
-/// version for a confirmed caller newer than the baseline, else the baseline's.
+/// version for a confirmed caller at or above the [`floor`], else the baseline's.
 pub(crate) fn billing_version(user_agent: &str, confirmed: bool, settings: &Settings) -> String {
+    let forwarded = !settings.header_defaults.stabilize_device_profile && plausible_user_agent(user_agent, settings);
     match version(user_agent.trim()) {
-        Some((a, b, c)) if confirmed && newer_than_baseline(user_agent, settings) => format!("{a}.{b}.{c}"),
+        Some((a, b, c)) if confirmed && forwarded => format!("{a}.{b}.{c}"),
         _ => default_version(settings),
     }
 }
 
-/// A passed-through caller newer than the baseline: its own Stainless package and
+/// A passed-through caller newer than the [`floor`]: its own Stainless package and
 /// runtime versions go upstream with its User-Agent, so the three agree. Go pins both
 /// to the baseline values whatever the User-Agent says. Never with
 /// `stabilize-device-profile`: a stabilized profile sends only the baseline tuple, so
 /// nothing newer is forwarded and Go's rules apply.
-pub(crate) fn newer_than_baseline(user_agent: &str, settings: &Settings) -> bool {
+pub(crate) fn newer_than_floor(user_agent: &str, settings: &Settings) -> bool {
     !settings.header_defaults.stabilize_device_profile
         && plausible_user_agent(user_agent, settings)
-        && version(user_agent.trim()) > Profile::default_for(settings).version()
+        && version(user_agent.trim()) > floor(settings)
 }
 
 /// Refused `claude-cli` versions already logged, by a 64-bit hash of the credential
@@ -589,7 +603,7 @@ mod tests {
             "{}",
             BASELINE.user_agent
         );
-        assert_eq!(default_version(&Settings::default()), "2.1.321");
+        assert_eq!(default_version(&Settings::default()), "2.1.351");
     }
 
     #[test]
@@ -619,10 +633,10 @@ mod tests {
         assert!(!plausible_user_agent("claude-cli/3.0.0 (external, cli)", &s));
         assert!(!plausible_user_agent("claude-cli/1.9.999 (external, cli)", &s));
         assert!(!plausible_user_agent("claude-cli/2.1.321", &s));
-        assert!(!newer_than_baseline("claude-cli/2.1.321 (external, cli)", &s));
-        assert!(newer_than_baseline("claude-cli/2.1.322 (external, cli)", &s));
-        assert!(newer_than_baseline("claude-cli/2.2.0 (external, cli)", &s));
-        assert!(!newer_than_baseline("claude-cli/3.0.0 (external, cli)", &s));
+        assert!(!newer_than_floor("claude-cli/2.1.321 (external, cli)", &s));
+        assert!(newer_than_floor("claude-cli/2.1.322 (external, cli)", &s));
+        assert!(newer_than_floor("claude-cli/2.2.0 (external, cli)", &s));
+        assert!(!newer_than_floor("claude-cli/3.0.0 (external, cli)", &s));
         // Refused claude-cli versions are logged at most once per credential and version.
         let ua_headers = |ua: &str, extra: &[(&str, &str)]| -> HeaderMap {
             let mut h = HeaderMap::new();
@@ -740,7 +754,7 @@ mod tests {
             &ua_headers("claude-cli/2.2.4 (external, cli)", &full),
             &s
         ));
-        assert_eq!(default_version(&s), "2.1.321");
+        assert_eq!(default_version(&s), "2.1.351");
     }
 
     /// A stabilized device profile forwards only the exact baseline tuple, so Go's
@@ -751,12 +765,12 @@ mod tests {
         s.header_defaults.stabilize_device_profile = true;
         assert!(!plausible_user_agent("claude-cli/2.2.0 (external, cli)", &s));
         assert!(plausible_user_agent("claude-cli/2.1.330 (external, cli)", &s));
-        assert!(!newer_than_baseline("claude-cli/2.2.0 (external, cli)", &s));
+        assert!(!newer_than_floor("claude-cli/2.2.0 (external, cli)", &s));
         // Nothing newer is forwarded under a stabilized profile, so Go's rules apply:
         // baseline billing, and no Stainless requirement.
         let newer_patch = "claude-cli/2.1.330 (external, cli)";
-        assert!(!newer_than_baseline(newer_patch, &s));
-        assert_eq!(billing_version(newer_patch, true, &s), "2.1.321");
+        assert!(!newer_than_floor(newer_patch, &s));
+        assert_eq!(billing_version(newer_patch, true, &s), "2.1.351");
         let mut bare = HeaderMap::new();
         bare.insert("user-agent", newer_patch.parse().unwrap());
         assert!(accepted_user_agent(&bare, newer_patch, &s));
@@ -769,14 +783,23 @@ mod tests {
         assert_eq!(billing_version(newer, true, &s), "2.2.3");
         assert_eq!(
             billing_version(newer, false, &s),
-            "2.1.321",
+            "2.1.351",
             "cloaked keeps the baseline"
         );
+        // Releases between the 2.1.321 floor and the 2.1.351 baseline keep their own.
         assert_eq!(
             billing_version("claude-cli/2.1.321 (external, cli)", true, &s),
             "2.1.321"
         );
-        assert_eq!(billing_version("OpenAI/Python 1.0", true, &s), "2.1.321");
+        assert_eq!(
+            billing_version("claude-cli/2.1.340 (external, cli)", true, &s),
+            "2.1.340"
+        );
+        assert_eq!(
+            billing_version("claude-cli/2.1.320 (external, cli)", true, &s),
+            "2.1.351"
+        );
+        assert_eq!(billing_version("OpenAI/Python 1.0", true, &s), "2.1.351");
     }
 
     /// Go `resolveClaudeDeviceProfileHome` against the same scenarios, recorded by

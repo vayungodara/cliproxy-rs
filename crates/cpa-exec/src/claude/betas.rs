@@ -1,9 +1,8 @@
 //! Anthropic-Beta assembly for the Claude Code profile (claude_executor_request.go).
 //! The list is per request: model capability, body features and caller requests
-//! decide which managed betas appear, in the wire order Go measured on Claude Code
-//! 2.1.280. Re-checked against the 2.1.321 binary (2026-11-09): same set; 2.1.321
-//! itself appends thinking-token-count after the base list, but Go v8.0.35 and its
-//! goldens keep the 2.1.280 position, and so does this list.
+//! decide which managed betas appear, in the wire order of Go v8.1.31's Claude Code
+//! 2.1.351 baseline (b4e7dbd2, 704d76b3, 53e6d28d; a listed v8.1 addition over the
+//! v8.0.35 target).
 
 use cpa_core::gostr::GoStr;
 use std::collections::HashSet;
@@ -26,6 +25,7 @@ const MID_CONV_CLEAR_AT: &str = "mid-conversation-system-clear-at-2026-08-21";
 const DANGEROUS_TOOL_USE: &str = "dangerous-tool-use-2026-09-03";
 pub(crate) const ADVISOR_TOOL: &str = "advisor-tool-2026-03-01";
 const ADVANCED_TOOL_USE: &str = "advanced-tool-use-2025-11-20";
+const TOOL_PROVENANCE: &str = "tool-provenance-2026-10-26";
 pub(crate) const EFFORT: &str = "effort-2025-11-24";
 pub(crate) const SERVER_SIDE_FALLBACK: &str = "server-side-fallback-2026-06-01";
 const FALLBACK_CREDIT: &str = "fallback-credit-2026-06-01";
@@ -38,21 +38,26 @@ const PROMPT_CACHING_EVICT: &str = "prompt-caching-evict-2026-05-12";
 const CACHE_DIAGNOSIS: &str = "cache-diagnosis-2026-04-07";
 const REDACT_THINKING: &str = "redact-thinking-2026-02-12";
 const AFK_MODE: &str = "afk-mode-2026-01-31";
+const THINKING_TOKEN_COUNT: &str = "thinking-token-count-2026-05-13";
+const MESSAGE_THREADS: &str = "message-threads-2026-08-12";
+const INTERLEAVED_THINKING: &str = "interleaved-thinking-2025-05-14";
+const CONTEXT_MANAGEMENT: &str = "context-management-2025-06-27";
+const PROMPT_CACHING_SCOPE: &str = "prompt-caching-scope-2026-01-05";
 
-/// Sent on every "cli" entrypoint Messages request, after claude-code-20250219.
-const CONSTANT: [&str; 5] = [
-    "interleaved-thinking-2025-05-14",
+/// Sent on every Messages request, after claude-code-20250219 (redact-thinking only
+/// on the `cli` entrypoint).
+const CONSTANT: [&str; 4] = [
+    INTERLEAVED_THINKING,
     REDACT_THINKING,
-    "thinking-token-count-2026-05-13",
-    "context-management-2025-06-27",
-    "prompt-caching-scope-2026-01-05",
+    CONTEXT_MANAGEMENT,
+    PROMPT_CACHING_SCOPE,
 ];
 const TRAILING: [&str; 3] = [SERVER_SIDE_FALLBACK, FALLBACK_CREDIT, STRUCTURED_OUTPUTS];
 
 /// Every beta the proxy assembles or gates. Other caller betas are newer-client
 /// features and pass through (#5738).
 pub(crate) fn managed(beta: &str) -> bool {
-    const MANAGED: [&str; 26] = [
+    const MANAGED: [&str; 29] = [
         TOKEN_COUNTING,
         FAST_MODE,
         OAUTH,
@@ -67,6 +72,7 @@ pub(crate) fn managed(beta: &str) -> bool {
         DANGEROUS_TOOL_USE,
         ADVISOR_TOOL,
         ADVANCED_TOOL_USE,
+        TOOL_PROVENANCE,
         EFFORT,
         SERVER_SIDE_FALLBACK,
         FALLBACK_CREDIT,
@@ -79,6 +85,8 @@ pub(crate) fn managed(beta: &str) -> bool {
         CACHE_DIAGNOSIS,
         REDACT_THINKING,
         AFK_MODE,
+        THINKING_TOKEN_COUNT,
+        MESSAGE_THREADS,
     ];
     let beta = beta.trim();
     MANAGED.contains(&beta) || CONSTANT.contains(&beta) || TRAILING.contains(&beta)
@@ -109,14 +117,34 @@ fn sonnet5(m: &str) -> bool {
     let m = canonical_model(m);
     !sonnet55(&m) && (m == "claude-sonnet-5" || m.starts_with("claude-sonnet-5-") || m.starts_with("claude-sonnet-5["))
 }
+/// `isClaudeHaiku55Model`.
+fn haiku55(m: &str) -> bool {
+    let m = canonical_model(m);
+    ["claude-haiku-5-5", "claude-haiku-5.5"]
+        .iter()
+        .any(|p| m == *p || m.starts_with(&format!("{p}-")) || m.starts_with(&format!("{p}[")))
+}
+/// `isClaudeFable52Model`.
+fn fable52(m: &str) -> bool {
+    let m = canonical_model(m);
+    ["claude-fable-5-2", "claude-fable-5.2"]
+        .iter()
+        .any(|p| m == *p || m.starts_with(&format!("{p}-")) || m.starts_with(&format!("{p}[")))
+}
+/// `claudeModelUsesProgressDisplay`: Claude Code 2.1.321 added Fable 5.2 and Haiku 5.5.
 pub(crate) fn progress_display(m: &str) -> bool {
-    is_opus55(m) || is_fable51(m) || sonnet5(m) || sonnet55(m)
+    is_opus55(m) || is_fable51(m) || fable52(m) || sonnet5(m) || sonnet55(m) || haiku55(m)
 }
 fn per_turn_effort(m: &str) -> bool {
-    is_opus55(m) || canonical_model(m).starts_with("claude-fable-5-1")
+    is_opus55(m) || canonical_model(m).starts_with("claude-fable-5-1") || fable52(m) || sonnet55(m) || haiku55(m)
 }
 fn per_turn_timing_model(m: &str) -> bool {
-    per_turn_effort(m) || canonical_model(m).starts_with("claude-mythos-5-1")
+    let c = canonical_model(m);
+    !haiku55(&c)
+        && (per_turn_effort(&c)
+            || c.starts_with("claude-mythos-5-1")
+            || c.starts_with("claude-mythos-5-2")
+            || c.starts_with("claude-mythos-5.2"))
 }
 
 fn include_per_turn_control(body: &str, r: &Requested) -> bool {
@@ -158,7 +186,9 @@ pub(crate) fn supports_effort(body: &str) -> bool {
     if signals::probe_or_helper(body) {
         return false;
     }
-    if model(body).trim().go_lower().contains("haiku") {
+    // Haiku 5.5 is the first Haiku that Claude Code 2.1.321 sends effort for.
+    let m = model(body).trim().go_lower();
+    if m.contains("haiku") && !haiku55(&m) {
         return false;
     }
     rawjson::string(body, "thinking.type").trim().go_lower() != "disabled"
@@ -197,27 +227,41 @@ pub(crate) fn uses_fast_mode(body: &str, r: &Requested) -> bool {
     r.contains(FAST_MODE) || (speed.kind() == gjson::Kind::String && speed.str().trim().go_eq_fold("fast"))
 }
 
-/// `claudeCodeCLIBetas`.
-pub(crate) fn cli(body: &str, r: &Requested, oauth: bool) -> String {
-    let mut b: Vec<&str> = vec![CLAUDE_CODE];
+/// `claudeCodeCLIBetasForEntrypoint`, 30 slots in Claude Code 2.1.351's wire order.
+/// `entrypoint` is `cli` except for confirmed passthrough, whose own entrypoint decides
+/// redact-thinking (omitted for `sdk-cli`).
+pub(crate) fn cli(body: &str, r: &Requested, oauth: bool, entrypoint: &str) -> String {
+    let probe = signals::probe_or_helper(body);
+    let quota_probe = signals::quota_probe(body);
+    let m = model(body);
+    let claude_code_after_scope = haiku55(&m);
+    let mut b: Vec<&str> = Vec::with_capacity(24);
+    if !quota_probe && !claude_code_after_scope {
+        b.push(CLAUDE_CODE);
+    }
     if oauth {
         b.push(OAUTH);
     }
     if r.contains(CONTEXT_1M) {
         b.push(CONTEXT_1M);
     }
-    let redact = !display_set(body);
+    let redact = !display_set(body) && !entrypoint.trim().go_eq_fold("sdk-cli");
     b.extend(CONSTANT.iter().filter(|x| **x != REDACT_THINKING || redact));
+    if !quota_probe && claude_code_after_scope {
+        b.push(CLAUDE_CODE);
+    }
     let legacy = legacy_system_reminder(body);
     if !legacy {
-        b.push(MID_CONV_SYSTEM);
+        if r.contains(MID_CONV_SYSTEM) {
+            b.push(MID_CONV_SYSTEM);
+        }
         if include_per_turn_control(body, r) {
             b.push(PER_TURN_CONTROL);
         }
         if include_per_turn_timing(body, r) {
             b.push(PER_TURN_TIMING);
         }
-        if !sonnet5(&model(body)) {
+        if !sonnet5(&m) {
             b.push(MID_CONV_TOOL_CHANGES);
         }
         if include_inline_tools(body, r) {
@@ -234,19 +278,24 @@ pub(crate) fn cli(body: &str, r: &Requested, oauth: bool) -> String {
     if r.contains(ADVISOR_TOOL) || has_advisor_tool(body) {
         b.push(ADVISOR_TOOL);
     }
+    if !probe || r.contains(TOOL_PROVENANCE) {
+        b.push(TOOL_PROVENANCE);
+    }
+    if !quota_probe || r.contains(THINKING_TOKEN_COUNT) {
+        b.push(THINKING_TOKEN_COUNT);
+    }
     if r.contains(ADVANCED_TOOL_USE) || advanced_tool_use(body) {
         b.push(ADVANCED_TOOL_USE);
     }
     if !legacy && include_clear_at(body, r) {
         b.push(MID_CONV_CLEAR_AT);
     }
-    if r.contains(DANGEROUS_TOOL_USE) || rawjson::get(body, "safeguards").exists() {
-        b.push(DANGEROUS_TOOL_USE);
-    }
     if supports_effort(body) {
         b.push(EFFORT);
     }
-    let probe = signals::probe_or_helper(body);
+    if r.contains(DANGEROUS_TOOL_USE) || rawjson::get(body, "safeguards").exists() {
+        b.push(DANGEROUS_TOOL_USE);
+    }
     let fallbacks = rawjson::get(body, "fallbacks").exists();
     if !probe && (r.contains(SERVER_SIDE_FALLBACK) || fallbacks) {
         b.push(SERVER_SIDE_FALLBACK);
@@ -260,7 +309,7 @@ pub(crate) fn cli(body: &str, r: &Requested, oauth: bool) -> String {
     let thinking = rawjson::string(body, "thinking.type");
     if r.contains(THINKING_BINDING)
         || rawjson::get(body, "thinking.block_binding").exists()
-        || (progress_display(&model(body)) && thinking == "adaptive")
+        || (!probe && progress_display(&m) && thinking != "disabled")
     {
         b.push(THINKING_BINDING);
     }
@@ -288,6 +337,9 @@ pub(crate) fn cli(body: &str, r: &Requested, oauth: bool) -> String {
     }
     if rawjson::get(body, "diagnostics").kind() == gjson::Kind::Object {
         b.push(CACHE_DIAGNOSIS);
+    }
+    if r.contains(MESSAGE_THREADS) || rawjson::get(body, "thread").kind() == gjson::Kind::Object {
+        b.push(MESSAGE_THREADS);
     }
     b.join(",")
 }
@@ -342,6 +394,80 @@ pub(crate) fn with_oauth_credential(betas: &str, extended_ttl: bool) -> String {
     parts.join(",")
 }
 
+/// `claudePassthroughFirstPartyBetas`: first-party betas genuine Claude Code drops when
+/// `ANTHROPIC_BASE_URL` is not api.anthropic.com. A confirmed passthrough sent there gets
+/// those of its measured baseline back (704d76b3).
+const PASSTHROUGH_FIRST_PARTY: [&str; 5] = [
+    PROMPT_CACHING_SCOPE,
+    TOOL_PROVENANCE,
+    MID_CONV_CLEAR_AT,
+    THINKING_BINDING,
+    CACHE_DIAGNOSIS,
+];
+
+/// `claudeFirstPartyBetaCanonicalOrder`: the relative wire order of every known beta.
+const CANONICAL_ORDER: [&str; 31] = [
+    CLAUDE_CODE,
+    OAUTH,
+    CONTEXT_1M,
+    INTERLEAVED_THINKING,
+    REDACT_THINKING,
+    CONTEXT_MANAGEMENT,
+    PROMPT_CACHING_SCOPE,
+    MID_CONV_SYSTEM,
+    PER_TURN_CONTROL,
+    PER_TURN_TIMING,
+    MID_CONV_TOOL_CHANGES,
+    INLINE_TOOLS,
+    ADVISOR_TOOL,
+    TOOL_PROVENANCE,
+    THINKING_TOKEN_COUNT,
+    ADVANCED_TOOL_USE,
+    MID_CONV_CLEAR_AT,
+    EFFORT,
+    DANGEROUS_TOOL_USE,
+    SERVER_SIDE_FALLBACK,
+    FALLBACK_CREDIT,
+    STRUCTURED_OUTPUTS,
+    THINKING_BINDING,
+    THINKING_DISPLAY_UPDATES,
+    THINKING_RESUMPTION,
+    FAST_MODE,
+    AFK_MODE,
+    EXTENDED_CACHE_TTL,
+    PROMPT_CACHING_EVICT,
+    CACHE_DIAGNOSIS,
+    MESSAGE_THREADS,
+];
+
+/// `mergeClaudePassthroughFirstPartyBetas`: the caller's betas kept in their order,
+/// with each missing first-party beta of `baseline` (and extended-cache-ttl when
+/// `extended_ttl`) inserted after the nearest earlier known beta the caller sent, else
+/// before the nearest later one, else at the end.
+pub(crate) fn merge_passthrough_first_party(incoming: &str, baseline: &str, extended_ttl: bool) -> String {
+    let mut parts = dedup(incoming, "");
+    let baseline: Vec<&str> = baseline.split(',').map(str::trim).filter(|b| !b.is_empty()).collect();
+    for (i, beta) in baseline.iter().enumerate() {
+        let allowed = PASSTHROUGH_FIRST_PARTY.contains(beta) || (extended_ttl && *beta == EXTENDED_CACHE_TTL);
+        if !allowed || parts.iter().any(|p| p == beta) {
+            continue;
+        }
+        let (order, anchor): (&[&str], usize) = match CANONICAL_ORDER.iter().position(|k| k == beta) {
+            Some(at) => (&CANONICAL_ORDER, at),
+            None => (&baseline, i),
+        };
+        let find = |target: &str| parts.iter().position(|p| p == target);
+        let at = order[..anchor]
+            .iter()
+            .rev()
+            .find_map(|k| find(k).map(|pos| pos + 1))
+            .or_else(|| order[anchor + 1..].iter().find_map(|k| find(k)))
+            .unwrap_or(parts.len());
+        parts.insert(at, (*beta).to_owned());
+    }
+    parts.join(",")
+}
+
 /// `withoutClaudeBeta`.
 pub(crate) fn without(betas: &str, remove: &str) -> String {
     betas
@@ -391,12 +517,104 @@ pub(crate) fn with_advisor(betas: &str) -> String {
 mod tests {
     use super::*;
 
+    /// Go claude_executor_cli_2321_test.go at v8.1.31: native Claude Code 2.1.321
+    /// captures for an interactive cli main-thread turn, with tool-provenance in its
+    /// 2.1.351 slot (OAuth, auto-mode session, hence afk-mode).
+    const MAIN_2321: &str = "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,\
+context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,\
+mid-conversation-tool-changes-2026-07-01,inline-tools-2026-09-15,advisor-tool-2026-03-01,\
+tool-provenance-2026-10-26,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,\
+effort-2025-11-24,dangerous-tool-use-2026-09-03,thinking-binding-controls-2026-08-01,\
+thinking-display-updates-2026-08-18,afk-mode-2026-01-31,extended-cache-ttl-2025-04-11,\
+cache-diagnosis-2026-04-07,message-threads-2026-08-12";
+
+    fn main_2321_body(model: &str, display: &str) -> String {
+        format!(
+            r#"{{"model":"{model}","max_tokens":128000,"messages":[{{"role":"user","content":[{{"type":"text","text":"say ok"}}]}},{{"role":"system","content":[{{"type":"text","text":"tools changed"}},{{"type":"tool_addition","tool":{{"type":"tool_definition","definition":{{"name":"mcp__docs__guide","input_schema":{{"type":"object"}}}}}}}}]}}],"system":[{{"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude."}},{{"type":"text","text":"prompt","cache_control":{{"type":"ephemeral","ttl":"1h","scope":"global"}}}}],"tools":[{{"name":"Read","input_schema":{{"type":"object"}}}},{{"name":"DeferredToolPlaceholder","input_schema":{{"type":"object"}},"defer_loading":true}},{{"type":"advisor_20260301","name":"advisor","model":"claude-opus-5-5","defer_loading":true}}],"thinking":{{"type":"adaptive","display":"{display}"}},"context_management":{{"edits":[{{"type":"clear_thinking_20251015","keep":"all"}}]}},"safeguards":{{"type":"dangerous_tool_use"}},"output_config":{{"effort":"medium"}},"thread":{{"type":"create"}},"diagnostics":{{"previous_message_id":null}},"metadata":{{"user_id":"user"}},"stream":true}}"#
+        )
+    }
+
+    #[test]
+    fn cli_matches_claude_code_2321_captures() {
+        let haiku55 = MAIN_2321.replacen(
+            "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,",
+            "oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,claude-code-20250219,",
+            1,
+        );
+        let sdk_cli = without(MAIN_2321, THINKING_DISPLAY_UPDATES);
+        let cases = [
+            (main_2321_body("claude-fable-5-2", "updates"), MAIN_2321.to_owned()),
+            (main_2321_body("claude-fable-5-1", "updates"), MAIN_2321.to_owned()),
+            (main_2321_body("claude-opus-5-5", "updates"), MAIN_2321.to_owned()),
+            (main_2321_body("claude-sonnet-5-5", "updates"), MAIN_2321.to_owned()),
+            (main_2321_body("claude-haiku-5-5", "updates"), haiku55),
+            (main_2321_body("claude-fable-5-2", "omitted"), sdk_cli),
+            (
+                r#"{"model":"claude-haiku-4-5-20251001","max_tokens":1,"messages":[{"role":"user","content":"quota"}],"metadata":{"user_id":"user"}}"#.to_owned(),
+                "oauth-2025-04-20,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,context-management-2025-06-27,prompt-caching-scope-2026-01-05".to_owned(),
+            ),
+        ];
+        for (body, native) in cases {
+            assert_eq!(cli(&body, &requested(&native, &[]), true, "cli"), native, "{body}");
+            // Without caller betas the list is the same minus afk-mode, which only
+            // auto-mode sessions send.
+            assert_eq!(
+                cli(&body, &Requested::new(), true, "cli"),
+                without(&native, AFK_MODE),
+                "{body}"
+            );
+        }
+        // The sdk-cli entrypoint omits redact-thinking.
+        let plain = r#"{"model":"claude-opus-5-5","thinking":{"type":"disabled"}}"#;
+        assert!(cli(plain, &Requested::new(), false, "cli").contains(REDACT_THINKING));
+        assert!(!cli(plain, &Requested::new(), false, "sdk-cli").contains(REDACT_THINKING));
+    }
+
+    #[test]
+    fn per_turn_timing_follows_the_2321_catalog() {
+        for (model, want) in [
+            ("claude-fable-5-2", true),
+            ("claude-fable-5-2[1m]", true),
+            ("claude-fable-5-1", true),
+            ("claude-opus-5-5", true),
+            ("claude-sonnet-5-5", true),
+            ("claude-mythos-5-2", true),
+            ("claude-haiku-5-5", false),
+            ("claude-fable-5", false),
+        ] {
+            let body = format!(r#"{{"model":"{model}","output_config":{{"timing":{{"type":"enabled"}}}}}}"#);
+            assert_eq!(include_per_turn_timing(&body, &Requested::new()), want, "{model}");
+        }
+    }
+
+    /// Go TestMergeClaudePassthroughFirstPartyBetas* shapes: missing first-party betas
+    /// land at their canonical slot among the caller's, unknown caller betas stay put.
+    #[test]
+    fn passthrough_merge_places_first_party_betas_in_wire_order() {
+        let baseline = "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,tool-provenance-2026-10-26,thinking-token-count-2026-05-13,effort-2025-11-24,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07";
+        assert_eq!(
+            merge_passthrough_first_party(
+                "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,thinking-token-count-2026-05-13,effort-2025-11-24,future-beta-2027-01-01",
+                baseline,
+                true
+            ),
+            "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,tool-provenance-2026-10-26,thinking-token-count-2026-05-13,effort-2025-11-24,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07,future-beta-2027-01-01"
+        );
+        // Without the TTL allowance, extended-cache-ttl is not restored. Betas the caller
+        // already sent are not moved, and each insert anchors on the nearest earlier
+        // canonical beta present: cache-diagnosis follows effort.
+        assert_eq!(
+            merge_passthrough_first_party("effort-2025-11-24,claude-code-20250219", baseline, false),
+            "effort-2025-11-24,cache-diagnosis-2026-04-07,claude-code-20250219,prompt-caching-scope-2026-01-05,tool-provenance-2026-10-26"
+        );
+    }
+
     #[test]
     fn harness_profiles_match_go_captures() {
         let body = r#"{"model":"claude-sonnet-4-6","diagnostics":{"previous_message_id":null}}"#;
         assert_eq!(
-            cli(body, &Requested::new(), true),
-            "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,effort-2025-11-24,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07"
+            cli(body, &Requested::new(), true, "cli"),
+            "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,context-management-2025-06-27,prompt-caching-scope-2026-01-05,tool-provenance-2026-10-26,thinking-token-count-2026-05-13,effort-2025-11-24,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07"
         );
         assert_eq!(
             count_tokens(true),
