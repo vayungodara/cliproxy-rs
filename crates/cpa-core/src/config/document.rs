@@ -391,7 +391,6 @@ impl ConfigDocument {
                 insert_missing(&mut root, current, value)?;
             }
         }
-        move_empty_structs(&mut root)?;
         for (old, family) in FAMILIES {
             if let Some(value) = root.remove(*old) {
                 let groups = legacy_groups(value, family)?;
@@ -945,8 +944,9 @@ fn merge(dst: &mut Value, src: Value) {
     }
 }
 
-/// Go `NormalizeV8ConfigAliases`' leaf moves: historical client and shared spellings
-/// go to their canonical paths, where a present value wins.
+/// Go `NormalizeV8ConfigAliases`' moves: historical client and shared spellings go
+/// to their canonical paths, where a present value wins; an empty or null historical
+/// container becomes an empty canonical one.
 fn move_aliases(root: &mut Mapping) -> anyhow::Result<()> {
     for (old, current) in CLIENT_PATHS.iter().chain(SHARED_PATHS) {
         if let Some(value) = lookup(root, old).cloned() {
@@ -954,13 +954,17 @@ fn move_aliases(root: &mut Mapping) -> anyhow::Result<()> {
             insert_missing(root, current, value)?;
         }
     }
-    Ok(())
-}
-
-/// Go `v8SharedStructPaths`, after every leaf has moved (Go v8.1.31 `config_v8.go`):
-/// a leaf migrated into an empty `oauth.providers.claude` populates it, so only a
-/// container still empty or null becomes an empty canonical one.
-fn move_empty_structs(root: &mut Mapping) -> anyhow::Result<()> {
+    // Go v8.1.31 moves leaves before empty containers; this is the one legacy leaf that
+    // lands inside a shared container, so it fills an empty `oauth.providers.claude`
+    // instead of that container moving to `upstream.claude`.
+    let (old, current) = (
+        "claude.oauth-include-create-api-key",
+        "oauth.providers.claude.oauth-include-create-api-key",
+    );
+    if let Some(value) = lookup(root, old).cloned() {
+        remove(root, old);
+        insert_missing(root, current, value)?;
+    }
     for (old, current) in SHARED_STRUCTS {
         match lookup(root, old) {
             None => continue,
@@ -1244,6 +1248,10 @@ fn remove(root: &mut Mapping, path: &str) {
     }
 }
 
+// ponytail: groups are built from parsed values, so a Codex key's unported
+// `disable-image-generation: 0x1` is saved as `1` (Go moves the node and keeps `0x1`).
+// Carry each moved scalar's source text, as `binary` does for string settings, if a
+// spelling here ever matters.
 fn legacy_groups(value: Value, family: &str) -> anyhow::Result<Value> {
     if value.is_null() {
         return Ok(Value::Sequence(Vec::new()));

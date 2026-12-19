@@ -203,15 +203,8 @@ fn decode(item: &serde_yaml_ng::Mapping) -> Key {
         excluded: strings(get("excluded-models")),
         disable_cooling: boolean(get("disable-cooling")),
         request_retry: int(get("request-retry")),
-        // After group resolution: yaml.v3 decodes a null rule into a zero one, which Go
-        // drops, so a key's `[null]` still replaces the group's rules with none.
-        rules: get("request-scoped-errors")
-            .and_then(Value::as_sequence)
-            .into_iter()
-            .flatten()
-            .filter(|r| !r.is_null())
-            .cloned()
-            .collect(),
+        // After group resolution, so a key's `[null]` replaces the group's rules with none.
+        rules: rules(get("request-scoped-errors")),
         models: get("models")
             .and_then(Value::as_sequence)
             .into_iter()
@@ -281,6 +274,13 @@ fn sanitized(cfg: &Config, family: &str) -> Vec<Key> {
                     .and_then(Json::as_str)
                     .is_some_and(|v| !v.trim().is_empty())
             });
+            // yaml.v3 decodes a null `max-context-length` (4cadbf1e) as unset, where the
+            // registry's row decoder would skip the whole model.
+            for m in k.raw_models.iter_mut().filter_map(Json::as_object_mut) {
+                if m.get("max-context-length").is_some_and(Json::is_null) {
+                    m.remove("max-context-length");
+                }
+            }
             seen.insert(format!("{}|{}", k.api_key, k.base_url))
         }
         "codex" | "xai" => {
@@ -415,6 +415,17 @@ fn sanitize_rules(rules: &[Value]) -> Vec<Value> {
             out.insert("action".into(), action.into());
             Some(Value::Mapping(out))
         })
+        .collect()
+}
+
+/// A `request-scoped-errors` list without its null items: yaml.v3 decodes a null rule
+/// into a zero one, which Go drops.
+fn rules(v: Option<&Value>) -> Vec<Value> {
+    v.and_then(Value::as_sequence)
+        .into_iter()
+        .flatten()
+        .filter(|r| !r.is_null())
+        .cloned()
         .collect()
 }
 
@@ -794,11 +805,7 @@ fn openai_compat(cfg: &Config, ids: &mut Ids) -> Vec<Credential> {
             headers: headers(g.get("headers")),
             disable_cooling: boolean(g.get("disable-cooling")),
             request_retry: int(g.get("request-retry")),
-            rules: g
-                .get("request-scoped-errors")
-                .and_then(Value::as_sequence)
-                .cloned()
-                .unwrap_or_default(),
+            rules: rules(g.get("request-scoped-errors")),
             ..Key::default()
         };
         let models: Vec<(String, String)> = g
@@ -1851,14 +1858,15 @@ mod tests {
 
     /// Go v8.1 30a7c3bd and 4cadbf1e: a Vertex group's `request-scoped-errors` reach
     /// each key's credential sanitized (a key's own list replaces the group's), and a
-    /// model's `max-context-length` sets its advertised context window.
+    /// model's `max-context-length` sets its advertised context window; null is unset.
     #[test]
     fn vertex_keys_carry_request_scoped_errors_and_context_length() {
         let cfg = Config::parse(
             "api-keys:\n  vertex:\n    - base-url: https://vertex.invalid\n      request-scoped-errors:\n        \
              - {status: 429, match: [' quota ', ''], action: ' STOP-and-Cooldown '}\n        \
              - {status: 0, match: [x], action: stop}\n        - {status: 400, match: [' '], action: stop}\n      \
-             models:\n        - {name: gemini-3-pro, alias: g3, max-context-length: 1048576}\n        - {name: gemini-3-flash}\n      \
+             models:\n        - {name: gemini-3-pro, alias: g3, max-context-length: 1048576}\n        - {name: gemini-3-flash}\n        \
+             - {name: gemini-3-lite, max-context-length: null}\n      \
              keys:\n        - api-key: vk-group\n        - api-key: vk-own\n          \
              request-scoped-errors: [{status: 400, match-regexr: ['^bad'], action: continue}]\n",
         )
@@ -1887,6 +1895,7 @@ mod tests {
             .collect();
         assert_eq!(windows["g3"], 1_048_576);
         assert_eq!(windows["gemini-3-flash"], 0);
+        assert_eq!(windows.get("gemini-3-lite"), Some(&0), "{windows:?}");
     }
 
     /// Go v8.0.35 `buildVertexCompatConfigModels` after the config load's sanitizer

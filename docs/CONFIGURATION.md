@@ -261,6 +261,8 @@ The others are accepted but do nothing yet. Each one a config sets is named in a
 
 Two `gemini`, `interactions` or `vertex` keys that differ only in `connection-pool` count as one key here, as in Go v8.0.35; Go v8.1 keeps both.
 
+When a save moves an older-layout `codex-api-key` list into `api-keys.codex`, a `disable-image-generation` number written in another notation, such as `0x1`, is saved as `1`.
+
 ## Environment
 
 - `MANAGEMENT_PASSWORD`: the management key, instead of `management.secret-key`.

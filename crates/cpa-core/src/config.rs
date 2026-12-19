@@ -2222,6 +2222,12 @@ api-keys:
             let doc = ConfigDocument::parse(&text).unwrap_or_else(|e| panic!("{empty}: {e:#}"));
             assert_eq!(doc.value(), &want, "{empty}: {}", doc.yaml().unwrap());
         }
+        // Every other empty container still moves first, as on master: the historical
+        // `oauth.providers.xai: {}` becomes `upstream.xai`, which the flat `xai: false`
+        // then leaves alone.
+        let doc = ConfigDocument::parse("xai: false\noauth: {providers: {xai: {}}}\n").unwrap();
+        let want: Value = serde_yaml_ng::from_str("upstream: {xai: {}}\nconfig-version: 8\n").unwrap();
+        assert_eq!(doc.value(), &want, "{}", doc.yaml().unwrap());
     }
 
     /// Go v8.1.31 `buildV8Paths`: the new flat legacy keys move to their v8 paths, and a
