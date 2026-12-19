@@ -624,3 +624,61 @@ async fn vertex_openapi_refused_url_cools_the_model_without_retry_rounds() {
         "no exchange for a cooled model"
     );
 }
+
+/// Go v8.1 30a7c3bd: a Vertex key's `request-scoped-errors` classify its upstream errors.
+/// A 400 matching the key's `continue` rule moves the request to the next key; without
+/// the rule the 400 is a request fault and reaches the client.
+#[tokio::test]
+async fn vertex_request_scoped_errors_continue_to_the_next_key() {
+    async fn by_key(State(seen): State<Arc<Seen>>, req: Request) -> Response {
+        let key = req
+            .headers()
+            .get("x-goog-api-key")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        seen.lock()
+            .unwrap()
+            .push((req.uri().path().to_owned(), key.clone(), None, String::new(), None));
+        if key.as_deref() == Some("vk-first") {
+            let body =
+                r#"{"error":{"code":400,"message":"regional capacity_hint exhausted","status":"FAILED_PRECONDITION"}}"#;
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                [("content-type", "application/json")],
+                body,
+            )
+                .into_response();
+        }
+        ([("content-type", "application/json")], ANSWER).into_response()
+    }
+    for (rule, want_status, want_keys) in [
+        (
+            "\n          request-scoped-errors: [{status: 400, match: [' capacity_hint '], action: ' Continue '}]",
+            200,
+            &["vk-first", "vk-second"][..],
+        ),
+        ("", 400, &["vk-first"][..]),
+    ] {
+        let seen = Arc::new(Seen::default());
+        let up = serve(axum::Router::new().fallback(by_key).with_state(seen.clone())).await;
+        let config = Config::parse(&format!(
+            "{}access:\n  api-keys: [client-key]\napi-keys:\n  vertex:\n    - base-url: {up}/api\n      models:\n        - name: gemini-2.5-flash\n      keys:\n        - api-key: vk-first\n          priority: 10{rule}\n        - api-key: vk-second\n",
+            auth_dir_line()
+        ))
+        .unwrap();
+        let credentials = cpa_core::config::credentials::from_config(&config);
+        let executors = Executors {
+            claude: ClaudeExecutor::new("http://127.0.0.1:1").unwrap(),
+            codex: Default::default(),
+            devices: Default::default(),
+            openai: Default::default(),
+            google: Default::default(),
+        };
+        let rt = Arc::new(cpa_server::testing::runtime(config, credentials, executors));
+        let url = serve(router(rt)).await;
+        let (status, _, text) = post(&url, "/v1beta/models/gemini-2.5-flash:generateContent", HI).await;
+        assert_eq!(status, want_status, "rule {rule:?}: {text}");
+        let keys: Vec<String> = seen.lock().unwrap().iter().filter_map(|s| s.1.clone()).collect();
+        assert_eq!(keys, want_keys, "rule {rule:?}");
+    }
+}

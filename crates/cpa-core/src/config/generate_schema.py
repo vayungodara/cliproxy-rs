@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
-"""Generate YAML field shapes from the pinned Go reference, not example defaults.
+"""Generate YAML field shapes from Go, not example defaults.
 
-Run: python3 generate_schema.py /path/to/CLIProxyAPI
+Run: python3 generate_schema.py /path/to/CLIProxyAPI   (checked out at v8.1.31)
+
+The behavioural target stays v8.0.35 (ae3ee3be). The shapes come from v8.1.31
+(4bcc50d0), whose config is a superset of v8.0.35's, so a v8.1 config loads. Keys
+whose v8.1 behaviour is not ported are listed in unsupported.rs and warned at load.
 The checked-in artifact makes normal Rust builds independent of Go and Python.
 """
 import copy
@@ -13,7 +17,7 @@ import sys
 
 reference = Path(sys.argv[1])
 revision = subprocess.check_output(["git", "-C", str(reference), "rev-parse", "HEAD"], text=True).strip()
-assert revision.startswith("ae3ee3be"), "Use the pinned parity reference"
+assert revision.startswith("4bcc50d0"), "Use CLIProxyAPI v8.1.31 (4bcc50d0)"
 structs = {}
 aliases = {}
 for directory, prefix in [("internal/config", ""), ("internal/registry", "registry."), ("internal/pluginstore", "sdkpluginstore.")]:
@@ -44,7 +48,9 @@ def shape(type_name):
         return {"fields": {key: shape(value) for key, value in structs[type_name].items()}}
     primitives = {"bool": "bool", "int": "int", "int64": "int", "uint16": "port", "string": "string",
                   "time.Duration": "duration", "any": "opaque", "yaml.Node": "opaque",
-                  "DisableImageGenerationMode": "image-mode"}
+                  "float64": "float", "DisableImageGenerationMode": "image-mode",
+                  # A one-entry {from: to} or a {pattern, replacement} mapping of strings.
+                  "PayloadReplacement": {"map": "string"}}
     assert type_name in primitives, f"Unresolved Go type: {type_name}"
     return primitives[type_name]
 
@@ -77,13 +83,18 @@ def put(path, value):
     fields[parts[-1]] = merge(fields[parts[-1]], value) if parts[-1] in fields else value
 
 source = (reference / "internal/config/config_v8.go").read_text()
-prefixes = source.split("prefixes := []configPath{", 1)[1].split("var out", 1)[0]
+prefixes = source.split("prefixes := []configPath{", 1)[1].split("for _, path := range CredentialConfigPaths", 1)[0]
+prefixes += source.split("return []CredentialConfigPath{", 1)[1].split("func buildV8Paths", 1)[0]
 for old, current in re.findall(r'\{"([^"]+)", "([^"]+)"\}', prefixes):
     put(current, take(old))
 # Client aliases are removed, not part of the canonical writable schema.
 schema["fields"]["oauth"]["fields"]["providers"]["fields"]["codex"]["fields"].pop("optimize-multi-agent-v2", None)
-families = source.split("var v8KeyFamilies = []configPath{", 1)[1].split("func buildV8Paths", 1)[0]
-shared = ["priority", "prefix", "proxy-url", "headers", "models", "excluded-models", "disable-cooling", "request-retry", "request-scoped-errors"]
+families = source.split("var v8KeyFamilies = []configPath{", 1)[1].split("type CredentialKeyFamily", 1)[0]
+# Go `IsAllowedV8GroupField`.
+shared = ["priority", "prefix", "proxy-url", "headers", "models", "excluded-models", "disable-cooling", "request-retry",
+          "request-scoped-errors", "connection-pool"]
+extra_shared = {"vertex": ["stream-function-call-arguments"], "gemini": ["allow-vertex-signatures"],
+                "interactions": ["allow-vertex-signatures"], "codex": ["disable-image-generation"]}
 for old, family in re.findall(r'\{"([^"]+)", "([^"]+)"\}', families):
     key = take(old)["list"]
     if family == "openai-compatibility":
@@ -92,12 +103,21 @@ for old, family in re.findall(r'\{"([^"]+)", "([^"]+)"\}', families):
     else:
         fields = key["fields"]
         group = {"fields": {"name": "string", "base-url": fields.pop("base-url", "string")}}
-        for field in shared:
+        if family in ("xai", "meta"):
+            # Go's ExpandV8Groups refuses the shared struct field outside codex.
+            fields.pop("disable-image-generation", None)
+        elif family == "codex":
+            # No behaviour yet (unsupported.rs): kept as written, unchecked.
+            fields["disable-image-generation"] = "opaque"
+        for field in shared + extra_shared.get(family, []):
             if field in fields:
                 group["fields"][field] = copy.deepcopy(fields[field])
         group["fields"]["keys"] = {"list": key}
     put("api-keys." + family, {"list": group})
 schema["fields"]["config-version"] = "version"
+# Go reads and persists the server identity outside the structs (server_id.go). No
+# behaviour yet (unsupported.rs): kept as written, unchecked.
+put("server.server-id", "opaque")
 # cliproxy-rs additions (docs/DIFFERENCES-FROM-GO.md). Go starts with them and ignores
 # them; a config edit through its v8 Management API moves them into comments.
 put("access.allow-open-access", "bool")

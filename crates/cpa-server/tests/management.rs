@@ -945,6 +945,125 @@ async fn writes_normalize_only_what_they_touch() {
     server.abort();
 }
 
+/// Go v8.1.31 `ValidateV8Config`: a populated `oauth.providers.claude` (its
+/// `oauth-include-create-api-key`) is not the legacy Claude container, so an unrelated
+/// v8 write succeeds and keeps the explicit false. A null container still resets the
+/// key (`NormalizeV8ConfigAliases`).
+#[tokio::test]
+async fn claude_oauth_include_create_api_key_survives_unrelated_writes() {
+    let f = Fixture::new("claude-create-key");
+    let path = f.dir.join("config.yaml");
+    let text = f.file().replacen(
+        "oauth:\n",
+        "oauth:\n  providers:\n    claude:\n      oauth-include-create-api-key: false\n",
+        1,
+    ) + "upstream:\n  claude: {}\n";
+    std::fs::write(&path, &text).unwrap();
+    let (base, server) = f.server().await;
+    let client = wreq::Client::new();
+    let send = |method, at: &str, body: &str| {
+        client
+            .request(method, format!("{base}/v8/management{at}"))
+            .bearer_auth("fake-management-only")
+            .body(body.to_owned())
+            .send()
+    };
+    let r = send(
+        wreq::Method::PATCH,
+        "/config",
+        r#"{"observability":{"logs":{"debug":true}}}"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    let key = "/config/oauth/providers/claude/oauth-include-create-api-key";
+    assert_eq!(
+        send(wreq::Method::GET, key, "").await.unwrap().text().await.unwrap(),
+        "false"
+    );
+    let file: serde_yaml_ng::Value = serde_yaml_ng::from_str(&f.file()).unwrap();
+    assert_eq!(file["observability"]["logs"]["debug"], serde_yaml_ng::Value::Bool(true));
+    assert_eq!(
+        file["oauth"]["providers"]["claude"]["oauth-include-create-api-key"],
+        serde_yaml_ng::Value::Bool(false)
+    );
+    // Reading the historical container keeps the populated block where it is.
+    let r = send(wreq::Method::GET, "/config/oauth/providers/claude", "")
+        .await
+        .unwrap();
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["oauth-include-create-api-key"], json!(false), "{body}");
+    // A null historical container resets the key.
+    let r = send(
+        wreq::Method::PATCH,
+        "/config",
+        r#"{"oauth":{"providers":{"claude":null}}}"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    let file: serde_yaml_ng::Value = serde_yaml_ng::from_str(&f.file()).unwrap();
+    let kept = file["oauth"]["providers"]["claude"]["oauth-include-create-api-key"].as_bool();
+    assert_ne!(kept, Some(false), "{}", f.file());
+    server.abort();
+}
+
+/// `server.server-id` has no behaviour yet, so cliproxy-rs keeps it as written: a list
+/// loads, an unrelated v8 write keeps it, and a number round-trips as a number through
+/// a v8 PUT and a v0 `config.yaml` PUT (docs/DIFFERENCES-FROM-GO.md).
+#[tokio::test]
+async fn unported_server_id_keeps_its_value_through_writes() {
+    let f = Fixture::new("server-id-opaque");
+    let text = f.file().replacen("  port: 0", "  port: 0\n  server-id: [edge-west]", 1);
+    std::fs::write(f.dir.join("config.yaml"), &text).unwrap();
+    let (base, server) = f.server().await;
+    let yaml = |t: &str| serde_yaml_ng::from_str::<serde_yaml_ng::Value>(t).unwrap();
+    let id = || yaml(&f.file())["server"]["server-id"].clone();
+    let patch = r#"{"observability":{"logs":{"debug":true}}}"#;
+    let (status, body) = call(&base, wreq::Method::PATCH, "/v8/management/config", patch).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(id(), yaml("[edge-west]"), "{}", f.file());
+    let at = "/v8/management/config/server/server-id";
+    for _ in 0..2 {
+        let (status, body) = call(&base, wreq::Method::PUT, at, "123").await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(call(&base, wreq::Method::GET, at, "").await.1, "123");
+        assert_eq!(id(), yaml("123"), "{}", f.file());
+    }
+    let mut current = "123";
+    for spelling in ["[edge-west]", "123"] {
+        let upload = f
+            .file()
+            .replacen(&format!("server-id: {current}"), &format!("server-id: {spelling}"), 1);
+        assert!(upload.contains(&format!("server-id: {spelling}")), "{upload}");
+        let (status, body) = call(&base, wreq::Method::PUT, "/v0/management/config.yaml", &upload).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(id(), yaml(spelling), "{}", f.file());
+        current = spelling;
+    }
+    server.abort();
+}
+
+/// An unported value may hold a mapping key JSON cannot (`null`); the JSON view writes
+/// such a key as its YAML text, and the stored file keeps it as written.
+#[tokio::test]
+async fn unported_value_with_a_null_key_reads_as_json() {
+    let f = Fixture::new("server-id-null-key");
+    let text = f
+        .file()
+        .replacen("  port: 0", "  port: 0\n  server-id: {null: x, 1: y}", 1);
+    std::fs::write(f.dir.join("config.yaml"), &text).unwrap();
+    let (base, server) = f.server().await;
+    let (status, body) = call(&base, wreq::Method::GET, "/v8/management/config/server/server-id", "").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        json!({"null": "x", "1": "y"})
+    );
+    assert!(f.file().contains("server-id: {null: x, 1: y}"), "{}", f.file());
+    server.abort();
+}
+
 /// Go v8.0.35 `TestConfigV8ETagIfMatch`: reads carry the file's SHA-256 as a strong
 /// ETag, and a write whose `If-Match` names another version fails with 412.
 #[tokio::test]
@@ -5321,6 +5440,129 @@ async fn config_v8_field_updates_keep_comments() {
     }
 }
 
+/// yaml.v3 decodes a null rule into a zero rule, which the sanitizers drop: `[null,
+/// rule]` loads, in `oauth.request-scoped-errors` and on API keys, and keeps the rule.
+#[test]
+fn null_request_scoped_error_items_load_and_keep_the_valid_rule() {
+    let rule = "{status: 429, match: [quota], action: stop}";
+    let cfg = cpa_core::config::Config::parse(&format!(
+        "oauth:\n  request-scoped-errors:\n    codex: [null, {rule}]\n\
+         api-keys:\n  codex:\n    - base-url: https://codex.invalid\n      request-scoped-errors: [null, {rule}]\n      keys: [{{api-key: ck}}]\n"
+    ))
+    .unwrap();
+    let policy = cpa_server::management::policy(&cfg);
+    let codex = &policy.oauth_request_scoped_errors["codex"];
+    assert_eq!(codex.len(), 1);
+    assert_eq!((codex[0].status, codex[0].action.as_str()), (429, "stop"));
+    let creds = cpa_core::config::credentials::from_config(&cfg);
+    let key = creds.iter().find(|c| c.provider == "codex").unwrap();
+    assert_eq!(
+        key.metadata["request_scoped_errors"],
+        json!([{"status": 429, "match": ["quota"], "action": "stop"}])
+    );
+    let cfg = cpa_core::config::Config::parse(&format!(
+        "api-keys:\n  codex:\n    - base-url: https://codex.invalid\n      request-scoped-errors: [{rule}]\n      keys: [{{api-key: ck, request-scoped-errors: [null]}}]\n"
+    ))
+    .unwrap();
+    let creds = cpa_core::config::credentials::from_config(&cfg);
+    let key = creds.iter().find(|c| c.provider == "codex").unwrap();
+    assert!(
+        key.metadata.get("request_scoped_errors").is_none(),
+        "{:?}",
+        key.metadata
+    );
+    for (rules, want) in [
+        (
+            format!("[null, {rule}]"),
+            Some(json!([{"status": 429, "match": ["quota"], "action": "stop"}])),
+        ),
+        ("[null]".to_owned(), None),
+    ] {
+        let cfg = cpa_core::config::Config::parse(&format!(
+            "api-keys:\n  openai-compatibility:\n    - name: relay\n      base-url: https://relay.invalid/v1\n      request-scoped-errors: {rules}\n      keys: [{{api-key: sk}}]\n"
+        ))
+        .unwrap();
+        let creds = cpa_core::config::credentials::from_config(&cfg);
+        let key = creds
+            .iter()
+            .find(|c| c.attributes.get("api_key").map(String::as_str) == Some("sk"))
+            .unwrap();
+        assert_eq!(key.metadata.get("request_scoped_errors").cloned(), want, "{rules}");
+    }
+}
+
+/// A flat `codex-api-key` entry's unported `disable-image-generation` keeps its value
+/// when an unrelated write regroups it under `api-keys.codex`, an integer mapping key
+/// included.
+#[tokio::test]
+async fn regrouped_codex_key_keeps_its_unported_image_mode() {
+    let f = Fixture::from_yaml("codex-image-mode-regroup", |auth, hash| {
+        format!(
+            "port: 0\nremote-management: {{secret-key: '{hash}'}}\nauth-dir: {}\ncodex-api-key:\n  - api-key: ck-a\n    base-url: https://codex.invalid\n    disable-image-generation: {{1: x}}\n  - api-key: ck-b\n    base-url: https://codex.invalid\n    disable-image-generation: 0x1\n",
+            auth.display()
+        )
+    });
+    let (base, server) = f.server().await;
+    let (status, text) = call(
+        &base,
+        wreq::Method::PATCH,
+        "/v8/management/config",
+        r#"{"routing":{"retry":{"request-retry":1}}}"#,
+    )
+    .await;
+    assert_eq!(status, 200, "{text}");
+    let file: serde_yaml_ng::Value = serde_yaml_ng::from_str(&f.file()).unwrap();
+    let groups = &file["api-keys"]["codex"];
+    let int_key: serde_yaml_ng::Value = serde_yaml_ng::from_str("{1: x}").unwrap();
+    assert_eq!(groups[0]["disable-image-generation"], int_key, "{}", f.file());
+    // ponytail: the regroup writes parsed values, so `0x1` is saved as `1`.
+    assert_eq!(
+        groups[1]["disable-image-generation"],
+        serde_yaml_ng::Value::from(1),
+        "{}",
+        f.file()
+    );
+    server.abort();
+}
+
+/// A flat file's `disable-image-generation: false` keeps its bool type when an unrelated
+/// write migrates it to v8.
+#[tokio::test]
+async fn migrated_image_mode_keeps_its_bool_type() {
+    // A flow-mapping file cannot be migrated line by line, so the save renders values.
+    let f = Fixture::from_yaml("image-mode-migrate", |auth, hash| {
+        format!(
+            "{{port: 0, disable-image-generation: false, request-retry: 3, remote-management: {{secret-key: '{hash}'}}, auth-dir: {}}}\n",
+            auth.display()
+        )
+    });
+    let (base, server) = f.server().await;
+    let (status, text) = call(
+        &base,
+        wreq::Method::PATCH,
+        "/v8/management/config",
+        r#"{"routing":{"retry":{"request-retry":1}}}"#,
+    )
+    .await;
+    assert_eq!(status, 200, "{text}");
+    let (_, read) = call(
+        &base,
+        wreq::Method::GET,
+        "/v8/management/config/multimedia/disable-image-generation",
+        "",
+    )
+    .await;
+    assert_eq!(read, "false", "{}", f.file());
+    let file: serde_yaml_ng::Value = serde_yaml_ng::from_str(&f.file()).unwrap();
+    assert_eq!(
+        file["multimedia"]["disable-image-generation"],
+        serde_yaml_ng::Value::Bool(false),
+        "{}",
+        f.file()
+    );
+    server.abort();
+}
+
 /// Go `TestV0SetterSavesByExistingVersion` (legacy case) and
 /// `TestV0RepeatedSavesKeepLegacyClientAlias`: a v0 setter on a file without v8
 /// sections keeps the legacy layout and its comments, so every setting keeps its
@@ -5330,6 +5572,8 @@ async fn v0_setters_keep_a_legacy_layout() {
     for raw in [
         "request-retry: 3\ncodex: {response-steering: true}\nxai: {inject-x-search: true}\nrouting: {strategy: fill-first}\n",
         "request-retry: 3\ncodex: {response-steering: true}\nxai: {inject-x-search: true}\ncodex-header-defaults: {user-agent: legacy-agent}\n",
+        // Go v8.1 writes `server.server-id` into flat files too; alone it is no v8 section.
+        "server:\n  server-id: 9b2f3c1e-4d5a-4b6c-8d7e-0f1a2b3c4d5e\nrequest-retry: 3\ncodex: {response-steering: true}\nxai: {inject-x-search: true}\ncodex-header-defaults: {user-agent: legacy-agent}\n",
     ] {
         let f = Fixture::from_yaml("v0-legacy-version", |auth, hash| private_config(raw, auth, hash, true));
         let (base, server) = f.server().await;

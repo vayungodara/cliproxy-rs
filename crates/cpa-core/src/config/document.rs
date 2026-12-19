@@ -14,6 +14,12 @@ const PATHS: &[(&str, &str)] = &[
     ("trusted-proxies", "server.trusted-proxies"),
     ("github-token", "server.github-token"),
     ("tls", "server.tls"),
+    // v8.1 (73b86c7f, ec14dc47, 064e008b): accepted and warned, see unsupported.rs.
+    ("shutdown-timeout", "server.shutdown-timeout"),
+    ("kv-store", "server.kv-store"),
+    ("response-compression", "server.response-compression"),
+    ("cooldown-status-code", "routing.cooldown.status-code"),
+    ("codex-video", "multimedia.codex-video"),
     ("commercial-mode", "server.commercial-mode"),
     ("discovery", "server.discovery"),
     ("remote-management", "management"),
@@ -60,12 +66,31 @@ const PATHS: &[(&str, &str)] = &[
     ),
     ("codex.model-level-cooling", "upstream.codex.model-level-cooling"),
     ("codex.response-steering", "upstream.codex.response-steering"),
+    (
+        "codex.upstream-request-compression",
+        "upstream.codex.upstream-request-compression",
+    ),
+    (
+        "codex.upstream-request-compression-min-bytes",
+        "upstream.codex.upstream-request-compression-min-bytes",
+    ),
+    ("codex.websocket-compression", "upstream.codex.websocket-compression"),
     ("codex", "oauth.providers.codex"),
     ("codex-header-defaults", "oauth.providers.codex.header-defaults"),
     // Go walks the declared fields of ClaudeConfig and ClaudeCode.
     ("claude.model-level-cooling", "upstream.claude.model-level-cooling"),
     ("claude.tool-search", "upstream.claude.tool-search"),
     ("claude.session-date-pin-days", "upstream.claude.session-date-pin-days"),
+    ("claude.server-side-fallback", "upstream.claude.server-side-fallback"),
+    (
+        "claude.upstream-request-compression",
+        "upstream.claude.upstream-request-compression",
+    ),
+    ("claude.cloak", "upstream.claude.cloak"),
+    (
+        "claude.oauth-include-create-api-key",
+        "oauth.providers.claude.oauth-include-create-api-key",
+    ),
     (
         "claude-code.disable-cloaking-model-list",
         "upstream.claude.disable-cloaking-model-list",
@@ -86,7 +111,9 @@ const PATHS: &[(&str, &str)] = &[
         "oauth.providers.antigravity.antigravity-credits",
     ),
     ("xai", "upstream.xai"),
+    ("meta", "upstream.meta"),
     ("devin", "oauth.providers.devin"),
+    ("google-ultra", "oauth.providers.google-ultra"),
     ("disable-image-generation", "multimedia.disable-image-generation"),
     ("gpt-image-2-base-model", "multimedia.gpt-image-2-base-model"),
     ("video-result-auth-cache-ttl", "multimedia.video-result-auth-cache-ttl"),
@@ -143,6 +170,18 @@ pub(super) const SHARED_PATHS: &[(&str, &str)] = &[
     (
         "oauth.providers.codex.response-steering",
         "upstream.codex.response-steering",
+    ),
+    (
+        "oauth.providers.codex.upstream-request-compression",
+        "upstream.codex.upstream-request-compression",
+    ),
+    (
+        "oauth.providers.codex.upstream-request-compression-min-bytes",
+        "upstream.codex.upstream-request-compression-min-bytes",
+    ),
+    (
+        "oauth.providers.codex.websocket-compression",
+        "upstream.codex.websocket-compression",
     ),
     (
         "oauth.providers.claude.model-level-cooling",
@@ -211,6 +250,7 @@ const FAMILIES: &[(&str, &str)] = &[
     ("meta-api-key", "meta"),
     ("openai-compatibility", "openai-compatibility"),
 ];
+/// Go `IsAllowedV8GroupField` (v8.1.31): the fields a group sets for its keys.
 const SHARED: &[&str] = &[
     "priority",
     "prefix",
@@ -221,7 +261,22 @@ const SHARED: &[&str] = &[
     "disable-cooling",
     "request-retry",
     "request-scoped-errors",
+    "connection-pool",
 ];
+
+pub(super) fn group_fields(family: &str) -> impl Iterator<Item = &'static str> {
+    let extra: &[&str] = match family {
+        "vertex" => &["stream-function-call-arguments"],
+        "gemini" | "interactions" => &["allow-vertex-signatures"],
+        "codex" => &["disable-image-generation"],
+        _ => &[],
+    };
+    SHARED.iter().chain(extra).copied()
+}
+
+pub(super) fn is_group_field(family: &str, field: &str) -> bool {
+    group_fields(family).any(|f| f == field)
+}
 
 /// The v8 path a legacy path (as [`super::binary`] walks it: a key, or `None` for a list
 /// item, per step) moves to in [`ConfigDocument::from_mapping`]; a v8 path as it is.
@@ -237,7 +292,7 @@ pub(super) fn v8_path<'a>(keys: &[Option<&'a str>]) -> Vec<Option<&'a str>> {
                     return out;
                 }
                 Some(Some(field))
-                    if *family != "openai-compatibility" && *field != "base-url" && !SHARED.contains(field) =>
+                    if *family != "openai-compatibility" && *field != "base-url" && !is_group_field(family, field) =>
                 {
                     out.extend([Some("keys"), None]);
                 }
@@ -422,6 +477,11 @@ impl ConfigDocument {
             if value.as_mapping().is_some_and(|m| !m.is_empty()) {
                 continue;
             }
+            // Go v8.1.31: an empty canonical container never replaces a historical
+            // one that is there (a populated `oauth.providers.claude`).
+            if value.as_mapping().is_some() && lookup(root, old).is_some() {
+                continue;
+            }
             set_path(root, old, value);
             remove(root, current);
         }
@@ -449,6 +509,13 @@ impl ConfigDocument {
                 }
             }
             remove(root, container);
+            // Go v8.1.31: v8 fields that live inside the container itself
+            // (`oauth.providers.claude.oauth-include-create-api-key`) reset too.
+            for (_, current) in PATHS {
+                if current.starts_with(&prefix) && lookup(root, current).is_none() {
+                    set_path(root, current, Value::Null);
+                }
+            }
         }
         for (old, current) in CLIENT_PATHS.iter().chain(SHARED_PATHS) {
             if let Some(value) = lookup(root, old).cloned() {
@@ -887,6 +954,17 @@ fn move_aliases(root: &mut Mapping) -> anyhow::Result<()> {
             insert_missing(root, current, value)?;
         }
     }
+    // Go v8.1.31 moves leaves before empty containers; this is the one legacy leaf that
+    // lands inside a shared container, so it fills an empty `oauth.providers.claude`
+    // instead of that container moving to `upstream.claude`.
+    let (old, current) = (
+        "claude.oauth-include-create-api-key",
+        "oauth.providers.claude.oauth-include-create-api-key",
+    );
+    if let Some(value) = lookup(root, old).cloned() {
+        remove(root, old);
+        insert_missing(root, current, value)?;
+    }
     for (old, current) in SHARED_STRUCTS {
         match lookup(root, old) {
             None => continue,
@@ -929,8 +1007,16 @@ pub fn v8_layout_error(root: &Value) -> Option<String> {
     let leaves = LEGACY.leaves.iter().map(|(old, new)| (old.as_str(), new.as_str()));
     let aliases = CLIENT_PATHS.iter().chain(SHARED_PATHS).chain(SHARED_STRUCTS).copied();
     for (old, new) in leaves.chain(aliases) {
-        // Go `legacyPath`: an `api-keys` mapping is the v8 key map.
-        if lookup(map, old).is_some_and(|v| !(old == "api-keys" && v.is_mapping())) {
+        // Go `legacyPath`: an `api-keys` mapping is the v8 key map. Go v8.1.31: a
+        // populated `oauth.providers.claude` holds v8 OAuth fields
+        // (`oauth-include-create-api-key`); only a null or empty one is the legacy
+        // container.
+        let legacy = |v: &Value| match v {
+            Value::Mapping(_) if old == "api-keys" => false,
+            Value::Mapping(m) if old == "oauth.providers.claude" => m.is_empty(),
+            _ => true,
+        };
+        if lookup(map, old).is_some_and(legacy) {
             return Some(format!("legacy field {old} is not accepted by v8; use {new}"));
         }
     }
@@ -1040,7 +1126,7 @@ pub fn v8_group_error(root: &Mapping) -> Option<String> {
             let unsupported = group
                 .keys()
                 .map(|k| k.as_str().unwrap_or_default())
-                .find(|field| !["name", "base-url", "keys"].contains(field) && !SHARED.contains(field));
+                .find(|field| !["name", "base-url", "keys"].contains(field) && !is_group_field(family, field));
             if let Some(field) = unsupported {
                 return Some(format!("api-keys.{family}: unsupported group field {field}"));
             }
@@ -1092,9 +1178,17 @@ pub fn is_v8_layout(root: &Value) -> bool {
         "multimedia",
         "observability",
     ];
-    if map.keys().any(|k| k.as_str().is_some_and(|k| SECTIONS.contains(&k)))
-        || map.get("api-keys").is_some_and(Value::is_mapping)
-    {
+    // Go v8.1.31 writes `server.server-id` into flat files too: a `server` that holds
+    // only it is not a v8 section.
+    let id_only = |v: &Value| {
+        v.as_mapping()
+            .is_some_and(|m| m.len() == 1 && m.contains_key("server-id"))
+    };
+    let section = |(k, v): (&Value, &Value)| {
+        k.as_str()
+            .is_some_and(|k| SECTIONS.contains(&k) && !(k == "server" && id_only(v)))
+    };
+    if map.iter().any(section) || map.get("api-keys").is_some_and(Value::is_mapping) {
         return true;
     }
     CLIENT_PATHS
@@ -1115,8 +1209,11 @@ pub fn is_v8_layout(root: &Value) -> bool {
 fn insert_missing(root: &mut Mapping, path: &str, value: Value) -> anyhow::Result<()> {
     let parts: Vec<_> = path.split('.').collect();
     let mut map = root;
-    for part in &parts[..parts.len() - 1] {
-        if *part == "routing" && map.get(*part).is_some_and(Value::is_null) {
+    for (i, part) in parts[..parts.len() - 1].iter().enumerate() {
+        // Go v8.1.31 (config_v8.go): a null `routing` is defaults, and a null
+        // `oauth.providers.claude` an empty container that a leaf can fill.
+        let null_container = *part == "routing" || parts[..=i] == ["oauth", "providers", "claude"];
+        if null_container && map.get(*part).is_some_and(Value::is_null) {
             map.insert(Value::from(*part), Value::Mapping(Mapping::new()));
         }
         map = map
@@ -1151,6 +1248,10 @@ fn remove(root: &mut Mapping, path: &str) {
     }
 }
 
+// ponytail: groups are built from parsed values, so a Codex key's unported
+// `disable-image-generation: 0x1` is saved as `1` (Go moves the node and keeps `0x1`).
+// Carry each moved scalar's source text, as `binary` does for string settings, if a
+// spelling here ever matters.
 fn legacy_groups(value: Value, family: &str) -> anyhow::Result<Value> {
     if value.is_null() {
         return Ok(Value::Sequence(Vec::new()));
@@ -1167,9 +1268,9 @@ fn legacy_groups(value: Value, family: &str) -> anyhow::Result<Value> {
         }
         let mut group = Mapping::new();
         group.insert(Value::from("name"), Value::from(format!("{family}-{}", i + 1)));
-        for name in std::iter::once(&"base-url").chain(SHARED) {
-            if let Some(value) = key.remove(*name) {
-                group.insert(Value::from(*name), value);
+        for name in std::iter::once("base-url").chain(group_fields(family)) {
+            if let Some(value) = key.remove(name) {
+                group.insert(Value::from(name), value);
             }
         }
         group.insert(Value::from("keys"), Value::Sequence(vec![Value::Mapping(key)]));
