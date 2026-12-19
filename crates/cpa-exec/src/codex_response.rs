@@ -32,12 +32,9 @@ fn text(body: &str, path: &str) -> String {
 
 /// `isCodexUsageLimitError`.
 pub(crate) fn is_usage_limit(body: &str) -> bool {
-    ["error.type", "type"].iter().any(|p| {
-        gjson::get(body, p)
-            .str()
-            .trim()
-            .eq_ignore_ascii_case("usage_limit_reached")
-    })
+    ["error.type", "type", "body.error.type"]
+        .iter()
+        .any(|p| gjson::get(body, p).str().trim().go_eq_fold("usage_limit_reached"))
 }
 
 /// `isCodexModelCapacityError`.
@@ -52,6 +49,107 @@ pub(crate) fn is_capacity(body: &str) -> bool {
                     || l.contains("model_is_at_capacity")
                     || (l.contains("model") && l.contains("at capacity")))
         })
+}
+
+/// `isCodexTurnRateLimitError` (v8.0.45 9a35fa12): Codex's per-turn admission
+/// rejection. The dedicated code wins; without any code, a `rate_limit_error` whose
+/// message says "at capacity" counts too.
+fn is_turn_rate_limit(body: &str) -> bool {
+    let codes = ["error.code", "code", "body.error.code"].map(|p| text(body, p));
+    let mut other_code = false;
+    for code in codes.iter().map(|c| c.trim()).filter(|c| !c.is_empty()) {
+        if code.go_eq_fold("turn_rate_limit_exceeded") {
+            return true;
+        }
+        other_code = true;
+    }
+    if other_code {
+        return false;
+    }
+    ["error.type", "type", "body.error.type"]
+        .iter()
+        .any(|p| text(body, p).trim().go_eq_fold("rate_limit_error"))
+        && ["error.message", "message", "body.error.message"]
+            .iter()
+            .any(|p| text(body, p).trim().go_lower().contains("at capacity"))
+}
+
+/// `isCodexTransientCapacityError` (v8.0.45 9a35fa12): a model-scoped capacity or
+/// per-turn admission rejection. An explicit code other than the capacity codes keeps its
+/// own handling, so a generic `rate_limit_exceeded` is never downgraded by its message.
+pub(crate) fn is_transient_capacity(body: &str) -> bool {
+    let code = ["error.code", "code", "body.error.code"]
+        .iter()
+        .map(|p| text(body, p).trim().to_owned())
+        .find(|c| !c.is_empty());
+    if let Some(code) = code
+        && !["turn_rate_limit_exceeded", "model_at_capacity", "model_is_at_capacity"]
+            .iter()
+            .any(|c| code.go_eq_fold(c))
+    {
+        return false;
+    }
+    is_capacity(body) || is_turn_rate_limit(body)
+}
+
+/// Go v8.0.45 `statusErr.transientRateLimit` as the scheduler sees it: a Codex 429 for a
+/// transient capacity rejection, which cools only its model until the retry hint, without
+/// quota state or backoff. Status and scope stay as they are, so request-scoped error
+/// rules still match the 429. The caller checks the credential is a Codex one.
+pub fn is_transient_rate_limit(e: &ExecError) -> bool {
+    if e.status != 429 || e.scope != FailureScope::Model {
+        return false;
+    }
+    let body = String::from_utf8_lossy(&e.body);
+    !is_usage_limit(&body) && is_transient_capacity(&body)
+}
+
+/// `shouldParseCodexRetryAfterHeader` (v8.0.76 deacbf21): the statuses whose upstream
+/// `Retry-After` header becomes the retry hint when the body states no quota reset.
+pub(crate) fn header_hint(status: u16, headers: &HeaderMap) -> Option<Duration> {
+    matches!(status, 408 | 429 | 500 | 502 | 503 | 504 | 520..=526)
+        .then(|| crate::openai_compat_payload::retry_after_header(headers, SystemTime::now()))
+        .flatten()
+}
+
+/// `parseCodexWebsocketErrorHeaders` (v8.0.76 deacbf21): the headers of an error frame or
+/// event, outer objects first; a name seen once, even with an unusable value, shadows
+/// nested copies.
+pub(crate) fn event_headers(payload: &str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    let mut seen = std::collections::HashSet::new();
+    for path in [
+        "headers",
+        "body.headers",
+        "error.headers",
+        "body.error.headers",
+        "response.error.headers",
+    ] {
+        let node = gjson::get(payload, path);
+        if node.kind() != Kind::Object {
+            continue;
+        }
+        node.each(|k, v| {
+            let Ok(name) = http::HeaderName::try_from(k.str().trim()) else {
+                return true;
+            };
+            if !seen.insert(name.clone()) {
+                return true;
+            }
+            let value = match v.kind() {
+                Kind::String => v.str().trim().to_owned(),
+                Kind::Number | Kind::True | Kind::False => v.json().trim().to_owned(),
+                _ => String::new(),
+            };
+            if let Ok(value) = http::HeaderValue::from_str(&value)
+                && !value.is_empty()
+            {
+                headers.insert(name, value);
+            }
+            true
+        });
+    }
+    headers
 }
 
 /// `codexStatusErrorClassification`.
@@ -124,7 +222,7 @@ fn usage_retry_after(status: u16, body: &str, now: SystemTime) -> Option<Duratio
         return None;
     }
     let root = gjson::parse(body);
-    for quota in [root.get("error"), gjson::parse(body)] {
+    for quota in [root.get("error"), gjson::parse(body), root.get("body.error")] {
         if !quota
             .get("type")
             .str()
@@ -211,17 +309,25 @@ pub(crate) fn request_fault(status: u16, body: &str) -> bool {
     matches!(status, 400 | 409 | 413 | 422)
 }
 
-/// `newCodexStatusErrWithCooling` as an [`ExecError`]: usage-limit exhaustion is
-/// credential-wide unless model-level cooling is on; capacity and usage limits are 429.
+/// `newCodexStatusErrWithHeadersAndCooling` as an [`ExecError`]: usage-limit exhaustion
+/// is credential-wide unless model-level cooling is on; transient capacity and usage
+/// limits are 429.
 pub(crate) fn status_error(status: u16, body: &[u8], headers: HeaderMap, model_level_cooling: bool) -> ExecError {
     let raw = String::from_utf8_lossy(body);
-    let code = if is_usage_limit(&raw) || is_capacity(&raw) {
+    let usage = is_usage_limit(&raw);
+    let code = if usage || is_transient_capacity(&raw) {
         429
     } else {
         status
     };
     let classified = classify(code, &raw);
-    status_error_raw(code, &classified, headers, model_level_cooling)
+    let mut error = status_error_raw(code, &classified, headers, model_level_cooling);
+    // v8.0.45 9a35fa12 / v8.0.76 deacbf21: a body quota reset wins; otherwise the
+    // upstream's Retry-After header is the hint.
+    if error.retry_after.is_none() {
+        error.retry_after = header_hint(code, &error.headers);
+    }
+    error
 }
 
 /// A plain `statusErr{code, msg}` with Go's retry hint and credential scope.
@@ -331,7 +437,7 @@ pub(crate) fn terminal_failure_body(event: &str) -> Option<String> {
     Some(body)
 }
 
-fn context_length(body: &str) -> bool {
+pub(crate) fn context_length(body: &str) -> bool {
     let code = lower(&gjson::get(body, "error.code"));
     let message = lower(&gjson::get(body, "error.message"));
     code == "context_length_exceeded"
@@ -342,7 +448,7 @@ fn context_length(body: &str) -> bool {
 }
 
 /// `codexTerminalFailureStatus`.
-fn terminal_status(body: &str) -> u16 {
+pub(crate) fn terminal_status(body: &str) -> u16 {
     for path in ["error.status_code", "error.status"] {
         let status = gjson::get(body, path).i64();
         if (400..=599).contains(&status) {
@@ -368,18 +474,21 @@ pub(crate) fn terminal_failure(event: &str, model_level_cooling: bool) -> Option
     let body = terminal_failure_body(event)?;
     let stream_handled = context_length(&body)
         || is_usage_limit(&body)
-        || is_capacity(&body)
+        || is_transient_capacity(&body)
         || classification(400, &body).is_some_and(|(code, _)| code == "thinking_signature_invalid");
     let status = if stream_handled { 400 } else { terminal_status(&body) };
-    Some((
-        status_error(status, body.as_bytes(), HeaderMap::new(), model_level_cooling),
-        body,
-    ))
+    let mut error = status_error(status, body.as_bytes(), HeaderMap::new(), model_level_cooling);
+    // v8.0.76 7dd360d9: the event's own headers supply the hint. They stay off the error,
+    // as Go's plain statusErr carries none.
+    if error.retry_after.is_none() {
+        error.retry_after = header_hint(error.status, &event_headers(event));
+    }
+    Some((error, body))
 }
 
 /// `isCodexOverloadBootstrapFailure`: transient capacity rejections another credential may serve.
 pub(crate) fn is_overload(body: &str) -> bool {
-    if is_capacity(body) {
+    if is_transient_capacity(body) {
         return true;
     }
     let kind = lower(&gjson::get(body, "error.type"));
@@ -395,9 +504,18 @@ pub(crate) fn is_overload(body: &str) -> bool {
         || ((kind == "server_error" || code == "server_error") && message.contains("you can retry your request"))
 }
 
-/// `newCodexBootstrapOverloadErr`: the 503 the upstream refused to put on the wire.
-pub(crate) fn bootstrap_overload(body: &str) -> ExecError {
-    status_error(503, body.as_bytes(), HeaderMap::new(), false)
+/// The error a bootstrap overload fails over with (v8.0.76 7dd360d9, deacbf21): a 429
+/// that has a retry hint as it is, otherwise `newCodexBootstrapOverloadErrWithRetryAfter`,
+/// the 503 the upstream refused to put on the wire, with the in-stream error's hint.
+pub(crate) fn bootstrap_overload(stream_error: ExecError, body: &str) -> ExecError {
+    if stream_error.status == 429 && stream_error.retry_after.is_some() {
+        return stream_error;
+    }
+    let mut error = status_error(503, body.as_bytes(), HeaderMap::new(), false);
+    if stream_error.retry_after.is_some() {
+        error.retry_after = stream_error.retry_after;
+    }
+    error
 }
 
 /// `HasMeaningfulCodexOutputDelta`.
@@ -1171,7 +1289,7 @@ pub(crate) async fn bootstrap(
             Step::Fail { error, body, before } => {
                 // Once a line has released the stream, the overload is delivered in-stream.
                 if !gate.released && !gate.timed_out() && body.as_deref().is_some_and(is_overload) {
-                    return Bootstrap::Reject(bootstrap_overload(body.as_deref().unwrap_or_default()));
+                    return Bootstrap::Reject(bootstrap_overload(error, body.as_deref().unwrap_or_default()));
                 }
                 held.extend(before.map(Ok));
                 held.push_back(Err(error));

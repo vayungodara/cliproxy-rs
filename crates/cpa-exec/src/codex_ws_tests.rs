@@ -37,9 +37,21 @@ fn error_frames_match_go() {
             case["message"].as_str().unwrap(),
             "{payload}"
         );
+        // The goldens are v8.0.35's. Since v8.0.45 9a35fa12 and v8.0.76 deacbf21
+        // (docs/DIFFERENCES-FROM-GO.md), a frame's Retry-After header is the hint when
+        // the body states no reset.
+        let header_hint = || {
+            let seconds: i64 = response::event_headers(payload)
+                .get("retry-after")?
+                .to_str()
+                .ok()?
+                .parse()
+                .ok()?;
+            matches!(got.status, 408 | 429 | 500 | 502..=504 | 520..=526).then_some(seconds * 1000)
+        };
         assert_eq!(
             got.retry_after.map(|d| d.as_millis() as i64),
-            case["retry_after_ms"].as_i64(),
+            case["retry_after_ms"].as_i64().or_else(header_hint),
             "{payload}"
         );
         let credential_scoped = case["credential_scoped"].as_bool().unwrap_or(false);
@@ -1441,4 +1453,144 @@ fn ws_url_follows_go() {
             }
         }
     }
+}
+
+/// Go v8.0.45 `TestIssue7017CapacityClassificationBoundaries`: which 429 bodies are
+/// transient rate limits.
+#[test]
+fn transient_capacity_boundaries_match_go() {
+    for (body, want) in [
+        (
+            r#"{"error":{"type":"rate_limit_error","code":"turn_rate_limit_exceeded","message":"Codex is at capacity, please try again later"}}"#,
+            true,
+        ),
+        (r#"{"error":{"code":"turn_rate_limit_exceeded"}}"#, true),
+        (r#"{"code":"turn_rate_limit_exceeded"}"#, true),
+        (r#"{"body":{"error":{"code":"turn_rate_limit_exceeded"}}}"#, true),
+        (r#"{"error":{"code":" Turn_Rate_Limit_Exceeded "}}"#, true),
+        (
+            r#"{"error":{"type":"server_error","message":"docs mention turn_rate_limit_exceeded"}}"#,
+            false,
+        ),
+        (
+            r#"{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"Too many requests"}}"#,
+            false,
+        ),
+        (
+            r#"{"error":{"type":"rate_limit_error","message":"Codex is at capacity, please try again later"}}"#,
+            true,
+        ),
+        (
+            r#"{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"Codex is at capacity"}}"#,
+            false,
+        ),
+        (
+            r#"{"model":"gpt-6.1-sol","error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"Codex is at capacity"}}"#,
+            false,
+        ),
+        (r#"{"error":{"code":"model_at_capacity","message":"busy"}}"#, true),
+        (
+            r#"{"error":{"type":"server_error","message":"Codex is at capacity"}}"#,
+            false,
+        ),
+        (
+            r#"{"error":{"type":"rate_limit_error","param":"Codex is at capacity"}}"#,
+            false,
+        ),
+        (
+            r#"{"error":{"message":"Selected model is at capacity. Please try a different model."}}"#,
+            true,
+        ),
+        (
+            r#"{"error":{"type":"usage_limit_reached","code":"turn_rate_limit_exceeded"}}"#,
+            false,
+        ),
+    ] {
+        let error = response::status_error(429, body.as_bytes(), HeaderMap::new(), false);
+        assert_eq!(crate::is_transient_rate_limit(&error), want, "{body}");
+    }
+    // A capacity body promotes a non-429 status; an explicit other code keeps it.
+    let promoted = response::status_error(
+        503,
+        br#"{"error":{"code":"turn_rate_limit_exceeded"}}"#,
+        HeaderMap::new(),
+        false,
+    );
+    assert_eq!(promoted.status, 429);
+    let kept = response::status_error(
+        503,
+        br#"{"error":{"code":"rate_limit_exceeded","message":"model is at capacity"}}"#,
+        HeaderMap::new(),
+        false,
+    );
+    assert_eq!(kept.status, 503);
+}
+
+/// Go v8.0.45 `TestIssue7017TurnRateLimitWebsocket` and v8.0.76
+/// `TestIssue7600CodexWebsocketOverloadExplicit503HonorsRetryAfter`,
+/// `TestIssue7600HintPrecedencePreservedWithNestedHeaders`, plus 7dd360d9's inferred status.
+#[test]
+fn websocket_error_hints_follow_go() {
+    let secs = Duration::from_secs;
+    for (payload, status, hint) in [
+        (
+            r#"{"type":"error","status":429,"headers":{"Retry-After":"120"},"error":{"type":"rate_limit_error","code":"turn_rate_limit_exceeded","message":"Codex is at capacity"}}"#,
+            429,
+            Some(secs(120)),
+        ),
+        (
+            r#"{"type":"error","status":429,"body":{"error":{"type":"rate_limit_error","code":"turn_rate_limit_exceeded","message":"Codex is at capacity"}}}"#,
+            429,
+            None,
+        ),
+        (
+            r#"{"type":"error","status":503,"error":{"message":"overloaded","type":"service_unavailable_error","code":"server_is_overloaded","headers":{"retry-after":"326","retry-after-ms":"326000"}},"sequence_number":3}"#,
+            503,
+            Some(secs(326)),
+        ),
+        (
+            r#"{"type":"error","status":503,"headers":{"retry-after":"303"},"error":{"message":"overloaded","type":"service_unavailable_error","code":"server_is_overloaded"}}"#,
+            503,
+            Some(secs(303)),
+        ),
+        // Outer headers shadow nested ones.
+        (
+            r#"{"type":"error","status":503,"headers":{"retry-after":"5"},"error":{"code":"server_is_overloaded","headers":{"Retry-After":"50"}}}"#,
+            503,
+            Some(secs(5)),
+        ),
+        // The quota reset, then the connection limit, win over a header.
+        (
+            r#"{"type":"error","status":429,"error":{"type":"usage_limit_reached","message":"limit","resets_in_seconds":3600,"headers":{"retry-after":"15"}}}"#,
+            429,
+            Some(secs(3600)),
+        ),
+        (
+            r#"{"type":"error","status":429,"error":{"code":"websocket_connection_limit_reached","message":"too many","headers":{"retry-after":"30"}}}"#,
+            429,
+            Some(Duration::ZERO),
+        ),
+        // No status but headers: the status is inferred from the error.
+        (
+            r#"{"type":"error","headers":{"retry-after":"9"},"error":{"type":"rate_limit_error","code":"turn_rate_limit_exceeded","message":"busy"}}"#,
+            429,
+            Some(secs(9)),
+        ),
+        (
+            r#"{"type":"error","error":{"code":"server_is_overloaded","message":"busy","headers":{"retry-after":"9"}}}"#,
+            503,
+            Some(secs(9)),
+        ),
+    ] {
+        let error = ws_error(payload, false).unwrap_or_else(|| panic!("{payload}: not classified"));
+        assert_eq!((error.status, error.retry_after), (status, hint), "{payload}");
+    }
+    let transient = ws_error(
+        r#"{"type":"error","status":429,"error":{"code":"turn_rate_limit_exceeded","message":"busy"}}"#,
+        false,
+    )
+    .unwrap();
+    assert!(crate::is_transient_rate_limit(&transient));
+    // Without headers, a frame with no status is still not a status error.
+    assert!(ws_error(r#"{"type":"error","error":{"code":"server_is_overloaded"}}"#, false).is_none());
 }

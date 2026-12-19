@@ -846,26 +846,33 @@ fn collect_content(content: &Res<'_>, segments: &mut Vec<String>) {
     }
 }
 
+/// `parseRetryAfterHeader` (openai_compat_executor.go): whole seconds, zero included, or an
+/// HTTP date (a past one reads as zero). Shared with the Codex executor, as in Go.
+pub(crate) fn retry_after_header(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
+    let raw = headers
+        .get(http::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(seconds) = raw.parse::<i64>()
+        && seconds >= 0
+    {
+        return Some(Duration::from_secs(seconds as u64));
+    }
+    crate::openai_compat_go::parse_http_time(raw).map(|deadline| deadline.duration_since(now).unwrap_or_default())
+}
+
 /// `openAICompatRetryAfter`: only 429s carry a hint; integer or HTTP-date `Retry-After`,
 /// else one minute for explicit tokens-per-minute limits.
 pub(crate) fn retry_after(status: u16, headers: &HeaderMap, body: &[u8], now: SystemTime) -> Option<Duration> {
     if status != 429 {
         return None;
     }
-    let raw = headers
-        .get(http::header::RETRY_AFTER)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default()
-        .trim();
-    if !raw.is_empty() {
-        if let Ok(seconds) = raw.parse::<i64>()
-            && seconds >= 0
-        {
-            return Some(Duration::from_secs(seconds as u64));
-        }
-        if let Some(deadline) = crate::openai_compat_go::parse_http_time(raw) {
-            return Some(deadline.duration_since(now).unwrap_or_default());
-        }
+    if let Some(hint) = retry_after_header(headers, now) {
+        return Some(hint);
     }
     let code = gj::get(body, "error.code").str().trim().go_lower();
     let message = gj::get(body, "error.message").str().trim().go_lower();

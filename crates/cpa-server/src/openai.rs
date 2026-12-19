@@ -508,6 +508,9 @@ pub async fn responses(
             match result {
                 Err(failure) if stream => {
                     let mut failure = failure;
+                    // Go's sanitized error unwraps to the original, whose safe
+                    // Retry-After still reaches the client.
+                    let retry_after = failure.retry_after();
                     // Go sanitizes initial streaming errors unless they are direct responses.
                     if failure.direct().is_none() {
                         let status = failure.status();
@@ -518,7 +521,13 @@ pub async fn responses(
                             text,
                         ));
                     }
-                    errors::openai(&failure)
+                    let mut response = errors::openai(&failure);
+                    if let Some(seconds) = retry_after {
+                        response
+                            .headers_mut()
+                            .insert(axum::http::header::RETRY_AFTER, seconds.into());
+                    }
+                    response
                 }
                 Err(failure) => errors::openai(&failure),
                 Ok(Done::Buffered { body, .. }) => respond::json(200, "application/json", body),

@@ -2292,7 +2292,11 @@ impl CredentialStore {
             .filter(|(c, m)| scheduler.retry_eligible(c, m, now) && !scheduler.tokens_rejected(c))
             .map(|(c, m)| {
                 let wait = scheduler.wait(c, &m, now).unwrap_or_default();
-                if status == 429 && attempted.contains(&c.id) && !policy.cooling_disabled(c) {
+                if status == 429
+                    && attempted.contains(&c.id)
+                    && !policy.cooling_disabled(c)
+                    && !scheduler.transient_wait(c, &m, now)
+                {
                     wait.max(Duration::from_secs(10))
                 } else {
                     wait

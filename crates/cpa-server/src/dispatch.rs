@@ -665,7 +665,9 @@ fn upstream_headers(cfg: &Config, result: &Result<Done, Failure>) -> Option<Upst
         }
         Err(Failure::Exec(error)) if !error.direct => error.addon.as_deref().cloned().map(Upstream::Error),
         Err(Failure::Rejected { error, .. }) => error.addon.as_deref().cloned().map(|mut headers| {
+            // Go v8.1.15 df35c451: the trusted deadline outranks both raw hints.
             headers.remove(axum::http::header::RETRY_AFTER);
+            headers.remove("retry-after-ms");
             Upstream::Error(headers)
         }),
         Err(_) => None,
@@ -2381,11 +2383,11 @@ async fn attempt(
         if last_here {
             // Go `End`: the socket that retained the pick closes before the release.
             drop(guard.take());
-            let local_claude = !lease.is_remote() && lease.credential.provider == "claude";
+            let trusted_hint = !lease.is_remote() && matches!(lease.credential.provider.as_str(), "claude" | "codex");
             lease.complete(outcome);
             // Go v8.0.45 annotateTrustedRetryAfterByHint: the hint belongs to
             // this error, independent of scheduler backoff and rule actions.
-            if local_claude
+            if trusted_hint
                 && fault.error.status == 429
                 && !fault.error.direct
                 && let Some(hint) = fault.error.retry_after
