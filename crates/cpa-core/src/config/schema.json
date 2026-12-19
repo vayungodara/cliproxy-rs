@@ -537,11 +537,6 @@
             },
             "disable-cloaking-model-list": "bool",
             "disable-claude-cloak-mode": "bool",
-            "cloak": {
-              "fields": {
-                "entrypoint": "string"
-              }
-            },
             "header-defaults": {
               "fields": {
                 "user-agent": "string",
@@ -564,6 +559,11 @@
                   "optional": "bool"
                 },
                 "client-request-id": "string"
+              }
+            },
+            "cloak": {
+              "fields": {
+                "entrypoint": "string"
               }
             }
           }

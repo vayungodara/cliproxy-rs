@@ -962,6 +962,18 @@ impl WirePolicy {
     }
 }
 
+/// The downstream caller that local continuity and thread state belong to: the access
+/// provider and its principal, since two auth plugins may name different users alike.
+/// Without a principal (the keyless proxy, local-only unless `allow-open-access`) every
+/// caller is one, as in Go.
+fn caller_scope(caller: &cpa_core::exec::Caller) -> String {
+    let principal = caller.principal.trim();
+    if principal.is_empty() {
+        return String::new();
+    }
+    cpa_common::session::caller_scope(&format!("{}\0{principal}", caller.provider.trim()))
+}
+
 /// `config.NormalizeClaudeFingerprintProfile`: unknown values are the default ("").
 fn normalize_fingerprint_profile(raw: &str) -> &'static str {
     match raw.trim().go_lower().as_str() {
@@ -1176,7 +1188,7 @@ impl<'a> Ctx<'a> {
             api_key,
             base_url,
             today: String::new(),
-            caller_scope: cpa_common::session::caller_scope(&req.caller.principal),
+            caller_scope: caller_scope(&req.caller),
             thread_aliases: if delegation.request_log_provider.is_some() {
                 exec.delegated_thread_aliases.clone()
             } else {
@@ -1532,7 +1544,8 @@ impl<'a> Ctx<'a> {
                 body = rawjson::set_raw(&body, "stream", want);
             }
         }
-        let thread = thread::Thread::of(&body);
+        let thread = thread::Thread::of(&body)
+            .map(|t| t.scoped(format!("{}\0{}", self.caller_scope, self.continuity_identity())));
         let mut reverse = Arc::default();
         if self.cli_profile && cloaked {
             // `prepareClaudeOAuthToolNamesForRequest`: a continuation without tools
@@ -1899,16 +1912,33 @@ impl<'a> Ctx<'a> {
         )
     }
 
-    /// `claudeDiagnosticsCredentialIdentity`.
+    /// `claudeDiagnosticsCredentialIdentity`, plus the account behind a file ID: a new
+    /// login saved under an old file name never continues the old account's
+    /// conversations, while a token refresh within one account keeps them. Go keys the
+    /// file ID alone (docs/DIFFERENCES-FROM-GO.md).
+    // ponytail: an OAuth file with neither `account_uuid` nor `email` still keys by its
+    // file ID alone; telling a replacement from a refresh there needs a login lineage.
     fn continuity_identity(&self) -> String {
-        if !self.credential.id.trim().is_empty() {
-            return format!("id:{}", self.credential.id.trim());
-        }
         let account = identity::account_uuid(self.credential);
-        if !account.is_empty() {
-            return format!("account:{account}");
+        let id = self.credential.id.trim();
+        if id.is_empty() {
+            return if account.is_empty() {
+                String::new()
+            } else {
+                format!("account:{account}")
+            };
         }
-        String::new()
+        let email = self.credential.str("email").map(str::trim).unwrap_or_default();
+        let owner = if !account.is_empty() {
+            format!("account:{account}")
+        } else if !email.is_empty() {
+            format!("email:{email}")
+        } else if !self.oauth_token {
+            session::credential_scope("", "", &self.api_key)
+        } else {
+            String::new()
+        };
+        format!("id:{id}\0{owner}")
     }
 
     /// `resolveClaudeContinuityTags`.

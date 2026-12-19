@@ -1492,8 +1492,9 @@ fn client_request(body: String, headers: http::HeaderMap) -> ExecRequest {
 
 /// Two client keys on one Claude login that send the same explicit Claude Code
 /// session ID keep separate continuity: caller B's first-party passthrough diagnostics
-/// never carry the message ID caller A's turn committed. The session ID on the wire is
-/// the caller's own in both.
+/// never carry the message ID caller A's turn committed, and neither do another auth
+/// provider's user of the same name or another account saved under the same file. The
+/// session ID on the wire is the caller's own in all of them.
 #[tokio::test]
 async fn continuity_is_scoped_to_the_caller() {
     let session = "7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f";
@@ -1508,8 +1509,11 @@ async fn continuity_is_scoped_to_the_caller() {
     let executor = ClaudeExecutor::with_client(wreq::Client::new(), DEFAULT_BASE_URL);
     let mut credential = harness_credential();
     credential.id = "continuity-caller-scope".into();
+    credential
+        .metadata
+        .insert("account_uuid".into(), "aaaaaaaa-0000-4000-8000-000000000001".into());
     let cfg = Config::parse("").unwrap();
-    let prepare = async |principal: &str| {
+    let prepare_as = async |principal: &str, provider: &str, credential: &Credential| {
         let mut headers = http::HeaderMap::new();
         for (name, value) in [
             ("user-agent", "claude-cli/2.1.351 (external, cli)"),
@@ -1523,8 +1527,9 @@ async fn continuity_is_scoped_to_the_caller() {
         }
         let mut req = client_request(body.clone(), headers);
         req.caller.principal = principal.into();
+        req.caller.provider = provider.into();
         let req = enrich(req);
-        let ctx = Ctx::new(&executor, &credential, &req, &cfg, Default::default());
+        let ctx = Ctx::new(&executor, credential, &req, &cfg, Default::default());
         let translated =
             translate::request(&req, ctx.codex, &ctx.base_model, ctx.is_compat, ctx.tool_search()).unwrap();
         let original = translate::original(
@@ -1538,6 +1543,7 @@ async fn continuity_is_scoped_to_the_caller() {
         .unwrap();
         ctx.prepare_messages(&req, &translated, &original, false).await.unwrap()
     };
+    let prepare = async |principal: &str| prepare_as(principal, "config-inline", &credential).await;
     let a = prepare("caller-a").await;
     assert!(rawjson::get(&a.body, "diagnostics").exists(), "{}", a.body);
     session::commit(&a.continuity, "msg_caller_a", "req_caller_a");
@@ -1551,6 +1557,33 @@ async fn continuity_is_scoped_to_the_caller() {
         rawjson::get(&b.body, "diagnostics").json(),
         r#"{"previous_message_id":null}"#,
         "caller B must not see caller A's message"
+    );
+    // An auth plugin that names its user like caller A is still another caller.
+    let plugin = prepare_as("caller-a", "plugin-sso", &credential).await;
+    assert_eq!(
+        rawjson::get(&plugin.body, "diagnostics").json(),
+        r#"{"previous_message_id":null}"#
+    );
+    // A refreshed token on the same account keeps the conversation; another account
+    // saved under the same file name does not.
+    let mut refreshed = credential.clone();
+    refreshed
+        .metadata
+        .insert("access_token".into(), "sk-ant-oat01-refreshed".into());
+    let kept = prepare_as("caller-a", "config-inline", &refreshed).await;
+    assert_eq!(
+        rawjson::string(&kept.body, "diagnostics.previous_message_id"),
+        "msg_caller_a"
+    );
+    let mut replaced = credential.clone();
+    replaced
+        .metadata
+        .insert("account_uuid".into(), "bbbbbbbb-0000-4000-8000-000000000002".into());
+    let other = prepare_as("caller-a", "config-inline", &replaced).await;
+    assert_eq!(
+        rawjson::get(&other.body, "diagnostics").json(),
+        r#"{"previous_message_id":null}"#,
+        "a new account under the old file name must not see the old account's message"
     );
     for prepared in [&a, &b] {
         let sent = prepared.headers.iter().find(|(k, _)| k == "X-Claude-Code-Session-Id");

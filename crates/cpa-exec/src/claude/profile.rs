@@ -448,11 +448,39 @@ pub(crate) fn stabilized_user_agent(profile: &Profile, request_user_agent: &str)
     if !native_user_agent(stable) || !native_user_agent(current) {
         return profile.user_agent.clone();
     }
-    let entrypoint = user_agent_details(current).0;
-    if !entrypoint.is_empty() && entrypoint != user_agent_details(stable).0 {
-        return user_agent_with_entrypoint(stable, &entrypoint);
+    let (entrypoint, sdk) = user_agent_details(current);
+    let (stable_entrypoint, stable_sdk) = user_agent_details(stable);
+    let mut user_agent = stable.to_owned();
+    if !entrypoint.is_empty() && entrypoint != stable_entrypoint {
+        user_agent = user_agent_with_entrypoint(&user_agent, &entrypoint);
     }
-    stable.to_owned()
+    // The stored profile is shared by the credential's `cli` callers, so the Agent SDK
+    // version it names is the first caller's; each request sends its own (or none). Go
+    // sends the stored one (docs/DIFFERENCES-FROM-GO.md).
+    if sdk != stable_sdk {
+        user_agent = with_agent_sdk(&user_agent, &sdk);
+    }
+    user_agent
+}
+
+/// `user_agent` with its `agent-sdk/` comment field replaced by `sdk`, or dropped when
+/// `sdk` is empty; a new field goes last, as [`normalize`] adds it.
+fn with_agent_sdk(user_agent: &str, sdk: &str) -> String {
+    let Some((prefix, comment)) = user_agent.split_once('(') else {
+        return user_agent.to_owned();
+    };
+    let Some(comment) = comment.strip_suffix(')') else {
+        return user_agent.to_owned();
+    };
+    let mut fields: Vec<String> = comment
+        .split(',')
+        .filter(|f| f.trim().get(..10).is_none_or(|p| !p.go_eq_fold("agent-sdk/")))
+        .map(str::to_owned)
+        .collect();
+    if !sdk.is_empty() {
+        fields.push(format!("agent-sdk/{sdk}"));
+    }
+    format!("{prefix}({})", fields.join(","))
 }
 
 /// Go `plausibleClaudeDeviceProfileBaseline` (1fb379b7): a `cli` caller at or above the
@@ -672,6 +700,36 @@ mod tests {
             BASELINE.user_agent
         );
         assert_eq!(default_version(&Settings::default()), "2.1.351");
+    }
+
+    /// The stored profile's Agent SDK version never reaches another caller: each request
+    /// keeps its own, or none.
+    #[test]
+    fn stabilized_user_agent_keeps_the_callers_agent_sdk() {
+        let profile = Profile {
+            user_agent: "claude-cli/2.1.351 (external, cli,agent-sdk/0.2.1)".into(),
+            ..Profile::default()
+        };
+        for (request, want) in [
+            (
+                "claude-cli/2.1.340 (external, cli)",
+                "claude-cli/2.1.351 (external, cli)",
+            ),
+            (
+                "claude-cli/2.1.340 (external, cli, agent-sdk/0.3.0)",
+                "claude-cli/2.1.351 (external, cli,agent-sdk/0.3.0)",
+            ),
+            (
+                "claude-cli/2.1.340 (external, cli, agent-sdk/0.2.1)",
+                "claude-cli/2.1.351 (external, cli,agent-sdk/0.2.1)",
+            ),
+            (
+                "claude-cli/2.1.340 (external, sdk-cli)",
+                "claude-cli/2.1.351 (external, sdk-cli)",
+            ),
+        ] {
+            assert_eq!(stabilized_user_agent(&profile, request), want, "{request}");
+        }
     }
 
     #[test]

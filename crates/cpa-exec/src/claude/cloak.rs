@@ -122,8 +122,8 @@ pub(crate) fn turn_origin(entrypoint: &str) -> &'static str {
 }
 
 /// `resolveConfiguredClaudeCloakEntrypoint`: a configured cloak entrypoint, `cli` or
-/// `sdk-cli`, or empty when unset. An unrecognized value is logged once and reads as
-/// unset, so the cloak stays `cli`.
+/// `sdk-cli`, or empty when unset. An unrecognized value reads as unset, so the cloak
+/// stays `cli`; the first one is logged, without the value.
 pub(crate) fn configured_entrypoint(raw: &str) -> &'static str {
     let trimmed = raw.trim();
     match trimmed.go_lower().as_str() {
@@ -131,18 +131,14 @@ pub(crate) fn configured_entrypoint(raw: &str) -> &'static str {
         "cli" => "cli",
         "sdk-cli" => "sdk-cli",
         _ => {
-            static WARNED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-                std::sync::OnceLock::new();
-            let first = WARNED
-                .get_or_init(Default::default)
-                .lock()
-                .expect("cloak entrypoint warnings")
-                .insert(trimmed.to_owned());
-            if first {
+            // Once per process and without the value: it comes from config or a
+            // credential attribute, and each distinct value would otherwise be kept.
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
                 tracing::warn!(
-                    "unrecognized claude cloak entrypoint {trimmed:?} (supported: \"cli\", \"sdk-cli\"); falling back to \"cli\""
+                    "unrecognized claude cloak entrypoint (supported: \"cli\", \"sdk-cli\"); falling back to \"cli\""
                 );
-            }
+            });
             ""
         }
     }
@@ -185,38 +181,45 @@ pub(crate) fn ensure_sdk_cli_empty_tools(body: String) -> Result<String, String>
     if root.kind() != gjson::Kind::Object {
         return Ok(body);
     }
-    let mut members: Vec<(String, String)> = Vec::new();
+    let mut keys: Vec<String> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let (mut system, mut metadata, mut reorder) = (None, None, true);
-    root.each(|key, value| {
+    root.each(|key, _| {
         let key = key.str().to_owned();
         if key.is_empty() || !seen.insert(key.clone()) {
             reorder = false;
         }
         if key == "system" && system.is_none() {
-            system = Some(members.len());
+            system = Some(keys.len());
         }
         if key == "metadata" && metadata.is_none() {
-            metadata = Some(members.len());
+            metadata = Some(keys.len());
         }
-        members.push((key, value.json().to_owned()));
+        keys.push(key);
         true
     });
     let set_tools = |json: &[u8]| {
         cpa_common::json::try_set_raw(json, "tools", "[]")
             .map_err(|e| format!("inject empty tools for sdk-cli cloak: {e}"))
     };
-    let moved_count = |i: usize| members.len() - i - 1 + usize::from(metadata.is_some_and(|m| m < i));
+    let moved_count = |i: usize| keys.len() - i - 1 + usize::from(metadata.is_some_and(|m| m < i));
     let system = match system {
-        Some(i) if reorder && (i + 1 < members.len() || metadata.is_some()) && moved_count(i) <= MAX_MOVED_MEMBERS => i,
+        Some(i) if reorder && (i + 1 < keys.len() || metadata.is_some()) && moved_count(i) <= MAX_MOVED_MEMBERS => i,
         _ => return set_tools(body.as_bytes()).map(utf8),
     };
-    let moved: Vec<&(String, String)> = metadata
-        .filter(|&m| m < system)
-        .map(|m| &members[m])
-        .into_iter()
-        .chain(&members[system + 1..])
-        .collect();
+    // A second walk copies only the members that move, once the bound holds: in walk
+    // order, a metadata before system and then the members after it, as Go re-appends
+    // them.
+    let metadata = metadata.filter(|&m| m < system);
+    let mut moved: Vec<(String, String)> = Vec::new();
+    let mut at = 0;
+    root.each(|key, value| {
+        if Some(at) == metadata || at > system {
+            moved.push((key.str().to_owned(), value.json().to_owned()));
+        }
+        at += 1;
+        true
+    });
     let path = |key: &str| format!(":{}", path_escape(key));
     let mut out = body.into_bytes();
     for (key, _) in &moved {
@@ -540,6 +543,25 @@ pub(crate) fn forwarded_system_blocks(body: &str) -> Vec<Forwarded> {
     }
 }
 
+/// The breakpoint a caller put on its own Claude Code identity block, which cloaking
+/// replaces: in explicit cache mode the replacement carries it (the last one, with its
+/// TTL), so a caller whose only system breakpoint sat there keeps a cached prefix. Go
+/// drops it with the block (docs/DIFFERENCES-FROM-GO.md).
+fn identity_marker(body: &str) -> Option<String> {
+    let system = rawjson::get(body, "system");
+    if system.kind() != gjson::Kind::Array {
+        return None;
+    }
+    system
+        .array()
+        .iter()
+        .rev()
+        .filter(|p| p.get("type").str() == "text" && is_identity(p.get("text").str()))
+        .map(|p| p.get("cache_control"))
+        .find(valid_cache_control)
+        .map(|cc| cc.json().to_owned())
+}
+
 /// `buildForwardedSystemBlock` (v8.0.27, eb6a768): CPA's default breakpoint, or in
 /// explicit cache mode exactly the breakpoint the caller put on the block (or none).
 fn forwarded_block(text: &str, block: &Forwarded, explicit: bool) -> String {
@@ -824,10 +846,15 @@ pub(crate) fn install_system(body: String, plan: &SystemPlan<'_>) -> String {
         message: &message,
         ..plan.billing
     };
-    let mut blocks = vec![
-        text_block(&billing_header(&billing), None),
-        text_block(plan.identity, if plan.explicit { None } else { EPHEMERAL }),
-    ];
+    let identity = match (plan.explicit, identity_marker(&body)) {
+        (true, Some(cc)) => format!(
+            r#"{{"type":"text","text":{},"cache_control":{cc}}}"#,
+            js_string(plan.identity)
+        ),
+        (true, None) => text_block(plan.identity, None),
+        (false, _) => text_block(plan.identity, EPHEMERAL),
+    };
+    let mut blocks = vec![text_block(&billing_header(&billing), None), identity];
     if is_fable51(rawjson::get(&body, "model").str()) && !signals::probe_or_helper(&body) {
         blocks.push(text_block(FABLE_REPORTING, None));
     }
@@ -1298,6 +1325,83 @@ impl SensitiveWords {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// In explicit cache mode the caller's breakpoint on its own identity block, TTL
+    /// included, moves to the identity block cloaking installs; without one, or in the
+    /// default mode, the identity block is as before.
+    #[test]
+    fn identity_block_keeps_the_callers_explicit_breakpoint() {
+        let plan = |explicit| SystemPlan {
+            strict: false,
+            identity: CLI_IDENTITY,
+            billing: Billing {
+                signed: false,
+                version: "2.1.351",
+                message: "",
+                entrypoint: "cli",
+                workload: "",
+                subagent: false,
+                prev_req: "",
+                prompt_id: "",
+                turn_origin: "",
+                turn_counters: None,
+            },
+            date: "2026-12-19",
+            explicit,
+        };
+        let body = |identity: &str| {
+            format!(
+                r#"{{"model":"claude-sonnet-4-6","system":[{{"type":"text","text":"{identity}","cache_control":{{"type":"ephemeral","ttl":"1h"}}}}],"messages":[{{"role":"user","content":"hi"}}]}}"#
+            )
+        };
+        for identity in [CLI_IDENTITY, SDK_CLI_IDENTITY, AGENT_SDK_IDENTITY] {
+            let out = install_system(body(identity), &plan(true));
+            assert_eq!(
+                rawjson::get(&out, "system.1.cache_control").json(),
+                r#"{"type":"ephemeral","ttl":"1h"}"#,
+                "{out}"
+            );
+            assert_eq!(rawjson::string(&out, "system.1.text"), CLI_IDENTITY);
+        }
+        let unmarked = body(CLI_IDENTITY).replace(r#","cache_control":{"type":"ephemeral","ttl":"1h"}"#, "");
+        assert!(!rawjson::get(&install_system(unmarked, &plan(true)), "system.1.cache_control").exists());
+        let default = install_system(body(SDK_CLI_IDENTITY), &plan(false));
+        assert_eq!(
+            rawjson::get(&default, "system.1.cache_control").json(),
+            r#"{"type":"ephemeral"}"#
+        );
+    }
+
+    /// Go v8.1.31's `ensureClaudeSDKCLIEmptyToolsDoc` on the same bodies: a moved member
+    /// is re-appended as `"key":value` and the whitespace around a deleted one is what
+    /// sjson's delete leaves, so these bytes are Go's.
+    #[test]
+    fn sdk_cli_empty_tools_matches_go_bytes() {
+        for (input, go) in [
+            (
+                r#"{"model":"m","system":"s","messages":[],"metadata":{}}"#,
+                r#"{"model":"m","system":"s","tools":[],"messages":[],"metadata":{}}"#,
+            ),
+            (
+                "{ \"model\" : \"m\" ,\n \"system\":\"s\" ,\n  \"messages\" : [] ,\n \"metadata\" : {}\n}",
+                "{ \"model\" : \"m\" ,\n \"system\":\"s\"  \n,\"tools\":[],\"messages\":[],\"metadata\":{}}",
+            ),
+            (
+                "{\"metadata\":{}, \"system\":\"s\"  }",
+                "{ \"system\":\"s\"  ,\"tools\":[],\"metadata\":{}}",
+            ),
+            (
+                "{\"a\":1,\"system\":\"s\",\"b\":2 ,\t\"c\":3   }",
+                "{\"a\":1,\"system\":\"s\"    ,\"tools\":[],\"b\":2,\"c\":3}",
+            ),
+            (
+                "  {\"system\":\"s\",\"b\":2}  \n",
+                "{\"system\":\"s\",\"tools\":[],\"b\":2}",
+            ),
+        ] {
+            assert_eq!(ensure_sdk_cli_empty_tools(input.to_owned()).unwrap(), go, "{input:?}");
+        }
+    }
 
     /// Go's reorder runs up to `MAX_MOVED_MEMBERS` moved members; past that, a body the
     /// Messages API would refuse anyway gets `tools` last in one pass.
