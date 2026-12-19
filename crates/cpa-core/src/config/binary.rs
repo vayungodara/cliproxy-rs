@@ -71,23 +71,7 @@ pub(super) fn decode(text: &str, value: &mut Value, literals: Option<&[&str]>, m
     {
         return Ok(());
     }
-    let mut walk = Walk {
-        events: events(text)?.into_iter(),
-        defined: HashSet::new(),
-        sequences: HashSet::new(),
-        anchors: HashMap::new(),
-        anchored: 0,
-        last_field: None,
-        literals: literals.map(|at| at.iter().map(|k| Some(Rc::from(*k))).collect()),
-        keys: Vec::new(),
-        found: Vec::new(),
-        copies: 0,
-        visits: 0,
-        mode,
-    };
-    if let Some(root) = walk.events.next() {
-        walk.node(root, &mut Vec::new(), false)?;
-    }
+    let walk = Walk::run(text, literals, mode)?;
     // Go reads a plugin's pin from the raw node (pluginhost `yamlScalarString`), so a
     // `!!binary` pin, aliased or merged in too, keeps its base64 text there and fails
     // the version grammar; refused rather than read decoded.
@@ -106,6 +90,20 @@ pub(super) fn decode(text: &str, value: &mut Value, literals: Option<&[&str]>, m
     // Paths are entry or item positions; patch them in one ordered pass.
     found.sort_by(|a, b| a.path.cmp(&b.path));
     apply(value, 0, &found)
+}
+
+/// Go `parseDisableImageGenerationNode` reads a mode's source text, where serde_yaml_ng
+/// reads `0x1` as the number 1: refuses a config file whose `disable-image-generation`
+/// spelling Go refuses. The document keeps the YAML type ([`super::schema::image_mode`]).
+pub(super) fn check_image_modes(text: &str) -> anyhow::Result<()> {
+    if !text.contains("disable-image-generation") {
+        return Ok(());
+    }
+    let walk = Walk::run(text, Some(&[]), Mode::ImageModes)?;
+    for found in walk.found.iter().filter(|f| f.kind == Kind::Literal(true)) {
+        super::schema::image_mode(&found.value).map_err(anyhow::Error::msg)?;
+    }
+    Ok(())
 }
 
 /// Whether `value` holds a `<<` key or a mapping or sequence used as a key (whose own
@@ -222,6 +220,11 @@ fn named<K: AsRef<str>>(keys: &[Option<K>]) -> Vec<Option<&str>> {
 /// `match`/`not-match` values, which reach requests with them.
 fn literal_field<K: AsRef<str>>(keys: &[Option<K>]) -> bool {
     super::schema::is_string(&super::document::v8_path(&named(keys)))
+}
+
+/// Whether the scalar at `keys` is a `disable-image-generation` mode.
+fn image_mode_field<K: AsRef<str>>(keys: &[Option<K>]) -> bool {
+    super::schema::is_image_mode(&super::document::v8_path(&named(keys)))
 }
 
 /// Whether `keys` lead into a `plugins.configs` entry.
@@ -535,6 +538,9 @@ pub(super) enum Mode {
     /// Literals are the scalars of plugin configs, as Go hands a plugin its raw node,
     /// tagged [`PLAIN`]: `007` is a string to serde_yaml_ng too, but quoted it is another.
     Plugins,
+    /// A config file read only for its `disable-image-generation` spellings: literals
+    /// are those modes ([`check_image_modes`]).
+    ImageModes,
 }
 
 /// The tag of a plain scalar's text in [`Mode::Plugins`].
@@ -566,6 +572,28 @@ pub fn double_quoted(text: &str) -> String {
 }
 
 impl Walk {
+    /// Walks every node of `text`.
+    fn run(text: &str, literals: Option<&[&str]>, mode: Mode) -> anyhow::Result<Self> {
+        let mut walk = Walk {
+            events: events(text)?.into_iter(),
+            defined: HashSet::new(),
+            sequences: HashSet::new(),
+            anchors: HashMap::new(),
+            anchored: 0,
+            last_field: None,
+            literals: literals.map(|at| at.iter().map(|k| Some(Rc::from(*k))).collect()),
+            keys: Vec::new(),
+            found: Vec::new(),
+            copies: 0,
+            visits: 0,
+            mode,
+        };
+        if let Some(root) = walk.events.next() {
+            walk.node(root, &mut Vec::new(), false)?;
+        }
+        Ok(walk)
+    }
+
     fn next(&mut self) -> anyhow::Result<Event> {
         self.events.next().context("config YAML ended early")
     }
@@ -609,6 +637,8 @@ impl Walk {
             _ => {
                 let field = if self.mode == Mode::Plugins {
                     plugin_config(keys)
+                } else if self.mode == Mode::ImageModes {
+                    image_mode_field(&[at.as_slice(), keys].concat())
                 } else if at.is_empty() {
                     literal_field(keys)
                 } else {

@@ -391,6 +391,7 @@ impl ConfigDocument {
                 insert_missing(&mut root, current, value)?;
             }
         }
+        move_empty_structs(&mut root)?;
         for (old, family) in FAMILIES {
             if let Some(value) = root.remove(*old) {
                 let groups = legacy_groups(value, family)?;
@@ -944,9 +945,8 @@ fn merge(dst: &mut Value, src: Value) {
     }
 }
 
-/// Go `NormalizeV8ConfigAliases`' moves: historical client and shared spellings go
-/// to their canonical paths, where a present value wins; an empty or null historical
-/// container becomes an empty canonical one.
+/// Go `NormalizeV8ConfigAliases`' leaf moves: historical client and shared spellings
+/// go to their canonical paths, where a present value wins.
 fn move_aliases(root: &mut Mapping) -> anyhow::Result<()> {
     for (old, current) in CLIENT_PATHS.iter().chain(SHARED_PATHS) {
         if let Some(value) = lookup(root, old).cloned() {
@@ -954,6 +954,13 @@ fn move_aliases(root: &mut Mapping) -> anyhow::Result<()> {
             insert_missing(root, current, value)?;
         }
     }
+    Ok(())
+}
+
+/// Go `v8SharedStructPaths`, after every leaf has moved (Go v8.1.31 `config_v8.go`):
+/// a leaf migrated into an empty `oauth.providers.claude` populates it, so only a
+/// container still empty or null becomes an empty canonical one.
+fn move_empty_structs(root: &mut Mapping) -> anyhow::Result<()> {
     for (old, current) in SHARED_STRUCTS {
         match lookup(root, old) {
             None => continue,

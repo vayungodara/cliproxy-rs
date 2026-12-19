@@ -108,9 +108,19 @@ pub fn coerce_typed_scalars(value: &mut Value) {
 }
 
 /// Whether the v8 path `keys` (a field or map key, or `None` for a list item, per step)
-/// is a Go `string`, which yaml.v3 decodes any plain scalar into as its text, or a
-/// `disable-image-generation` mode, whose parser reads the scalar's source text.
+/// is a Go `string`, which yaml.v3 decodes any plain scalar into as its text.
 pub(super) fn is_string(keys: &[Option<&str>]) -> bool {
+    kind_at(keys) == Some("string")
+}
+
+/// Whether the v8 path `keys` is a `disable-image-generation` mode, whose Go parser
+/// reads the scalar's source text ([`super::binary::check_image_modes`]).
+pub(super) fn is_image_mode(keys: &[Option<&str>]) -> bool {
+    kind_at(keys) == Some("image-mode")
+}
+
+/// The leaf kind at the v8 path `keys`, such as `string`.
+fn kind_at(keys: &[Option<&str>]) -> Option<&'static str> {
     let mut schema = &*SCHEMA;
     for key in keys {
         schema = schema.get("optional").unwrap_or(schema);
@@ -118,13 +128,9 @@ pub(super) fn is_string(keys: &[Option<&str>]) -> bool {
             None => schema.get("list"),
             Some(key) => schema.get("map").or_else(|| schema.get("fields")?.get(*key)),
         };
-        let Some(next) = next else { return false };
-        schema = next;
+        schema = next?;
     }
-    matches!(
-        schema.get("optional").unwrap_or(schema).as_str(),
-        Some("string" | "image-mode")
-    )
+    schema.get("optional").unwrap_or(schema).as_str()
 }
 
 pub(super) fn is_struct(path: &str) -> bool {
@@ -143,11 +149,10 @@ fn walk(value: &Value, schema: &Schema, path: &str, strict: bool) -> anyhow::Res
         // Routing is shared with the legacy layout, and `models` is no v8 path parent:
         // Go decodes null into their zero structs. yaml.v3 skips the web search result
         // cache's own unmarshaler for null, which leaves its zero config.
-        // yaml.v3 decodes a null rule into a zero rule, which never matches (Vertex's
-        // sanitizer drops it), so `request-scoped-errors: [null]` is an empty override.
-        let null_rule = path
-            .rsplit_once('.')
-            .is_some_and(|(_, last)| last.starts_with("request-scoped-errors[") && last.ends_with(']'));
+        // yaml.v3 decodes a null `RequestScopedErrorRule` list item (on an API key or
+        // group, or in an `oauth.request-scoped-errors` channel) into a zero rule, which
+        // the sanitizers drop: `[null]` is an empty override.
+        let null_rule = path.ends_with(']') && schema.pointer("/fields/match-regexr").is_some();
         if schema.get("fields").is_some()
             && !null_rule
             && !matches!(
@@ -163,7 +168,7 @@ fn walk(value: &Value, schema: &Schema, path: &str, strict: bool) -> anyhow::Res
         return Ok(());
     }
     if let Some(kind) = schema.as_str() {
-        if kind == "image-mode" && !value.is_number() {
+        if kind == "image-mode" {
             return image_mode(value).map(drop).map_err(anyhow::Error::msg);
         }
         let valid = match kind {
@@ -180,8 +185,6 @@ fn walk(value: &Value, schema: &Schema, path: &str, strict: bool) -> anyhow::Res
             "duration" => value
                 .as_str()
                 .is_some_and(|s| super::validate::parse_duration(s).is_some()),
-            // yaml.v3 hands the number's own text to the mode parser.
-            "image-mode" => false,
             _ => false,
         };
         if !valid {
@@ -465,14 +468,20 @@ pub(super) fn zero_at(doc: &mut Value, path: &str) {
 /// selects, as `false`, `true`, `"chat"` or `"passthrough"`, or Go's error. Null is
 /// off; any other scalar is read as text, lowercased and trimmed.
 ///
-/// A config file's plain scalars arrive here as their source text ([`is_string`]), so
-/// `1` is `true` but `0x1` and `1.0` are errors, as in Go. A JSON number from a
-/// management write has no source text and is refused (`has an invalid type`).
-fn image_mode(value: &Value) -> Result<Value, String> {
+/// The document keeps the scalar's YAML type; a number counts as the text `0` or `1`
+/// it is when written in JSON (Go reads a JSON body's number by its text). A config
+/// file's source spelling is checked first ([`super::binary::check_image_modes`]), so
+/// `0x1` and `1.0` fail as in Go.
+pub(super) fn image_mode(value: &Value) -> Result<Value, String> {
     let text = match value {
         Value::Null => return Ok(Value::Bool(false)),
         Value::Bool(b) => return Ok(Value::Bool(*b)),
         Value::String(s) => s.go_lower(),
+        Value::Number(n) => match n.as_i64() {
+            Some(0) => return Ok(Value::Bool(false)),
+            Some(1) => return Ok(Value::Bool(true)),
+            _ => n.to_string(),
+        },
         _ => return Err("invalid disable-image-generation value".to_owned()),
     };
     let text = String::from_utf8_lossy(super::go_trim_space(text.as_bytes()));

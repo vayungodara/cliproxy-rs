@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 use serde_yaml_ng::{Mapping, Value};
 
@@ -322,6 +322,7 @@ pub fn config_value(text: &str) -> anyhow::Result<Value> {
     let mut value = parse_yaml(text)?;
     timestamp::refuse_wide_offsets(&value)?;
     binary::decode(text, &mut value, Some(&[]), binary::Mode::File)?;
+    binary::check_image_modes(text)?;
     Ok(value)
 }
 
@@ -980,25 +981,24 @@ fn decode(text: &str, mode: Decode) -> anyhow::Result<(Mapping, ConfigDocument)>
     Ok((root, document))
 }
 
-/// Go v8.1.31 `configuredServerID` (server_id.go): an explicit `server.server-id` is
-/// empty or a nonzero hyphenated UUID. cliproxy-rs never generates one.
-fn server_id(value: Option<&Value>) -> anyhow::Result<()> {
+/// Go v8.1.31 `configuredServerID` (server_id.go): whether an explicit
+/// `server.server-id` (the canonical document's `value`) is valid: absent, empty, or a
+/// nonzero hyphenated UUID. cliproxy-rs never generates one. Go refuses an invalid one
+/// at startup; cliproxy-rs, which ignored the field before v8.1, loads it with a
+/// warning and refuses only writes that set one (docs/DIFFERENCES-FROM-GO.md).
+pub fn server_id_valid(value: Option<&Value>) -> bool {
     let id = match value {
-        None | Some(Value::Null) => return Ok(()),
+        None | Some(Value::Null) => return true,
         Some(Value::String(s)) => s.trim(),
-        Some(_) => bail!("server.server-id must be a UUID string"),
+        Some(_) => return false,
     };
-    let uuid = id.len() == 36
-        && id.char_indices().all(|(i, c)| match i {
-            8 | 13 | 18 | 23 => c == '-',
-            _ => c.is_ascii_hexdigit(),
-        })
-        && id.chars().any(|c| c != '0' && c != '-');
-    ensure!(
-        id.is_empty() || uuid,
-        "server.server-id must be a nonzero hyphenated UUID"
-    );
-    Ok(())
+    id.is_empty()
+        || (id.len() == 36
+            && id.char_indices().all(|(i, c)| match i {
+                8 | 13 | 18 | 23 => c == '-',
+                _ => c.is_ascii_hexdigit(),
+            })
+            && id.chars().any(|c| c != '0' && c != '-'))
 }
 
 impl Config {
@@ -1010,6 +1010,9 @@ impl Config {
     /// bytes it parsed.
     pub fn load_text(path: &Path, text: &str) -> anyhow::Result<Self> {
         let mut config = Self::parse(text)?;
+        if !server_id_valid(config.document.get("server").and_then(|s| s.get("server-id"))) {
+            tracing::warn!("config: server.server-id is not a UUID; CLIProxyAPI v8.1 refuses to start with it");
+        }
         for key in config.unsupported_keys() {
             tracing::warn!("config: {key} (CLIProxyAPI v8.1) is not supported yet and has no effect");
         }
@@ -1072,7 +1075,6 @@ impl Config {
         };
         trusted::validate(&trusted_proxies)?;
         validate::go_custom(document.value())?;
-        server_id(lookup(canonical, "server.server-id"))?;
         let oauth_only = schema::oauth_only_paths(&Value::Mapping(root.clone()));
         let plugin_configs = plugin_configs(text, &root);
         Ok(Config {
@@ -2232,6 +2234,20 @@ api-keys:
             "{:?}",
             vertex.metadata
         );
+    }
+
+    /// Go v8.1.31 migrates leaves before empty containers: a legacy
+    /// `claude.oauth-include-create-api-key` fills an empty `oauth.providers.claude`
+    /// instead of that container moving to `upstream.claude`.
+    #[test]
+    fn v81_leaf_fills_an_empty_claude_container() {
+        let text = "claude: {oauth-include-create-api-key: false}\noauth: {providers: {claude: {}}}\n";
+        let doc = ConfigDocument::parse(text).unwrap();
+        let want: Value = serde_yaml_ng::from_str(
+            "oauth: {providers: {claude: {oauth-include-create-api-key: false}}}\nconfig-version: 8\n",
+        )
+        .unwrap();
+        assert_eq!(doc.value(), &want, "{}", doc.yaml().unwrap());
     }
 
     /// Go v8.1.31 `buildV8Paths`: the new flat legacy keys move to their v8 paths, and a

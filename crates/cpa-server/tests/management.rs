@@ -1008,6 +1008,31 @@ async fn claude_oauth_include_create_api_key_survives_unrelated_writes() {
     server.abort();
 }
 
+/// Upgrade from 0.4.7, which ignored unknown server fields: a file with a non-UUID
+/// `server.server-id` still loads (with a warning), and an unrelated v8 write keeps it.
+/// Go refuses it at startup (docs/DIFFERENCES-FROM-GO.md).
+#[tokio::test]
+async fn existing_invalid_server_id_survives_load_and_unrelated_writes() {
+    let f = Fixture::new("server-id-upgrade");
+    let path = f.dir.join("config.yaml");
+    let text = f.file().replacen("  port: 0", "  port: 0\n  server-id: edge-west", 1);
+    std::fs::write(&path, &text).unwrap();
+    cpa_core::config::Config::load(&path).unwrap();
+    let (base, server) = f.server().await;
+    let r = wreq::Client::new()
+        .patch(format!("{base}/v8/management/config"))
+        .bearer_auth("fake-management-only")
+        .body(r#"{"observability":{"logs":{"debug":true}}}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    let file: serde_yaml_ng::Value = serde_yaml_ng::from_str(&f.file()).unwrap();
+    assert_eq!(file["server"]["server-id"].as_str(), Some("edge-west"), "{}", f.file());
+    assert_eq!(file["observability"]["logs"]["debug"], serde_yaml_ng::Value::Bool(true));
+    server.abort();
+}
+
 /// Go v8.1.31 `configuredServerID`: an explicit `server.server-id` must be a nonzero
 /// hyphenated UUID, so a v8 write cannot save one Go refuses at startup. An empty one
 /// is allowed and none is generated.
@@ -5415,6 +5440,98 @@ async fn config_v8_field_updates_keep_comments() {
             server.abort();
         }
     }
+}
+
+/// yaml.v3 decodes a null rule into a zero rule, which the sanitizers drop: `[null,
+/// rule]` loads, in `oauth.request-scoped-errors` and on API keys, and keeps the rule.
+#[test]
+fn null_request_scoped_error_items_load_and_keep_the_valid_rule() {
+    let rule = "{status: 429, match: [quota], action: stop}";
+    let cfg = cpa_core::config::Config::parse(&format!(
+        "oauth:\n  request-scoped-errors:\n    codex: [null, {rule}]\n\
+         api-keys:\n  codex:\n    - base-url: https://codex.invalid\n      request-scoped-errors: [null, {rule}]\n      keys: [{{api-key: ck}}]\n"
+    ))
+    .unwrap();
+    let policy = cpa_server::management::policy(&cfg);
+    let codex = &policy.oauth_request_scoped_errors["codex"];
+    assert_eq!(codex.len(), 1);
+    assert_eq!((codex[0].status, codex[0].action.as_str()), (429, "stop"));
+    let creds = cpa_core::config::credentials::from_config(&cfg);
+    let key = creds.iter().find(|c| c.provider == "codex").unwrap();
+    let rules = key.metadata["request_scoped_errors"].as_array().unwrap();
+    assert!(rules.iter().any(|r| r["status"] == 429), "{rules:?}");
+}
+
+/// Go reads a JSON body as YAML nodes, so `disable-image-generation` takes `1` and `0`
+/// (and refuses `1.0`) through v8 writes, and the saved scalar keeps its JSON type.
+#[tokio::test]
+async fn image_mode_writes_take_numeric_spellings() {
+    let f = Fixture::new("image-mode-writes");
+    let (base, server) = f.server().await;
+    let at = "/v8/management/config/multimedia/disable-image-generation";
+    for (body, want) in [
+        ("1", Some("1")),
+        ("0", Some("0")),
+        ("1.0", None),
+        (r#""sometimes""#, None),
+        ("true", Some("true")),
+    ] {
+        let (status, text) = call(&base, wreq::Method::PUT, at, body).await;
+        match want {
+            Some(read) => {
+                assert_eq!(status, 200, "{body}: {text}");
+                assert_eq!(call(&base, wreq::Method::GET, at, "").await.1, read, "{body}");
+            }
+            // Go's ParseConfigBytes refuses the mode (422), as for `"sometimes"`.
+            None => assert_eq!(status, 422, "{body}: {text}"),
+        }
+    }
+    let group = r#"[{"name":"c","base-url":"https://codex.invalid","disable-image-generation":1,"keys":[{"api-key":"ck","disable-image-generation":0}]}]"#;
+    let (status, text) = call(&base, wreq::Method::PUT, "/v8/management/config/api-keys/codex", group).await;
+    assert_eq!(status, 200, "{text}");
+    let (_, read) = call(&base, wreq::Method::GET, "/v8/management/config/api-keys/codex", "").await;
+    let read: Value = serde_json::from_str(&read).unwrap();
+    assert_eq!(read[0]["disable-image-generation"], json!(1), "{read}");
+    assert_eq!(read[0]["keys"][0]["disable-image-generation"], json!(0), "{read}");
+    server.abort();
+}
+
+/// A flat file's `disable-image-generation: false` keeps its bool type when an unrelated
+/// write migrates it to v8.
+#[tokio::test]
+async fn migrated_image_mode_keeps_its_bool_type() {
+    // A flow-mapping file cannot be migrated line by line, so the save renders values.
+    let f = Fixture::from_yaml("image-mode-migrate", |auth, hash| {
+        format!(
+            "{{port: 0, disable-image-generation: false, request-retry: 3, remote-management: {{secret-key: '{hash}'}}, auth-dir: {}}}\n",
+            auth.display()
+        )
+    });
+    let (base, server) = f.server().await;
+    let (status, text) = call(
+        &base,
+        wreq::Method::PATCH,
+        "/v8/management/config",
+        r#"{"routing":{"retry":{"request-retry":1}}}"#,
+    )
+    .await;
+    assert_eq!(status, 200, "{text}");
+    let (_, read) = call(
+        &base,
+        wreq::Method::GET,
+        "/v8/management/config/multimedia/disable-image-generation",
+        "",
+    )
+    .await;
+    assert_eq!(read, "false", "{}", f.file());
+    let file: serde_yaml_ng::Value = serde_yaml_ng::from_str(&f.file()).unwrap();
+    assert_eq!(
+        file["multimedia"]["disable-image-generation"],
+        serde_yaml_ng::Value::Bool(false),
+        "{}",
+        f.file()
+    );
+    server.abort();
 }
 
 /// Go `TestV0SetterSavesByExistingVersion` (legacy case) and
