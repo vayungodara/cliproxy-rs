@@ -490,10 +490,8 @@ async fn failover_stop_rules_and_cooldown_contracts() {
     )
     .await;
     assert_eq!(status, 429);
-    assert!(
-        headers.get("retry-after").is_none(),
-        "raw upstream 429s carry no Retry-After"
-    );
+    let upstream_retry: u64 = headers["retry-after"].to_str().unwrap().parse().unwrap();
+    assert!((31..=60).contains(&upstream_retry));
     assert!(text.contains("slow down"), "{text}");
     let (status, headers, text) = post(
         &p.url,
@@ -503,8 +501,11 @@ async fn failover_stop_rules_and_cooldown_contracts() {
     .await;
     assert_eq!(status, 429);
     let retry: u64 = headers["retry-after"].to_str().unwrap().parse().unwrap();
-    // The Claude executor adds its quota fuzz on top of the upstream 30s.
-    assert!(retry >= 30, "{retry}");
+    // Allow time for the second request on a busy runner.
+    assert!(
+        retry <= upstream_retry && upstream_retry - retry <= 5,
+        "{retry} vs {upstream_retry}"
+    );
     let cooldown: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(cooldown["error"]["code"], "model_cooldown");
     assert_eq!(cooldown["error"]["provider"], "claude");

@@ -6,6 +6,7 @@ use crate::{
     common::{self, go_lower, go_upper, now_nanos, restore_sanitized_tool_name, trim_space},
     stream::GoStream,
 };
+use cpa_common::gostr::GoStr;
 use cpa_common::json::{self as gj, Res};
 use std::{
     collections::HashMap,
@@ -226,7 +227,8 @@ impl State {
             let reason = if self.saw_tool_call.get(&index).copied().unwrap_or(false) {
                 "tool_calls"
             } else if upstream == b"MAX_TOKENS" {
-                "max_tokens"
+                // v8.1 07290e18: OpenAI's value for an output token limit.
+                "length"
             } else {
                 "stop"
             };
@@ -257,7 +259,9 @@ pub fn non_stream(ctx: &ResponseCtx<'_>, raw: &[u8]) -> Result<Vec<u8>, Error> {
         let finish = candidate.get("finishReason");
         if finish.exists() {
             let reason = go_lower(&finish.bytes());
-            gj::set_str(&mut choice, "finish_reason", &reason);
+            // v8.1 07290e18: `strings.EqualFold(strings.TrimSpace(fr), "MAX_TOKENS")`.
+            let length = String::from_utf8_lossy(trim_space(&finish.bytes())).go_eq_fold("MAX_TOKENS");
+            gj::set_str(&mut choice, "finish_reason", if length { b"length".as_slice() } else { &reason });
             gj::set_str(&mut choice, "native_finish_reason", &reason);
         }
         let parts = candidate.get("content.parts");

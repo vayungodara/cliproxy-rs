@@ -2,9 +2,10 @@
 //! for models.json, the Codex client catalog and the Devin catalog. Each reads its
 //! effective source ([`effective_sources`]) now and every three hours, validates what it
 //! read, and publishes it only while that source is still the configured one. A failed
-//! read or an invalid catalog keeps the last valid one. A config reload that changes a
-//! source switches the updater at once; a read still running for the old source is
-//! dropped.
+//! read or an invalid catalog keeps the last valid one and is tried again after 30
+//! seconds, then at doubling intervals up to 10 minutes; Go waits the three hours. A
+//! config reload that changes a source switches the updater at once; a read still
+//! running for the old source is dropped.
 //!
 //! A source is an absolute local path, an http(s) URL, empty for the router-for-me
 //! downloads, `embed` (the catalog built into the binary, published once) or `disabled`
@@ -45,6 +46,11 @@ const DEVIN_URLS: [&str; 2] = [
 
 /// Go `ModelsRefreshInterval`.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(3 * 3600);
+/// The wait after a failed read, doubled after each further failure up to [`RETRY_MAX`]:
+/// a service that starts before the network is up must not keep the built-in catalog
+/// for three hours.
+const RETRY_MIN: Duration = Duration::from_secs(30);
+const RETRY_MAX: Duration = Duration::from_secs(600);
 /// Go `maxCodexClientModelsSize`, the cap on every catalog read.
 const MAX_SIZE: usize = 8 << 20;
 // ponytail: Go's DefaultClient has no timeout, so a stalled source holds its updater
@@ -55,9 +61,11 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const EMBED: &str = "embed";
 const DISABLED: &str = "disabled";
 
-type Fetch = Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send>> + Send + Sync>;
-type Publish = Box<dyn Fn(&[u8]) -> Result<(), String> + Send + Sync>;
-type Validate = fn(&[u8]) -> Result<(), String>;
+/// Reads a source: what its catalog checked into, or why each candidate failed.
+type FetchOf<T> = Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<T, Vec<ReadError>>> + Send>> + Send + Sync>;
+/// Installs a catalog that passed its check, so a read catalog is parsed once.
+type Publication = Box<dyn FnOnce() -> Result<(), String> + Send>;
+type Fetch = FetchOf<Publication>;
 
 /// A service lifetime (the context Go hands `StartModelCatalogUpdaters`): cancelling it
 /// stops every loop started under it, and a reload after that starts nothing.
@@ -91,16 +99,14 @@ pub(crate) struct Updater {
     /// The empty source is configured but waits for [`Updater::wake`].
     pending: AtomicBool,
     fetch: Fetch,
-    publish: Publish,
 }
 
 impl Updater {
-    fn new(fetch: Fetch, publish: Publish) -> Arc<Self> {
+    fn new(fetch: Fetch) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::default(),
             pending: AtomicBool::new(false),
             fetch,
-            publish,
         })
     }
 
@@ -150,46 +156,56 @@ impl Updater {
         let this = self.clone();
         tokio::spawn(async move {
             let run = async {
-                this.refresh(&token, &source, generation).await;
-                if source == EMBED {
-                    return;
-                }
-                let start = tokio::time::Instant::now() + REFRESH_INTERVAL;
-                let mut ticker = tokio::time::interval_at(start, REFRESH_INTERVAL);
+                let mut retry = RETRY_MIN;
                 loop {
-                    ticker.tick().await;
-                    this.refresh(&token, &source, generation).await;
+                    let refreshed = this.refresh(&token, &source, generation).await;
+                    if source == EMBED {
+                        return;
+                    }
+                    // Go waits for its three-hour ticker after a failure too
+                    // (docs/DIFFERENCES-FROM-GO.md, model catalog retries).
+                    let wait = if refreshed {
+                        retry = RETRY_MIN;
+                        REFRESH_INTERVAL
+                    } else {
+                        let wait = retry;
+                        retry = (retry * 2).min(RETRY_MAX);
+                        wait
+                    };
+                    tokio::time::sleep(wait).await;
                 }
             };
             token.run_until_cancelled(run).await;
         });
     }
 
-    /// Go `catalogUpdater.refresh`: publishes only while `generation` is current.
-    async fn refresh(&self, token: &CancellationToken, source: &str, generation: u64) {
-        let data = match (self.fetch)(source.to_owned()).await {
-            Ok(data) => data,
-            Err(_) => {
+    /// Go `catalogUpdater.refresh`: publishes only while `generation` is current. False
+    /// when the read failed or its catalog was rejected.
+    async fn refresh(&self, token: &CancellationToken, source: &str, generation: u64) -> bool {
+        let publication = match (self.fetch)(source.to_owned()).await {
+            Ok(publication) => publication,
+            Err(reasons) => {
                 if !token.is_cancelled() {
-                    tracing::warn!("model catalog refresh failed; keeping last valid catalog");
+                    tracing::warn!(?reasons, "model catalog refresh failed; keeping last valid catalog");
                 }
-                return;
+                return false;
             }
         };
         let state = self.lock();
         if state.generation != generation || token.is_cancelled() {
-            return;
+            return true;
         }
-        let published = (self.publish)(&data);
+        let published = publication();
         drop(state);
         if published.is_err() {
             tracing::warn!("model catalog rejected; keeping last valid catalog");
         }
+        published.is_ok()
     }
 }
 
 /// Why one catalog source failed. Only this category is logged: the source, an error
-/// text or a redirect target can carry credentials (Go logs nothing more either).
+/// text or a redirect target can carry credentials (Go logs no reason).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReadError {
     File,
@@ -251,28 +267,38 @@ async fn read_source(source: &str) -> Result<Vec<u8>, ReadError> {
 
 /// Go `catalogFetcher`: `embed` is the built-in catalog, the empty source tries
 /// `defaults` in order, and any other source is the only one tried. A candidate must
-/// pass `validate`.
-fn fetcher(embedded: &'static [u8], defaults: Vec<String>, validate: Validate) -> Fetch {
+/// pass `check`, and the fetcher returns what it checked into.
+fn fetcher<T: Send + 'static>(
+    embedded: impl Fn() -> T + Send + Sync + 'static,
+    defaults: Vec<String>,
+    check: fn(Vec<u8>) -> Result<T, String>,
+) -> FetchOf<T> {
     let defaults: Arc<[String]> = defaults.into();
+    let embedded = Arc::new(embedded);
     Arc::new(move |source: String| {
         let defaults = defaults.clone();
+        let embedded = embedded.clone();
         Box::pin(async move {
             if source == EMBED {
-                return Ok(embedded.to_vec());
+                return Ok(embedded());
             }
             let candidates = if source.is_empty() {
                 defaults.to_vec()
             } else {
                 vec![source]
             };
+            let mut reasons = Vec::new();
             for candidate in candidates {
                 let read = read_source(&candidate).await;
-                match read.and_then(|data| validate(&data).map(|()| data).map_err(|_| ReadError::Invalid)) {
-                    Ok(data) => return Ok(data),
-                    Err(reason) => tracing::debug!(?reason, "model catalog source failed"),
+                match read.and_then(|data| check(data).map_err(|_| ReadError::Invalid)) {
+                    Ok(checked) => return Ok(checked),
+                    Err(reason) => {
+                        tracing::debug!(?reason, "model catalog source failed");
+                        reasons.push(reason);
+                    }
                 }
             }
-            Err("no valid model catalog source".to_owned())
+            Err(reasons)
         })
     })
 }
@@ -281,15 +307,25 @@ fn owned(urls: &[&str]) -> Vec<String> {
     urls.iter().map(|u| (*u).to_owned()).collect()
 }
 
+fn publication(publish: impl FnOnce() -> Result<(), String> + Send + 'static) -> Publication {
+    Box::new(publish)
+}
+
 fn general_fetcher(defaults: Vec<String>) -> Fetch {
-    fetcher(cpa_core::registry::MODELS_JSON.as_bytes(), defaults, |data| {
-        cpa_core::registry::validate_catalog_json(&String::from_utf8_lossy(data))
-    })
+    use cpa_core::registry::{check_catalog, publish_catalog, restore_embedded_catalog};
+    fetcher(
+        || publication(|| publish_general(restore_embedded_catalog())),
+        defaults,
+        |data| {
+            let checked = check_catalog(&String::from_utf8_lossy(&data))?;
+            Ok(publication(move || publish_general(publish_catalog(checked))))
+        },
+    )
 }
 
 /// Go `publishCatalogBytes`: a changed section rebuilds the registries that use it.
-fn publish_general(data: &[u8]) -> Result<(), String> {
-    let changed = cpa_core::registry::refresh_catalog(&String::from_utf8_lossy(data))?;
+fn publish_general(changed: Result<Vec<String>, String>) -> Result<(), String> {
+    let changed = changed?;
     if !changed.is_empty() {
         tracing::info!("model catalog updated, changes detected for providers: {changed:?}");
     }
@@ -297,23 +333,30 @@ fn publish_general(data: &[u8]) -> Result<(), String> {
 }
 
 /// The process-wide updaters: models.json, the Codex client catalog, the Devin catalog.
+/// `embed` publishes nothing while the built-in catalog is still the one in use.
+// ponytail: the Codex and Devin loads still validate a read catalog again after the
+// fetcher's check; carry their checked models like models.json's if their reads matter.
 static CATALOGS: LazyLock<[Arc<Updater>; 3]> = LazyLock::new(|| {
+    use cpa_common::codex_catalog;
+    use cpa_core::registry::devin;
     [
-        Updater::new(general_fetcher(owned(&MODELS_URLS)), Box::new(publish_general)),
-        Updater::new(
-            fetcher(
-                cpa_common::codex_client::CLIENT_MODELS_JSON.as_bytes(),
-                owned(&CODEX_URLS),
-                cpa_common::codex_catalog::validate,
-            ),
-            Box::new(|data| cpa_common::codex_catalog::load(data).map(drop)),
-        ),
-        Updater::new(
-            fetcher(cpa_core::registry::devin::EMBEDDED, owned(&DEVIN_URLS), |data| {
-                cpa_core::registry::devin::validate(data).map(drop)
-            }),
-            Box::new(|data| cpa_core::registry::devin::global().load(data, "catalog").map(drop)),
-        ),
+        Updater::new(general_fetcher(owned(&MODELS_URLS))),
+        Updater::new(fetcher(
+            || publication(|| codex_catalog::restore_embedded().map(drop)),
+            owned(&CODEX_URLS),
+            |data| {
+                codex_catalog::validate(&data)?;
+                Ok(publication(move || codex_catalog::load(&data).map(drop)))
+            },
+        )),
+        Updater::new(fetcher(
+            || publication(|| devin::restore_embedded().map(drop)),
+            owned(&DEVIN_URLS),
+            |data| {
+                devin::validate(&data)?;
+                Ok(publication(move || devin::global().load(&data, "catalog").map(drop)))
+            },
+        )),
     ]
 });
 
@@ -463,12 +506,12 @@ fn test_runtime(rt: &Runtime) -> bool {
 /// empty source's reader with other defaults). For tests against local mocks.
 pub async fn refresh(urls: &[String]) {
     match general_fetcher(urls.to_vec())(String::new()).await {
-        Ok(data) => {
-            if publish_general(&data).is_err() {
+        Ok(publish) => {
+            if publish().is_err() {
                 tracing::warn!("model catalog rejected; keeping last valid catalog");
             }
         }
-        Err(_) => tracing::warn!("model catalog refresh failed; keeping last valid catalog"),
+        Err(reasons) => tracing::warn!(?reasons, "model catalog refresh failed; keeping last valid catalog"),
     }
 }
 
@@ -477,16 +520,31 @@ mod tests {
     use super::*;
     use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
+    type Bytes = FetchOf<Vec<u8>>;
+    type Publish = Box<dyn Fn(&[u8]) -> Result<(), String> + Send + Sync>;
+
+    /// An updater that publishes what `fetch` read with `publish`.
+    fn updater(fetch: Bytes, publish: Publish) -> Arc<Updater> {
+        let publish = Arc::new(publish);
+        Updater::new(Arc::new(move |source| {
+            let (read, publish) = (fetch(source), publish.clone());
+            Box::pin(async move {
+                let data = read.await?;
+                Ok(publication(move || publish(&data)))
+            })
+        }))
+    }
+
     /// An updater whose read returns the source's name and whose publications arrive on
     /// the returned channel.
     fn echo() -> (Arc<Updater>, UnboundedReceiver<String>) {
         let (tx, rx) = unbounded_channel();
-        let fetch: Fetch = Arc::new(|source: String| Box::pin(async move { Ok(source.into_bytes()) }));
+        let fetch: Bytes = Arc::new(|source: String| Box::pin(async move { Ok(source.into_bytes()) }));
         let publish: Publish = Box::new(move |data| {
             tx.send(String::from_utf8_lossy(data).into_owned()).unwrap();
             Ok(())
         });
-        (Updater::new(fetch, publish), rx)
+        (updater(fetch, publish), rx)
     }
 
     async fn next(rx: &mut UnboundedReceiver<String>) -> String {
@@ -546,7 +604,7 @@ mod tests {
         let started_tx = Mutex::new(Some(started_tx));
         let release = Arc::new(tokio::sync::Notify::new());
         let held = release.clone();
-        let fetch: Fetch = Arc::new(move |source: String| {
+        let fetch: Bytes = Arc::new(move |source: String| {
             let started = (source == "old").then(|| started_tx.lock().unwrap().take()).flatten();
             let release = held.clone();
             Box::pin(async move {
@@ -558,7 +616,7 @@ mod tests {
             })
         });
         let (tx, mut published) = unbounded_channel();
-        let u = Updater::new(
+        let u = updater(
             fetch,
             Box::new(move |data| {
                 tx.send(String::from_utf8_lossy(data).into_owned()).unwrap();
@@ -585,9 +643,9 @@ mod tests {
     #[tokio::test]
     async fn failures_keep_the_last_valid_catalog_and_disabled_reads_nothing() {
         let last = Arc::new(Mutex::new("last valid".to_owned()));
-        let keep = |fetch: Fetch, ok: bool| {
+        let keep = |fetch: Bytes, ok: bool| {
             let last = last.clone();
-            Updater::new(
+            updater(
                 fetch,
                 Box::new(move |data| {
                     if !ok {
@@ -599,15 +657,15 @@ mod tests {
             )
         };
         let token = CancellationToken::new();
-        let unavailable: Fetch = Arc::new(|_| Box::pin(async { Err("unavailable".to_owned()) }));
+        let unavailable: Bytes = Arc::new(|_| Box::pin(async { Err(vec![ReadError::Request]) }));
         keep(unavailable, true).refresh(&token, "", 0).await;
-        let invalid: Fetch = Arc::new(|_| Box::pin(async { Ok(b"invalid".to_vec()) }));
+        let invalid: Bytes = Arc::new(|_| Box::pin(async { Ok(b"invalid".to_vec()) }));
         keep(invalid, false).refresh(&token, "", 0).await;
         assert_eq!(*last.lock().unwrap(), "last valid");
 
         let reads = Arc::new(AtomicU64::new(0));
         let counted = reads.clone();
-        let fetch: Fetch = Arc::new(move |_| {
+        let fetch: Bytes = Arc::new(move |_| {
             counted.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { Ok(Vec::new()) })
         });
@@ -618,6 +676,63 @@ mod tests {
         assert_eq!((source(&u), reads.load(Ordering::SeqCst)), (DISABLED.to_owned(), 0));
     }
 
+    /// A read that fails or whose catalog is rejected (a service started before the
+    /// network was up) is tried again after 30 seconds, then after twice as long up to 10
+    /// minutes. The three-hour schedule runs from the read that succeeds, and a later
+    /// failure starts from 30 seconds again. Go waits three hours after any failure.
+    #[tokio::test(start_paused = true)]
+    async fn failed_reads_are_retried_before_the_next_scheduled_refresh() {
+        // The outcome of each read, in order.
+        let script = [
+            "down", "down", "down", "down", "down", "down", "rejected", "ok", "down", "ok",
+        ];
+        let started = tokio::time::Instant::now();
+        let (tx, mut events) = unbounded_channel();
+        let reads = AtomicU64::new(0);
+        let read_tx = tx.clone();
+        let fetch: Bytes = Arc::new(move |_| {
+            let outcome = script[reads.fetch_add(1, Ordering::SeqCst) as usize];
+            read_tx.send(("read", started.elapsed().as_secs())).unwrap();
+            Box::pin(async move {
+                if outcome == "down" {
+                    return Err(Default::default());
+                }
+                Ok(outcome.as_bytes().to_vec())
+            })
+        });
+        let publish: Publish = Box::new(move |data| {
+            if data == b"rejected" {
+                return Err("invalid".into());
+            }
+            tx.send(("published", started.elapsed().as_secs())).unwrap();
+            Ok(())
+        });
+        let lifetime = Lifetime::new();
+        updater(fetch, publish).configure(&lifetime, "https://example.com/catalog", false);
+        let mut seen = Vec::new();
+        for _ in 0..script.len() + 2 {
+            seen.push(events.recv().await.unwrap());
+        }
+        let refreshed = 2130 + 3 * 3600;
+        assert_eq!(
+            seen,
+            [
+                ("read", 0),
+                ("read", 30),
+                ("read", 90),
+                ("read", 210),
+                ("read", 450),
+                ("read", 930),
+                ("read", 1530),
+                ("read", 2130),
+                ("published", 2130),
+                ("read", refreshed),
+                ("read", refreshed + 30),
+                ("published", refreshed + 30),
+            ]
+        );
+    }
+
     /// Go TestCatalogFetcherSources over local mocks and files: `embed`, a URL and a
     /// path each serve their catalog; an invalid or missing explicit source fails without
     /// falling back to the defaults; the empty source reads the defaults; a file is
@@ -625,22 +740,21 @@ mod tests {
     #[tokio::test]
     async fn fetcher_reads_each_kind_of_source() {
         use axum::routing::get;
-        let catalogs: [(&str, &'static [u8], Validate); 3] = [
+        type Check = fn(Vec<u8>) -> Result<Vec<u8>, String>;
+        let catalogs: [(&str, &'static [u8], Check); 3] = [
             ("general", cpa_core::registry::MODELS_JSON.as_bytes(), |d| {
-                cpa_core::registry::validate_catalog_json(&String::from_utf8_lossy(d))
+                cpa_core::registry::check_catalog(&String::from_utf8_lossy(&d)).map(|_| d)
             }),
-            (
-                "codex",
-                cpa_common::codex_client::CLIENT_MODELS_JSON.as_bytes(),
-                cpa_common::codex_catalog::validate,
-            ),
+            ("codex", cpa_common::codex_client::CLIENT_MODELS_JSON.as_bytes(), |d| {
+                cpa_common::codex_catalog::validate(&d).map(|()| d)
+            }),
             ("devin", cpa_core::registry::devin::EMBEDDED, |d| {
-                cpa_core::registry::devin::validate(d).map(drop)
+                cpa_core::registry::devin::validate(&d).map(|_| d)
             }),
         ];
         let dir = std::env::temp_dir().join(format!("cpa-catalog-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        for (name, data, validate) in catalogs {
+        for (name, data, check) in catalogs {
             let official_hits = Arc::new(AtomicU64::new(0));
             let hits = official_hits.clone();
             let app = axum::Router::new()
@@ -660,7 +774,7 @@ mod tests {
             let path = dir.join(format!("{name}.json"));
             std::fs::write(&path, data).unwrap();
             let path = path.to_str().unwrap().to_owned();
-            let fetch = fetcher(data, vec![format!("{base}/official")], validate);
+            let fetch = fetcher(move || data.to_vec(), vec![format!("{base}/official")], check);
             for source in [EMBED.to_owned(), format!("{base}/custom"), path.clone()] {
                 assert_eq!(fetch(source.clone()).await.as_deref(), Ok(data), "{name}: {source}");
             }
@@ -726,9 +840,7 @@ mod tests {
             }
         });
         let addr = serve(app).await;
-        let fetch = fetcher(cpa_core::registry::devin::EMBEDDED, Vec::new(), |d| {
-            cpa_core::registry::devin::validate(d).map(drop)
-        });
+        let fetch = fetcher(|| (), Vec::new(), |d| cpa_core::registry::devin::validate(&d).map(drop));
         for path in [
             "/a/../catalog.json",
             "/my catalogs/../catalog.json",
@@ -810,9 +922,9 @@ mod tests {
             .with_writer(move || writer.clone())
             .finish();
         let _guard = tracing::subscriber::set_default(subscriber);
-        let fetch = fetcher(b"", Vec::new(), |_| Ok(()));
+        let fetch = fetcher(Vec::new, Vec::new(), Ok);
         assert!(fetch(format!("http://bob:SECRET@{addr}/r?token=SECRET")).await.is_err());
-        let u = Updater::new(fetch, Box::new(|_| Ok(())));
+        let u = updater(fetch, Box::new(|_| Ok(())));
         u.refresh(&CancellationToken::new(), &format!("http://{addr}/r?token=SECRET"), 0)
             .await;
         let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();

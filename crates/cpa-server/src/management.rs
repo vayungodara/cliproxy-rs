@@ -77,6 +77,8 @@ pub struct Management {
     pub(crate) log_dir: PathBuf,
     /// The remote store mirroring config and auth files, when one is configured.
     pub(crate) store: Option<Arc<dyn crate::persist::StorePersister>>,
+    /// [`Options::store_seed`].
+    pub(crate) store_seed: Option<crate::watching::StoreSeed>,
     /// Pins auth-dir across reloads (tests only; see [`Options::auth_dir`]).
     auth_dir: Option<PathBuf>,
     /// The zone log line timestamps are parsed in (Go `time.Local` when `None`).
@@ -112,6 +114,9 @@ pub struct Options {
     /// A Postgres, git or object store mirroring config and auth files (Go's
     /// registered token store when it persists remotely).
     pub store: Option<Arc<dyn crate::persist::StorePersister>>,
+    /// The mirror as the store's bootstrap left it. Without it, the watcher takes the
+    /// folder at its first look as what the store holds.
+    pub store_seed: Option<crate::watching::StoreSeed>,
     /// Parses log line timestamps in this zone instead of the local one (tests only).
     pub log_zone: Option<chrono::FixedOffset>,
     /// Scans this directory for credentials on every reload instead of the config's
@@ -167,6 +172,7 @@ impl Management {
             .unwrap_or_else(|| crate::logging::resolve_log_dir(&cfg));
         let mut options = options;
         let store = options.store.take();
+        let store_seed = options.store_seed.take();
         let auth_dir = options.auth_dir.take();
         let login_settled = options.login_settled.take();
         let login_panic = options.login_panic;
@@ -197,6 +203,7 @@ impl Management {
             login_panic,
             log_dir,
             store,
+            store_seed,
             auth_dir,
             log_zone,
             plugin_store,

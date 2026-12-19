@@ -395,6 +395,9 @@ pub fn canonical_header(name: &str) -> String {
 #[derive(Clone, Default)]
 pub struct GoHeaders {
     headers: Vec<(String, String)>,
+    /// Wire bytes of values set with [`GoHeaders::set_bytes`] that are not UTF-8; the
+    /// list above holds their lossy text for lookups and capture.
+    raw: Vec<(String, Vec<u8>)>,
     /// Go `http.Transport.DisableCompression`: the transport never asks for gzip.
     compression_disabled: bool,
     /// Build every hop's URL and request target as Go's `net/url` does.
@@ -410,7 +413,22 @@ impl GoHeaders {
     pub fn set(&mut self, name: &str, value: impl Into<String>) {
         let name = canonical_header(name);
         self.headers.retain(|(n, _)| *n != name);
+        self.raw.retain(|(n, _)| *n != name);
         self.headers.push((name, value.into()));
+    }
+
+    /// `http.Header.Set` with a Go byte string: sent byte for byte even when it is not
+    /// UTF-8, as Go does.
+    // ponytail: lookups and request capture see such a value as lossy UTF-8; Go logs the
+    // raw bytes. Store values as bytes if another header needs that.
+    pub fn set_bytes(&mut self, name: &str, value: &[u8]) {
+        match std::str::from_utf8(value) {
+            Ok(text) => self.set(name, text),
+            Err(_) => {
+                self.set(name, String::from_utf8_lossy(value));
+                self.raw.push((canonical_header(name), value.to_vec()));
+            }
+        }
     }
 
     /// Appends a value under a key that keeps its exact spelling (a raw `http.Header`
@@ -452,6 +470,7 @@ impl GoHeaders {
     pub fn take(&mut self, name: &str) -> Option<String> {
         let name = canonical_header(name);
         let mut first = None;
+        self.raw.retain(|(n, _)| *n != name);
         self.headers.retain(|(n, v)| {
             if *n == name {
                 first.get_or_insert_with(|| v.clone());
@@ -536,7 +555,13 @@ impl GoHeaders {
             builder = builder.header("Host", host);
         }
         for (name, value) in self.headers {
-            builder = builder.header(name, value);
+            builder = match self.raw.iter().find(|(n, _)| *n == name) {
+                Some((_, raw)) => match wreq::header::HeaderValue::from_bytes(raw) {
+                    Ok(raw) => builder.header(name, raw),
+                    Err(_) => builder.header(name, value),
+                },
+                None => builder.header(name, value),
+            };
         }
         (builder, auto_gzip)
     }
@@ -1598,6 +1623,25 @@ mod tests {
         let proxied = tokio::spawn(first_line(proxy));
         client.post("http://upstream.invalid/v1").send().await.unwrap();
         assert_eq!(proxied.await.unwrap(), "POST http://upstream.invalid/v1 HTTP/1.1");
+    }
+
+    /// [`GoHeaders::set_bytes`] sends a non-UTF-8 value byte for byte; a later `set` of
+    /// the same name replaces it.
+    #[test]
+    fn set_bytes_sends_non_utf8_values_as_is() {
+        let request = |h: GoHeaders| {
+            let (builder, _) = h.apply(wreq::Client::new().get("http://127.0.0.1:9/"), None);
+            builder.build().unwrap()
+        };
+        let mut h = GoHeaders::new();
+        h.set_bytes("user-agent", b"agent/1 (\xff\xfe)");
+        let sent = request(h.clone());
+        assert_eq!(sent.headers()["user-agent"].as_bytes(), b"agent/1 (\xff\xfe)");
+        h.set("User-Agent", "custom/2");
+        assert_eq!(request(h).headers()["user-agent"].as_bytes(), b"custom/2");
+        let mut h = GoHeaders::new();
+        h.set_bytes("User-Agent", "agent/é".as_bytes());
+        assert_eq!(h.get("User-Agent"), Some("agent/é"));
     }
 
     #[test]

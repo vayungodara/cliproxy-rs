@@ -59,6 +59,9 @@
           "optional": "bool"
         },
         "session-affinity-rebind-on": "string",
+        "session-affinity-rebind-on-models": {
+          "list": "string"
+        },
         "force-model-prefix": "bool",
         "retry": {
           "fields": {
@@ -72,6 +75,7 @@
             "disable-cooling": "bool",
             "save-cooldown-status": "bool",
             "transient-error-cooldown-seconds": "int",
+            "status-code": "int",
             "max-trusted-cooldown": "string"
           }
         }
@@ -83,6 +87,9 @@
           "fields": {
             "optimize-multi-agent-v2": "bool",
             "enable-apply-patch": "bool",
+            "extra-user-agents": {
+              "list": "string"
+            },
             "web-search-result-cache": {
               "fields": {
                 "enabled": "bool",
@@ -90,6 +97,11 @@
                 "limit": "int"
               }
             }
+          }
+        },
+        "claude": {
+          "fields": {
+            "show-codex-commentary": "bool"
           }
         }
       }
@@ -110,6 +122,7 @@
             "key": "string"
           }
         },
+        "shutdown-timeout": "int",
         "commercial-mode": "bool",
         "discovery": {
           "fields": {
@@ -134,7 +147,26 @@
             },
             "advertise-management": "bool"
           }
-        }
+        },
+        "kv-store": {
+          "fields": {
+            "disabled": "bool",
+            "path": "string",
+            "thought-signature-ttl": "string",
+            "sync-mode": "string",
+            "sync-interval": "string",
+            "ttl-refresh-threshold": "float"
+          }
+        },
+        "response-compression": {
+          "fields": {
+            "enabled": {
+              "optional": "bool"
+            },
+            "min-bytes": "int"
+          }
+        },
+        "server-id": "opaque"
       }
     },
     "management": {
@@ -350,6 +382,57 @@
                 }
               }
             },
+            "replace": {
+              "list": {
+                "fields": {
+                  "models": {
+                    "list": {
+                      "fields": {
+                        "name": "string",
+                        "protocol": "string",
+                        "headers": {
+                          "map": "string"
+                        },
+                        "from-protocol": "string",
+                        "match": {
+                          "list": {
+                            "map": "opaque"
+                          }
+                        },
+                        "not-match": {
+                          "list": {
+                            "map": "opaque"
+                          }
+                        },
+                        "exist": {
+                          "list": "string"
+                        },
+                        "not-exist": {
+                          "list": "string"
+                        }
+                      }
+                    }
+                  },
+                  "target": {
+                    "fields": {
+                      "role": "string",
+                      "positions": {
+                        "list": "int"
+                      },
+                      "all": "bool",
+                      "paths": {
+                        "list": "string"
+                      }
+                    }
+                  },
+                  "replacements": {
+                    "list": {
+                      "map": "string"
+                    }
+                  }
+                }
+              }
+            },
             "filter": {
               "list": {
                 "fields": {
@@ -391,6 +474,40 @@
         }
       }
     },
+    "multimedia": {
+      "fields": {
+        "disable-image-generation": "image-mode",
+        "gpt-image-2-base-model": "string",
+        "video-result-auth-cache-ttl": "string",
+        "codex-video": "bool"
+      }
+    },
+    "observability": {
+      "fields": {
+        "logs": {
+          "fields": {
+            "debug": "bool",
+            "logging-to-file": "bool",
+            "logs-max-total-size-mb": "int",
+            "request-log": "bool",
+            "error-logs-max-files": "int"
+          }
+        },
+        "usage": {
+          "fields": {
+            "usage-statistics-enabled": "bool",
+            "redis-usage-queue-retention-seconds": "int",
+            "claude-cache-telemetry": "bool"
+          }
+        },
+        "pprof": {
+          "fields": {
+            "enable": "bool",
+            "addr": "string"
+          }
+        }
+      }
+    },
     "oauth": {
       "fields": {
         "auth-dir": "string",
@@ -399,6 +516,9 @@
           "map": {
             "list": {
               "fields": {
+                "openapi": {
+                  "optional": "bool"
+                },
                 "name": "string",
                 "alias": "string",
                 "fork": "bool",
@@ -433,6 +553,9 @@
           "map": {
             "list": {
               "fields": {
+                "openapi": {
+                  "optional": "bool"
+                },
                 "name": "string",
                 "alias": "string",
                 "max-context-length": "int"
@@ -480,13 +603,41 @@
                 "chatgpt-keep-alive": "bool"
               }
             },
+            "claude": {
+              "fields": {
+                "oauth-include-create-api-key": {
+                  "optional": "bool"
+                }
+              }
+            },
             "antigravity": {
               "fields": {
+                "refresh-mode": "string",
+                "refresh-lead": "string",
+                "gzip-request-min-bytes": {
+                  "optional": "int"
+                },
+                "preserve-stream-usage-metadata": "bool",
+                "user-agent-platform": "string",
+                "strict-hub-envelope": "bool",
                 "sensitive-words": {
                   "list": "string"
                 },
+                "sensitive-words-replace": {
+                  "map": "string"
+                },
+                "sensitive-patterns-replace": {
+                  "list": {
+                    "fields": {
+                      "pattern": "string",
+                      "replacement": "string"
+                    }
+                  }
+                },
                 "connection-pool": {
                   "fields": {
+                    "reuse-within-turn": "bool",
+                    "share-with-probes": "bool",
                     "enabled": {
                       "optional": "bool"
                     },
@@ -496,6 +647,9 @@
                     }
                   }
                 },
+                "tos-pause-window": "string",
+                "aicode-endpoint-mode": "string",
+                "skip-refresh-on-tos-violation": "bool",
                 "signature-cache-enabled": {
                   "optional": "bool"
                 },
@@ -507,9 +661,28 @@
             },
             "devin": {
               "fields": {
+                "model-level-cooling": "bool",
                 "sensitive-words": {
                   "list": "string"
+                },
+                "sensitive-words-replace": {
+                  "map": "string"
+                },
+                "sensitive-patterns-replace": {
+                  "list": {
+                    "fields": {
+                      "pattern": "string",
+                      "replacement": "string"
+                    }
+                  }
                 }
+              }
+            },
+            "google-ultra": {
+              "fields": {
+                "client-id": "string",
+                "client-secret": "string",
+                "client-version": "string"
               }
             }
           }
@@ -525,15 +698,31 @@
             "stream-bootstrap-timeout": "string",
             "orphan-delegation-compatibility": "bool",
             "model-level-cooling": "bool",
-            "response-steering": "bool"
+            "response-steering": "bool",
+            "upstream-request-compression": "bool",
+            "upstream-request-compression-min-bytes": "int",
+            "websocket-compression": {
+              "optional": "bool"
+            }
           }
         },
         "claude": {
           "fields": {
             "model-level-cooling": "bool",
             "tool-search": "bool",
+            "server-side-fallback": "bool",
+            "upstream-request-compression": "bool",
             "session-date-pin-days": {
               "optional": "int"
+            },
+            "cloak": {
+              "fields": {
+                "entrypoint": "string",
+                "system-prompt-prefix": "string",
+                "system-prompt-prefix-file": "string",
+                "cache-ttl": "string",
+                "caller-system-as-reminder": "bool"
+              }
             },
             "disable-cloaking-model-list": "bool",
             "disable-claude-cloak-mode": "bool",
@@ -548,6 +737,9 @@
                 "timezone": "string",
                 "stabilize-device-profile": {
                   "optional": "bool"
+                },
+                "native-entrypoints": {
+                  "list": "string"
                 },
                 "anthropic-beta-strip": {
                   "list": "string"
@@ -567,38 +759,20 @@
           "fields": {
             "inject-x-search": "bool"
           }
-        }
-      }
-    },
-    "multimedia": {
-      "fields": {
-        "disable-image-generation": "image-mode",
-        "gpt-image-2-base-model": "string",
-        "video-result-auth-cache-ttl": "string"
-      }
-    },
-    "observability": {
-      "fields": {
-        "logs": {
-          "fields": {
-            "debug": "bool",
-            "logging-to-file": "bool",
-            "logs-max-total-size-mb": "int",
-            "request-log": "bool",
-            "error-logs-max-files": "int"
-          }
         },
-        "usage": {
+        "meta": {
           "fields": {
-            "usage-statistics-enabled": "bool",
-            "redis-usage-queue-retention-seconds": "int",
-            "claude-cache-telemetry": "bool"
-          }
-        },
-        "pprof": {
-          "fields": {
-            "enable": "bool",
-            "addr": "string"
+            "connection-pool": {
+              "fields": {
+                "enabled": {
+                  "optional": "bool"
+                },
+                "idle-conn-timeout": "string",
+                "max-idle-conns-per-host": {
+                  "optional": "int"
+                }
+              }
+            }
           }
         }
       }
@@ -635,6 +809,9 @@
                           "disable-type": "string",
                           "levels": {
                             "list": "string"
+                          },
+                          "modes": {
+                            "list": "string"
                           }
                         }
                       }
@@ -665,6 +842,20 @@
                   }
                 }
               },
+              "connection-pool": {
+                "optional": {
+                  "fields": {
+                    "enabled": {
+                      "optional": "bool"
+                    },
+                    "idle-conn-timeout": "string",
+                    "max-idle-conns-per-host": {
+                      "optional": "int"
+                    }
+                  }
+                }
+              },
+              "allow-vertex-signatures": "bool",
               "keys": {
                 "list": {
                   "fields": {
@@ -675,6 +866,19 @@
                     },
                     "prefix": "string",
                     "proxy-url": "string",
+                    "connection-pool": {
+                      "optional": {
+                        "fields": {
+                          "enabled": {
+                            "optional": "bool"
+                          },
+                          "idle-conn-timeout": "string",
+                          "max-idle-conns-per-host": {
+                            "optional": "int"
+                          }
+                        }
+                      }
+                    },
                     "models": {
                       "list": {
                         "fields": {
@@ -693,6 +897,9 @@
                                 "dynamic-allowed": "bool",
                                 "disable-type": "string",
                                 "levels": {
+                                  "list": "string"
+                                },
+                                "modes": {
                                   "list": "string"
                                 }
                               }
@@ -726,7 +933,8 @@
                           "action": "string"
                         }
                       }
-                    }
+                    },
+                    "allow-vertex-signatures": "bool"
                   }
                 }
               }
@@ -763,6 +971,9 @@
                           "disable-type": "string",
                           "levels": {
                             "list": "string"
+                          },
+                          "modes": {
+                            "list": "string"
                           }
                         }
                       }
@@ -793,6 +1004,20 @@
                   }
                 }
               },
+              "connection-pool": {
+                "optional": {
+                  "fields": {
+                    "enabled": {
+                      "optional": "bool"
+                    },
+                    "idle-conn-timeout": "string",
+                    "max-idle-conns-per-host": {
+                      "optional": "int"
+                    }
+                  }
+                }
+              },
+              "allow-vertex-signatures": "bool",
               "keys": {
                 "list": {
                   "fields": {
@@ -803,6 +1028,19 @@
                     },
                     "prefix": "string",
                     "proxy-url": "string",
+                    "connection-pool": {
+                      "optional": {
+                        "fields": {
+                          "enabled": {
+                            "optional": "bool"
+                          },
+                          "idle-conn-timeout": "string",
+                          "max-idle-conns-per-host": {
+                            "optional": "int"
+                          }
+                        }
+                      }
+                    },
                     "models": {
                       "list": {
                         "fields": {
@@ -821,6 +1059,9 @@
                                 "dynamic-allowed": "bool",
                                 "disable-type": "string",
                                 "levels": {
+                                  "list": "string"
+                                },
+                                "modes": {
                                   "list": "string"
                                 }
                               }
@@ -854,7 +1095,8 @@
                           "action": "string"
                         }
                       }
-                    }
+                    },
+                    "allow-vertex-signatures": "bool"
                   }
                 }
               }
@@ -878,7 +1120,11 @@
                     "name": "string",
                     "alias": "string",
                     "display-name": "string",
+                    "max-context-length": "int",
                     "force-mapping": "bool",
+                    "openapi": {
+                      "optional": "bool"
+                    },
                     "thinking": {
                       "optional": {
                         "fields": {
@@ -888,6 +1134,9 @@
                           "dynamic-allowed": "bool",
                           "disable-type": "string",
                           "levels": {
+                            "list": "string"
+                          },
+                          "modes": {
                             "list": "string"
                           }
                         }
@@ -905,6 +1154,34 @@
               "request-retry": {
                 "optional": "int"
               },
+              "request-scoped-errors": {
+                "list": {
+                  "fields": {
+                    "status": "int",
+                    "match": {
+                      "list": "string"
+                    },
+                    "match-regexr": {
+                      "list": "string"
+                    },
+                    "action": "string"
+                  }
+                }
+              },
+              "connection-pool": {
+                "optional": {
+                  "fields": {
+                    "enabled": {
+                      "optional": "bool"
+                    },
+                    "idle-conn-timeout": "string",
+                    "max-idle-conns-per-host": {
+                      "optional": "int"
+                    }
+                  }
+                }
+              },
+              "stream-function-call-arguments": "bool",
               "keys": {
                 "list": {
                   "fields": {
@@ -915,6 +1192,19 @@
                     },
                     "prefix": "string",
                     "proxy-url": "string",
+                    "connection-pool": {
+                      "optional": {
+                        "fields": {
+                          "enabled": {
+                            "optional": "bool"
+                          },
+                          "idle-conn-timeout": "string",
+                          "max-idle-conns-per-host": {
+                            "optional": "int"
+                          }
+                        }
+                      }
+                    },
                     "headers": {
                       "map": "string"
                     },
@@ -924,7 +1214,11 @@
                           "name": "string",
                           "alias": "string",
                           "display-name": "string",
+                          "max-context-length": "int",
                           "force-mapping": "bool",
+                          "openapi": {
+                            "optional": "bool"
+                          },
                           "thinking": {
                             "optional": {
                               "fields": {
@@ -934,6 +1228,9 @@
                                 "dynamic-allowed": "bool",
                                 "disable-type": "string",
                                 "levels": {
+                                  "list": "string"
+                                },
+                                "modes": {
                                   "list": "string"
                                 }
                               }
@@ -951,9 +1248,28 @@
                     "request-retry": {
                       "optional": "int"
                     },
+                    "request-scoped-errors": {
+                      "list": {
+                        "fields": {
+                          "status": "int",
+                          "match": {
+                            "list": "string"
+                          },
+                          "match-regexr": {
+                            "list": "string"
+                          },
+                          "action": "string"
+                        }
+                      }
+                    },
+                    "stream-function-call-arguments": "bool",
                     "interactions": {
                       "optional": "bool"
-                    }
+                    },
+                    "openapi": {
+                      "optional": "bool"
+                    },
+                    "openapi-location": "string"
                   }
                 }
               }
@@ -991,6 +1307,9 @@
                           "disable-type": "string",
                           "levels": {
                             "list": "string"
+                          },
+                          "modes": {
+                            "list": "string"
                           }
                         }
                       }
@@ -1021,6 +1340,20 @@
                   }
                 }
               },
+              "connection-pool": {
+                "optional": {
+                  "fields": {
+                    "enabled": {
+                      "optional": "bool"
+                    },
+                    "idle-conn-timeout": "string",
+                    "max-idle-conns-per-host": {
+                      "optional": "int"
+                    }
+                  }
+                }
+              },
+              "disable-image-generation": "opaque",
               "keys": {
                 "list": {
                   "fields": {
@@ -1031,8 +1364,22 @@
                     },
                     "prefix": "string",
                     "websockets": "bool",
+                    "http-to-websockets": "bool",
                     "alpha-search": "bool",
                     "proxy-url": "string",
+                    "connection-pool": {
+                      "optional": {
+                        "fields": {
+                          "enabled": {
+                            "optional": "bool"
+                          },
+                          "idle-conn-timeout": "string",
+                          "max-idle-conns-per-host": {
+                            "optional": "int"
+                          }
+                        }
+                      }
+                    },
                     "models": {
                       "list": {
                         "fields": {
@@ -1053,6 +1400,9 @@
                                 "disable-type": "string",
                                 "levels": {
                                   "list": "string"
+                                },
+                                "modes": {
+                                  "list": "string"
                                 }
                               }
                             }
@@ -1072,6 +1422,7 @@
                     "disable-codex-cloaking": {
                       "optional": "bool"
                     },
+                    "disable-image-generation": "opaque",
                     "request-retry": {
                       "optional": "int"
                     },
@@ -1125,6 +1476,9 @@
                           "disable-type": "string",
                           "levels": {
                             "list": "string"
+                          },
+                          "modes": {
+                            "list": "string"
                           }
                         }
                       }
@@ -1155,6 +1509,19 @@
                   }
                 }
               },
+              "connection-pool": {
+                "optional": {
+                  "fields": {
+                    "enabled": {
+                      "optional": "bool"
+                    },
+                    "idle-conn-timeout": "string",
+                    "max-idle-conns-per-host": {
+                      "optional": "int"
+                    }
+                  }
+                }
+              },
               "keys": {
                 "list": {
                   "fields": {
@@ -1165,6 +1532,19 @@
                     },
                     "prefix": "string",
                     "proxy-url": "string",
+                    "connection-pool": {
+                      "optional": {
+                        "fields": {
+                          "enabled": {
+                            "optional": "bool"
+                          },
+                          "idle-conn-timeout": "string",
+                          "max-idle-conns-per-host": {
+                            "optional": "int"
+                          }
+                        }
+                      }
+                    },
                     "models": {
                       "list": {
                         "fields": {
@@ -1183,6 +1563,9 @@
                                 "dynamic-allowed": "bool",
                                 "disable-type": "string",
                                 "levels": {
+                                  "list": "string"
+                                },
+                                "modes": {
                                   "list": "string"
                                 }
                               }
@@ -1227,7 +1610,25 @@
                           "sensitive-words": {
                             "list": "string"
                           },
+                          "sensitive-words-replace": {
+                            "map": "string"
+                          },
+                          "sensitive-patterns-replace": {
+                            "list": {
+                              "fields": {
+                                "pattern": "string",
+                                "replacement": "string"
+                              }
+                            }
+                          },
                           "cache-user-id": {
+                            "optional": "bool"
+                          },
+                          "entrypoint": "string",
+                          "system-prompt-prefix": "string",
+                          "system-prompt-prefix-file": "string",
+                          "cache-ttl": "string",
+                          "caller-system-as-reminder": {
                             "optional": "bool"
                           }
                         }
@@ -1272,6 +1673,9 @@
                           "disable-type": "string",
                           "levels": {
                             "list": "string"
+                          },
+                          "modes": {
+                            "list": "string"
                           }
                         }
                       }
@@ -1302,6 +1706,19 @@
                   }
                 }
               },
+              "connection-pool": {
+                "optional": {
+                  "fields": {
+                    "enabled": {
+                      "optional": "bool"
+                    },
+                    "idle-conn-timeout": "string",
+                    "max-idle-conns-per-host": {
+                      "optional": "int"
+                    }
+                  }
+                }
+              },
               "keys": {
                 "list": {
                   "fields": {
@@ -1312,8 +1729,22 @@
                     },
                     "prefix": "string",
                     "websockets": "bool",
+                    "http-to-websockets": "bool",
                     "alpha-search": "bool",
                     "proxy-url": "string",
+                    "connection-pool": {
+                      "optional": {
+                        "fields": {
+                          "enabled": {
+                            "optional": "bool"
+                          },
+                          "idle-conn-timeout": "string",
+                          "max-idle-conns-per-host": {
+                            "optional": "int"
+                          }
+                        }
+                      }
+                    },
                     "models": {
                       "list": {
                         "fields": {
@@ -1333,6 +1764,9 @@
                                 "dynamic-allowed": "bool",
                                 "disable-type": "string",
                                 "levels": {
+                                  "list": "string"
+                                },
+                                "modes": {
                                   "list": "string"
                                 }
                               }
@@ -1407,6 +1841,9 @@
                           "disable-type": "string",
                           "levels": {
                             "list": "string"
+                          },
+                          "modes": {
+                            "list": "string"
                           }
                         }
                       }
@@ -1437,6 +1874,19 @@
                   }
                 }
               },
+              "connection-pool": {
+                "optional": {
+                  "fields": {
+                    "enabled": {
+                      "optional": "bool"
+                    },
+                    "idle-conn-timeout": "string",
+                    "max-idle-conns-per-host": {
+                      "optional": "int"
+                    }
+                  }
+                }
+              },
               "keys": {
                 "list": {
                   "fields": {
@@ -1447,8 +1897,22 @@
                     },
                     "prefix": "string",
                     "websockets": "bool",
+                    "http-to-websockets": "bool",
                     "alpha-search": "bool",
                     "proxy-url": "string",
+                    "connection-pool": {
+                      "optional": {
+                        "fields": {
+                          "enabled": {
+                            "optional": "bool"
+                          },
+                          "idle-conn-timeout": "string",
+                          "max-idle-conns-per-host": {
+                            "optional": "int"
+                          }
+                        }
+                      }
+                    },
                     "models": {
                       "list": {
                         "fields": {
@@ -1468,6 +1932,9 @@
                                 "dynamic-allowed": "bool",
                                 "disable-type": "string",
                                 "levels": {
+                                  "list": "string"
+                                },
+                                "modes": {
                                   "list": "string"
                                 }
                               }
@@ -1519,6 +1986,19 @@
               "disabled": "bool",
               "prefix": "string",
               "base-url": "string",
+              "connection-pool": {
+                "optional": {
+                  "fields": {
+                    "enabled": {
+                      "optional": "bool"
+                    },
+                    "idle-conn-timeout": "string",
+                    "max-idle-conns-per-host": {
+                      "optional": "int"
+                    }
+                  }
+                }
+              },
               "models": {
                 "list": {
                   "fields": {
@@ -1545,6 +2025,9 @@
                           "dynamic-allowed": "bool",
                           "disable-type": "string",
                           "levels": {
+                            "list": "string"
+                          },
+                          "modes": {
                             "list": "string"
                           }
                         }
@@ -1584,7 +2067,20 @@
                     "weight": {
                       "optional": "int"
                     },
-                    "proxy-url": "string"
+                    "proxy-url": "string",
+                    "connection-pool": {
+                      "optional": {
+                        "fields": {
+                          "enabled": {
+                            "optional": "bool"
+                          },
+                          "idle-conn-timeout": "string",
+                          "max-idle-conns-per-host": {
+                            "optional": "int"
+                          }
+                        }
+                      }
+                    }
                   }
                 }
               }

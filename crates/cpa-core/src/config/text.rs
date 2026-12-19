@@ -408,7 +408,11 @@ fn scalar(value: &Value) -> String {
 /// Block YAML for `key: value` at column 0, with two-space nesting and indented
 /// sequences. Empty collections stay in flow form (`{}`/`[]`) as Go writes them.
 pub(super) fn emit_entry(key: &str, value: &Value) -> Vec<String> {
-    let key = scalar(&Value::from(key));
+    emit_keyed(&scalar(&Value::from(key)), value)
+}
+
+/// [`emit_entry`] with the key already written as YAML.
+fn emit_keyed(key: &str, value: &Value) -> Vec<String> {
     match value {
         Value::Mapping(m) if !m.is_empty() => {
             let mut out = vec![format!("{key}:")];
@@ -433,7 +437,8 @@ pub(super) fn emit_entry(key: &str, value: &Value) -> Vec<String> {
 
 fn emit_mapping(m: &serde_yaml_ng::Mapping) -> Vec<String> {
     m.iter()
-        .flat_map(|(k, v)| emit_entry(&k.as_str().map(str::to_owned).unwrap_or_else(|| scalar(k)), v))
+        // A key keeps its YAML type: `1` stays an integer key, not the string `'1'`.
+        .flat_map(|(k, v)| emit_keyed(&scalar(k), v))
         .collect()
 }
 

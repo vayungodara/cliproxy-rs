@@ -859,7 +859,7 @@ fn upsert_builtins(models: Vec<ModelInfo>) -> Vec<ModelInfo> {
 
 /// The process-wide catalog, loaded from the embedded `devin_models.json` on first use.
 pub fn global() -> &'static Store {
-    static GLOBAL: LazyLock<Store> = LazyLock::new(|| {
+    GLOBAL.get_or_init(|| {
         let store = Store::empty();
         if let Err(e) = store.load(EMBEDDED, "embed") {
             tracing::warn!(
@@ -867,8 +867,15 @@ pub fn global() -> &'static Store {
             );
         }
         store
-    });
-    &GLOBAL
+    })
+}
+
+static GLOBAL: std::sync::OnceLock<Store> = std::sync::OnceLock::new();
+
+/// Loads the embedded catalog into [`global`]. Before its first use the global catalog
+/// would load the embedded one it starts with and change nothing, so it is skipped.
+pub fn restore_embedded() -> Result<bool, String> {
+    GLOBAL.get().map_or(Ok(false), |store| store.load(EMBEDDED, "embed"))
 }
 
 /// `GetDevinModels` on the process-wide catalog.

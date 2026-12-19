@@ -41,7 +41,12 @@ trap cleanup EXIT
 
 auth_dir=$DIR/auth
 mkdir -p "$auth_dir"
-[[ $OS == windows ]] && auth_dir=$(cygpath -m "$auth_dir")
+# As in bench/idle.sh: the catalog read at start succeeds, so nothing is retried.
+catalog=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/crates/cpa-core/src/registry/models.json
+if [[ $OS == windows ]]; then
+  auth_dir=$(cygpath -m "$auth_dir")
+  catalog=$(cygpath -m "$catalog")
+fi
 cat > "$DIR/config.yaml" <<EOF
 config-version: 8
 server:
@@ -52,6 +57,8 @@ access:
     - "$KEY"
 oauth:
   auth-dir: "$auth_dir"
+models:
+  catalog: "$catalog"
 api-keys:
   openai-compatibility:
     - name: bench

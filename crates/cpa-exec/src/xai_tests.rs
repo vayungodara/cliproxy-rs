@@ -243,6 +243,7 @@ async fn go_reference_scenarios() {
         let cred = credential(s, &cfg);
         let (recorder, capture, sink) = crate::openai_compat_usage::sinks();
         let req = request(s, sink);
+        let client_headers = req.headers.clone();
         let op = s["op"].as_str().unwrap();
         let path = s["request_path"].as_str().unwrap_or_default().to_owned();
         let result = match op {
@@ -280,11 +281,18 @@ async fn go_reference_scenarios() {
                 problems.push(format!("url: {url:?} != {:?}", s["url"]));
             }
             let got = mock.request();
-            if got.as_deref() != s["request"].as_str() {
-                problems.push(format!(
-                    "request:\n  rust: {got:?}\n  go:   {:?}",
-                    s["request"].as_str()
-                ));
+            // Recorded at Go v8.0.35, which sent Go's default User-Agent here.
+            let want = s["request"].as_str().map(|r| {
+                let r = crate::openai_compat_usage::v8_1_user_agent(
+                    r.as_bytes(),
+                    "Go-http-client/1.1",
+                    &client_headers,
+                    "xai-grok-workspace/1.0.44",
+                );
+                String::from_utf8(r).unwrap()
+            });
+            if got != want {
+                problems.push(format!("request:\n  rust: {got:?}\n  go:   {want:?}"));
             }
         }
         if op != "count"
@@ -580,4 +588,59 @@ async fn a_refused_baseline_alone_does_not_refuse_the_request() {
     assert!(wire.unwrap().contains("hello"));
     s["payload"] = s["original"].clone();
     assert_eq!(run(s).await, (false, None));
+}
+
+/// Go v8.1 (5026f365), a listed addition: chat and media headers forward the client's
+/// User-Agent, with the Grok workspace one as the fallback, except on the CLI chat proxy,
+/// which keeps the CLI identity; a `header:User-Agent` attribute wins over both. An OAuth
+/// credential on a custom gateway now gets the plain headers.
+#[test]
+fn v8_1_user_agent_follows_the_client() {
+    let workspace = "xai-grok-workspace/1.0.44";
+    let headers = |metadata: Value, attributes: Value, client_ua: Option<&str>| {
+        let s = serde_json::json!({
+            "config_auth": -1, "metadata": metadata, "attributes": attributes,
+            "model": "grok-4.3", "payload": "{}", "source": "openai-response", "op": "execute",
+            "headers": client_ua.map(|ua| serde_json::json!({"User-Agent": ua})).unwrap_or_default(),
+        });
+        let cfg = Config::parse("").unwrap();
+        let c = credential(&s, &cfg);
+        let (_recorder, _capture, sink) = crate::openai_compat_usage::sinks();
+        let req = request(&s, sink);
+        (
+            chat_headers(&c, "tok", true, "", &req),
+            plain_headers(&c, "tok", false, "", &req),
+        )
+    };
+    let api = serde_json::json!({"api_key": "xai-key", "type": "xai"});
+    let oauth = serde_json::json!({"access_token": "tok", "auth_kind": "oauth", "type": "xai"});
+    let gateway = serde_json::json!({"access_token": "tok", "auth_kind": "oauth", "type": "xai", "base_url": "https://gateway.example.com/v1"});
+    let none = serde_json::json!({});
+
+    let (chat, media) = headers(api.clone(), none.clone(), Some("downstream-client/2.0"));
+    assert_eq!(chat.get("User-Agent"), Some("downstream-client/2.0"));
+    assert_eq!(media.get("User-Agent"), Some("downstream-client/2.0"));
+    for absent in [None, Some("   ")] {
+        let (chat, media) = headers(api.clone(), none.clone(), absent);
+        assert_eq!(chat.get("User-Agent"), Some(workspace), "{absent:?}");
+        assert_eq!(media.get("User-Agent"), Some(workspace), "{absent:?}");
+    }
+
+    let (chat, _) = headers(gateway, none.clone(), Some("downstream-client/2.0"));
+    assert_eq!(chat.get("User-Agent"), Some("downstream-client/2.0"));
+    assert_eq!(chat.get("X-XAI-Token-Auth"), None);
+
+    let (chat, media) = headers(oauth, none, Some("downstream-client/2.0"));
+    assert_eq!(
+        chat.get("User-Agent"),
+        Some(workspace),
+        "the CLI chat proxy keeps its identity"
+    );
+    assert_eq!(chat.get("X-XAI-Token-Auth"), Some("xai-grok-cli"));
+    assert_eq!(media.get("User-Agent"), Some("downstream-client/2.0"));
+
+    let custom = serde_json::json!({"header:User-Agent": "custom-agent/1"});
+    let (chat, media) = headers(api, custom, Some("downstream-client/2.0"));
+    assert_eq!(chat.get("User-Agent"), Some("custom-agent/1"));
+    assert_eq!(media.get("User-Agent"), Some("custom-agent/1"));
 }

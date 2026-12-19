@@ -73,6 +73,19 @@ pub fn load(data: &[u8]) -> Result<bool, String> {
     })
 }
 
+/// [`load`] of the embedded catalog. Before the store's first use it would load the
+/// embedded catalog it starts with and change nothing, so it is skipped.
+pub fn restore_embedded() -> Result<bool, String> {
+    if STORE
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_none()
+    {
+        return Ok(false);
+    }
+    load(crate::codex_client::CLIENT_MODELS_JSON.as_bytes())
+}
+
 /// `ValidateCodexClientModelsJSON`: the fields a complete Codex client catalog needs.
 // ponytail: decode failures carry serde_json's wording, not encoding/json's; the text
 // is only logged.
