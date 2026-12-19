@@ -54,6 +54,10 @@ pub struct Quota {
     /// (Go's, or older) get the first bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust_windows: Option<u32>,
+    /// cliproxy-rs only: the probe time of a bounded window that a Codex turn limit
+    /// outlives (`next_retry_after` is then the turn's). Go's decoder ignores it.
+    #[serde(default, with = "go_time", skip_serializing_if = "Option::is_none")]
+    pub trust_bound_at: Option<SystemTime>,
 }
 
 /// Go `Error`.

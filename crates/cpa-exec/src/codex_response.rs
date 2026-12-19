@@ -96,12 +96,34 @@ pub(crate) fn is_transient_capacity(body: &str) -> bool {
 /// transient capacity rejection, which cools only its model until the retry hint, without
 /// quota state or backoff. Status and scope stay as they are, so request-scoped error
 /// rules still match the 429. The caller checks the credential is a Codex one.
+/// The marker comes from the body before `classifyCodexStatusError` rewrites it; errors
+/// built elsewhere (a Home round's) are read from their body.
 pub fn is_transient_rate_limit(e: &ExecError) -> bool {
     if e.status != 429 || e.scope != FailureScope::Model {
         return false;
     }
+    if e.headers.contains_key(TRANSIENT_MARKER) {
+        return true;
+    }
     let body = String::from_utf8_lossy(&e.body);
     !is_usage_limit(&body) && is_transient_capacity(&body)
+}
+
+/// Go's `statusErr.transientRateLimit`, as the classification headers carry it.
+// ponytail: carried in `ExecError::headers`, the classification copy no client sees for a
+// Codex error (only direct errors send it, and Codex has none). The upgrade is a field on
+// ExecError once the open Claude executor changes, which build ExecError literals, land.
+const TRANSIENT_MARKER: &str = "x-cpa-transient-rate-limit";
+
+/// Sets the marker from `raw`, the body as the upstream sent it, after dropping any copy
+/// the upstream's own headers carried.
+pub(crate) fn mark_transient(error: &mut ExecError, raw: &str) {
+    error.headers.remove(TRANSIENT_MARKER);
+    if error.status == 429 && !is_usage_limit(raw) && is_transient_capacity(raw) {
+        error
+            .headers
+            .insert(TRANSIENT_MARKER, http::HeaderValue::from_static("1"));
+    }
 }
 
 /// `shouldParseCodexRetryAfterHeader` (v8.0.76 deacbf21): the statuses whose upstream
@@ -110,6 +132,13 @@ pub(crate) fn header_hint(status: u16, headers: &HeaderMap) -> Option<Duration> 
     matches!(status, 408 | 429 | 500 | 502 | 503 | 504 | 520..=526)
         .then(|| crate::openai_compat_payload::retry_after_header(headers, SystemTime::now()))
         .flatten()
+        .and_then(go_duration)
+}
+
+/// A wait Go's `time.Duration` can hold (about 292 years); a longer stated one is no hint,
+/// so the next source applies and no cooldown or `Retry-After` is built from it.
+fn go_duration(wait: Duration) -> Option<Duration> {
+    (wait.as_nanos() <= i64::MAX as u128).then_some(wait)
 }
 
 /// `parseCodexWebsocketErrorHeaders` (v8.0.76 deacbf21): the headers of an error frame or
@@ -117,16 +146,30 @@ pub(crate) fn header_hint(status: u16, headers: &HeaderMap) -> Option<Duration> 
 /// nested copies. For status inference and the retry hint only; the client sees only the
 /// top-level `headers` ([`headers_at`]).
 pub(crate) fn event_headers(payload: &str) -> HeaderMap {
-    headers_at(
-        payload,
-        &[
-            "headers",
-            "body.headers",
-            "error.headers",
-            "body.error.headers",
-            "response.error.headers",
-        ],
-    )
+    headers_at(payload, &HEADER_PATHS)
+}
+
+/// Where an error frame or event carries header objects, outer first.
+const HEADER_PATHS: [&str; 5] = [
+    "headers",
+    "body.headers",
+    "error.headers",
+    "body.error.headers",
+    "response.error.headers",
+];
+
+/// `json` without the header objects an error frame or event carries, which may hold
+/// credentials: client-bound error bodies drop them once their hints are read. `None`
+/// when there are none, so the caller keeps its bytes.
+pub fn strip_error_headers(json: &str) -> Option<String> {
+    let mut out: Option<Vec<u8>> = None;
+    for path in HEADER_PATHS {
+        let current = out.as_deref().unwrap_or(json.as_bytes());
+        if let Some(next) = cpa_common::json::delete_changed(current, path) {
+            out = Some(next);
+        }
+    }
+    out.map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// The headers objects at `paths` of an error frame or event, the first path first.
@@ -244,15 +287,18 @@ fn usage_retry_after(status: u16, body: &str, now: SystemTime) -> Option<Duratio
         let at = quota.get("resets_at").i64();
         if at > 0 {
             let reset = UNIX_EPOCH + Duration::from_secs(at as u64);
-            if let Ok(wait) = reset.duration_since(now)
+            if let Some(wait) = reset.duration_since(now).ok().and_then(go_duration)
                 && !wait.is_zero()
             {
                 return Some(wait);
             }
         }
         let secs = quota.get("resets_in_seconds").i64();
-        if secs > 0 {
-            return Some(Duration::from_secs(secs as u64));
+        if let Some(wait) = (secs > 0)
+            .then(|| Duration::from_secs(secs as u64))
+            .and_then(go_duration)
+        {
+            return Some(wait);
         }
     }
     None
@@ -332,6 +378,7 @@ pub(crate) fn status_error(status: u16, body: &[u8], headers: HeaderMap, model_l
     };
     let classified = classify(code, &raw);
     let mut error = status_error_raw(code, &classified, headers, model_level_cooling);
+    mark_transient(&mut error, &raw);
     // v8.0.45 9a35fa12 / v8.0.76 deacbf21: a body quota reset wins; otherwise the
     // upstream's Retry-After header is the hint.
     if error.retry_after.is_none() {
@@ -455,6 +502,10 @@ pub(crate) fn terminal_failure_body(event: &str) -> Option<String> {
     let seq = gjson::get(event, "sequence_number");
     if seq.exists() {
         body = set_raw(&body, "sequence_number", &seq.i64().to_string());
+    }
+    // The event's headers give the hint; the client-bound body goes without them.
+    if let Some(stripped) = strip_error_headers(&body) {
+        body = stripped;
     }
     Some(body)
 }

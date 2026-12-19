@@ -806,9 +806,11 @@ fn ws_error_body(payload: &str) -> Option<(u16, String, HeaderMap)> {
     if body.exists() {
         out = set_raw(&out, "body", body.json());
     }
-    if body.exists() && body.get("error").exists() {
+    // Null candidates are skipped, as the status reader skips them (v8.1.31).
+    let present = |v: &gjson::Value| v.exists() && v.kind() != Kind::Null;
+    if body.exists() && present(&body.get("error")) {
         out = set_raw(&out, "error", body.get("error").json());
-    } else if error.exists() {
+    } else if present(&error) {
         out = set_raw(&out, "error", error.json());
     } else if let Some(nested) =
         Some(gjson::get(payload, "response.error")).filter(|e| inferred && e.exists() && e.kind() != Kind::Null)
@@ -822,6 +824,11 @@ fn ws_error_body(payload: &str) -> Option<(u16, String, HeaderMap)> {
     } else {
         out = set_str(&out, "error.type", "server_error");
         out = set_str(&out, "error.message", response::go_status_text(status));
+    }
+    // `headers` holds the frame's headers for the hint; the client-bound body goes
+    // without them.
+    if let Some(stripped) = response::strip_error_headers(&out) {
+        out = stripped;
     }
     Some((status, out, headers))
 }
@@ -871,6 +878,7 @@ pub(crate) fn ws_error(payload: &str, model_level_cooling: bool) -> Option<ExecE
         .filter(|h| !h.is_empty())
         .map(Box::new);
     let mut error = response::status_error_raw(status, &out, headers, model_level_cooling);
+    response::mark_transient(&mut error, &out);
     error.addon = addon;
     // Hint order: the quota body reset, the connection limit's immediate retry, then the
     // frame's Retry-After header (v8.0.45 9a35fa12, v8.0.76 deacbf21).

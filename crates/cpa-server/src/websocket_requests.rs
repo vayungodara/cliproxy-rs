@@ -836,9 +836,13 @@ fn error_body(status: u16, text: &str) -> String {
 
 /// `buildResponsesWebsocketErrorPayload`: `{"type":"error","status":S,"error":{...}}`,
 /// with the first value of each `addon` header under `headers` (Go sets them in map
-/// order, so only a single header has a fixed position).
+/// order, so only a single header has a fixed position). Callers pass `addon` only under
+/// `requests.passthrough-headers`; credentials never go, and header objects inside the
+/// error text are dropped (docs/DIFFERENCES-FROM-GO.md).
 pub(crate) fn error_payload(status: u16, message: &str, addon: Option<&axum::http::HeaderMap>) -> String {
     let status = if status == 0 { 500 } else { status };
+    let stripped = cpa_exec::strip_error_headers(message);
+    let message = stripped.as_deref().unwrap_or(message);
     let text = if message.trim().is_empty() {
         status_text(status).to_owned()
     } else {
@@ -847,8 +851,17 @@ pub(crate) fn error_payload(status: u16, message: &str, addon: Option<&axum::htt
     let body = error_body(status, &text);
     let mut payload = set_str("{}", "type", "error");
     payload = set_raw(&payload, "status", &status.to_string());
-    if let Some(addon) = addon.filter(|h| !h.is_empty()) {
-        payload = set_raw(&payload, "headers", &addon_headers(addon));
+    let headers = addon.into_iter().flat_map(|addon| {
+        addon.keys().filter_map(|name| {
+            let value = addon.get(name)?;
+            Some((
+                cpa_exec::proxy::canonical_header(name.as_str()),
+                gj::stringify(String::from_utf8_lossy(value.as_bytes()).as_bytes()),
+            ))
+        })
+    });
+    if let Some(headers) = headers_object(headers) {
+        payload = set_raw(&payload, "headers", &headers);
     }
     if gjson::valid(&body) {
         let error = gjson::get(&body, "error");
@@ -865,43 +878,48 @@ pub(crate) fn error_payload(status: u16, message: &str, addon: Option<&axum::htt
     payload
 }
 
-/// The `headers` object of [`error_payload`]: the first value of each header, built once.
-/// Go sets each canonical name as a path with `\` doubled and `.` as `\\.`, which splits a
-/// dotted name after a trailing backslash: `A.B` becomes `{"A\\":{"B":v}}`. Header names
-/// hold no backslash, so a branch never meets a leaf.
-fn addon_headers(addon: &axum::http::HeaderMap) -> String {
-    #[derive(Default)]
-    struct Node(BTreeMap<String, Node>, Option<Vec<u8>>);
-    fn write(node: &Node, out: &mut Vec<u8>) {
-        out.push(b'{');
-        for (i, (key, child)) in node.0.iter().enumerate() {
-            if i > 0 {
-                out.push(b',');
-            }
-            out.extend(gj::stringify(key.as_bytes()));
-            out.push(b':');
-            match &child.1 {
-                Some(value) => out.extend(value),
-                None => write(child, out),
-            }
+/// A `headers` object of literal names (Go splits a dotted name into nested objects;
+/// literal names keep the object flat) and raw JSON values, without credentials, built
+/// once. `None` when nothing is left.
+fn headers_object(entries: impl Iterator<Item = (String, Vec<u8>)>) -> Option<String> {
+    let mut out = vec![b'{'];
+    for (name, value) in entries {
+        if crate::respond::credential_header(&name) {
+            continue;
         }
-        out.push(b'}');
+        if out.len() > 1 {
+            out.push(b',');
+        }
+        out.extend(gj::stringify(name.as_bytes()));
+        out.push(b':');
+        out.extend(value);
     }
-    let mut root = Node::default();
-    for name in addon.keys() {
-        let Some(value) = addon.get(name) else { continue };
-        let key = cpa_exec::proxy::canonical_header(name.as_str());
-        let mut parts: Vec<&str> = key.split('.').collect();
-        let leaf = parts.pop().unwrap_or_default();
-        let node = parts
-            .into_iter()
-            .fold(&mut root, |node, part| node.0.entry(format!(r"{part}\")).or_default());
-        let value = String::from_utf8_lossy(value.as_bytes());
-        node.0.entry(leaf.to_owned()).or_default().1 = Some(gj::stringify(value.as_bytes()));
+    out.push(b'}');
+    (out.len() > 2).then(|| String::from_utf8_lossy(&out).into_owned())
+}
+
+/// An upstream `error` frame as the client gets it: header objects inside its error go,
+/// and its top-level `headers` stay only under passthrough, without credentials. A frame
+/// without header objects is returned as it is.
+pub(crate) fn client_error_frame(payload: &str, passthrough: bool) -> String {
+    let Some(stripped) = cpa_exec::strip_error_headers(payload) else {
+        return payload.to_owned();
+    };
+    let top = gjson::get(payload, "headers");
+    let kept = (passthrough && top.kind() == Kind::Object)
+        .then(|| {
+            let mut entries = Vec::new();
+            top.each(|key, value| {
+                entries.push((key.str().to_string(), value.json().as_bytes().to_vec()));
+                true
+            });
+            headers_object(entries.into_iter())
+        })
+        .flatten();
+    match kept {
+        Some(headers) => set_raw(&stripped, "headers", &headers),
+        None => stripped,
     }
-    let mut out = Vec::new();
-    write(&root, &mut out);
-    String::from_utf8(out).unwrap_or_default()
 }
 
 /// `truncateWebsocketCloseReason`: at most `max` bytes, cut on a character boundary.

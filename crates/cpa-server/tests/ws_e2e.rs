@@ -272,9 +272,10 @@ fn oauth_credentials(scenario: &Value, upstream: &str) -> Vec<cpa_core::credenti
 
 /// Go's API-key credentials as `codex-api-key` config entries, loaded the way the server
 /// loads them (`cpa_core::config::credentials::load`).
-fn config(scenario: &Value, upstream: &str) -> Config {
-    // The scenario's own Go config (top-level keys), then its credentials.
+fn config(scenario: &Value, upstream: &str, extra: &str) -> Config {
+    // The scenario's own Go config (top-level keys), any extra, then its credentials.
     let mut yaml = scenario["config"].as_str().unwrap_or_default().to_owned();
+    yaml.push_str(extra);
     let keys = api_keys(scenario);
     if !keys.is_empty() {
         yaml.push_str("codex-api-key:\n");
@@ -354,10 +355,20 @@ fn compared(headers: impl Iterator<Item = (String, String)>) -> Vec<(String, Str
 }
 
 async fn run(name: &str) {
-    let scenario = FIXTURE
+    run_with(scenario(name), "", |frames| frames).await;
+}
+
+fn scenario(name: &str) -> &'static Value {
+    FIXTURE
         .iter()
         .find(|s| s["name"] == name)
-        .unwrap_or_else(|| panic!("no scenario {name}"));
+        .unwrap_or_else(|| panic!("no scenario {name}"))
+}
+
+/// [`run`] with `extra` config, and Go's expected client frames passed through `expect`
+/// where cliproxy-rs deliberately differs (docs/DIFFERENCES-FROM-GO.md).
+async fn run_with(scenario: &Value, extra: &str, expect: impl Fn(Vec<Frame>) -> Vec<Frame>) {
+    let name = scenario["name"].as_str().unwrap();
     let up = Arc::new(Upstream::default());
     for step in scenario["steps"].as_array().unwrap() {
         for reply in step["upstream"].as_array().into_iter().flatten() {
@@ -365,7 +376,7 @@ async fn run(name: &str) {
         }
     }
     let upstream = serve(axum::Router::new().fallback(upstream_handler).with_state(up.clone())).await;
-    let cfg = config(scenario, &upstream);
+    let cfg = config(scenario, &upstream, extra);
     let mut credentials = cpa_core::config::credentials::from_config(&cfg);
     assert_eq!(credentials.len(), api_keys(scenario).len());
     // Synthesis carries each key's name-only `models` entries, as Go's registry reads them.
@@ -412,7 +423,7 @@ async fn run(name: &str) {
     let mut last_id = String::new();
     let mut closed = false;
     for (i, step) in scenario["steps"].as_array().unwrap().iter().enumerate() {
-        let expected = go_frames(step);
+        let expected = expect(go_frames(step));
         if closed {
             assert!(expected.is_empty(), "{name} step {i}: Go read after close");
             continue;
@@ -557,10 +568,48 @@ async fn upstream_request_fault_is_shown_then_closed() {
     run("ws_request_fault_exposed").await;
 }
 
-/// v8.0.35: the error frame's `headers` come back on the error event, canonicalized.
+const PASSTHROUGH: &str = "requests:\n  passthrough-headers: true\n";
+
+/// v8.0.35: the error frame's `headers` come back on the error event, canonicalized,
+/// under `requests.passthrough-headers`. Without it cliproxy-rs sends none; Go does.
 #[tokio::test]
 async fn upstream_request_fault_keeps_its_frame_headers() {
-    run("ws_request_fault_headers").await;
+    let name = "ws_request_fault_headers";
+    run_with(scenario(name), PASSTHROUGH, |frames| frames).await;
+    let without = |frames: Vec<Frame>| {
+        frames
+            .into_iter()
+            .map(|f| match f {
+                Frame::Text(text) => Frame::Text(text.replace(r#","headers":{"X-Request-Id":"req-1"}"#, "")),
+                close => close,
+            })
+            .collect()
+    };
+    run_with(scenario(name), "", without).await;
+}
+
+/// Credentials in an upstream error frame never reach the client: not its top-level
+/// headers (even under passthrough), and no header object inside its error or body.
+#[tokio::test]
+async fn upstream_error_frame_credentials_stay_upstream() {
+    let mut leaky = scenario("ws_request_fault_headers").clone();
+    let event = r#"{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"too long","headers":{"x-api-key":"sk-nested"}},"body":{"headers":{"cookie":"nested=1"}},"headers":{"x-request-id":"req-1","authorization":"Bearer sk-upstream","Cookie":"session=1","set-cookie":"session=2","X-API-Key":"sk-top"}}"#;
+    leaky["steps"][0]["upstream"][0]["events"][0] = Value::String(event.into());
+    for (extra, headers) in [(PASSTHROUGH, r#","headers":{"X-Request-Id":"req-1"}"#), ("", "")] {
+        let frame = format!(
+            r#"{{"type":"error","status":400{headers},"error":{{"type":"invalid_request_error","code":"context_length_exceeded","message":"too long"}}}}"#
+        );
+        let expect = |frames: Vec<Frame>| {
+            frames
+                .into_iter()
+                .map(|f| match f {
+                    Frame::Text(_) => Frame::Text(frame.clone()),
+                    close => close,
+                })
+                .collect()
+        };
+        run_with(&leaky, extra, expect).await;
+    }
 }
 
 #[tokio::test]
@@ -806,7 +855,7 @@ async fn late_interrupt_does_not_cancel_the_next_http_turn() {
         up.script.lock().unwrap().push_back(steps[step]["upstream"][0].clone());
     }
     let upstream = serve(axum::Router::new().fallback(upstream_handler).with_state(up.clone())).await;
-    let mut cfg = config(scenario, &upstream);
+    let mut cfg = config(scenario, &upstream, "");
     cfg.auth_dir = std::env::temp_dir().join(format!("cpa-ws-late-interrupt-{}", std::process::id()));
     std::fs::create_dir_all(&cfg.auth_dir).unwrap();
     let credentials = cpa_core::config::credentials::from_config(&cfg);

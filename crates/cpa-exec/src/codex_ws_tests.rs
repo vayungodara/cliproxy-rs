@@ -1682,3 +1682,48 @@ fn terminal_failure_bodies_follow_go_order_and_status() {
         assert_eq!(gjson::get(&body, "error.message").str(), message, "{event}");
     }
 }
+
+/// A wait no Go duration holds is no hint where it is read, so the next source applies.
+#[test]
+fn unrepresentable_codex_hints_fall_back() {
+    let huge = r#"{"error":{"type":"usage_limit_reached","message":"limit","resets_in_seconds":10000000000000}}"#;
+    let mut headers = HeaderMap::new();
+    headers.insert("retry-after", "30".parse().unwrap());
+    let error = response::status_error(429, huge.as_bytes(), headers, false);
+    assert_eq!(error.retry_after, Some(Duration::from_secs(30)));
+    let mut headers = HeaderMap::new();
+    headers.insert("retry-after", "10000000000000".parse().unwrap());
+    let error = response::status_error(503, b"{}", headers, false);
+    assert_eq!(error.retry_after, None);
+}
+
+/// Go flags a turn limit before `classifyCodexStatusError` rewrites the body; an upstream
+/// header cannot claim the flag.
+#[test]
+fn turn_limit_flag_survives_the_body_rewrite() {
+    let raw = r#"{"error":{"type":"rate_limit_error","code":"turn_rate_limit_exceeded","message":"Turn limit (invalid_encrypted_content)"}}"#;
+    let error = response::status_error(429, raw.as_bytes(), HeaderMap::new(), false);
+    assert!(String::from_utf8_lossy(&error.body).contains("thinking_signature_invalid"));
+    assert!(crate::is_transient_rate_limit(&error));
+    let mut spoofed = HeaderMap::new();
+    spoofed.insert("x-cpa-transient-rate-limit", "1".parse().unwrap());
+    let plain = r#"{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"slow"}}"#;
+    let error = response::status_error(429, plain.as_bytes(), spoofed, false);
+    assert!(!crate::is_transient_rate_limit(&error));
+}
+
+/// An earlier `error: null` is skipped when the body is built, as the status reader skips
+/// it, so the nested message a rule matches survives; header objects never reach it.
+#[test]
+fn websocket_error_bodies_skip_nulls_and_drop_headers() {
+    let frame = r#"{"type":"error","error":null,"response":{"error":{"status":429,"message":"slow down now","headers":{"set-cookie":"s=1"}}}}"#;
+    let error = ws_error(frame, false).unwrap();
+    assert_eq!(error.status, 429);
+    let body = String::from_utf8_lossy(&error.body).into_owned();
+    assert_eq!(gjson::get(&body, "error.message").str(), "slow down now", "{body}");
+    assert!(!body.contains("set-cookie"), "{body}");
+    let event = r#"{"type":"response.failed","response":{"error":{"message":"busy","headers":{"set-cookie":"s=1","retry-after":"4"}}}}"#;
+    let (error, body) = response::terminal_failure(event, false).unwrap();
+    assert_eq!(error.retry_after, Some(Duration::from_secs(4)));
+    assert!(!body.contains("set-cookie"), "{body}");
+}

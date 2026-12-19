@@ -111,7 +111,7 @@ use cpa_core::credential::{Credential, MetadataPatch};
 use cpa_core::exec::{ExecError, ExecRequest, ExecResponse, ExecSession, FailureScope};
 
 /// Go v8.0.45 `transientRateLimit` on Codex errors, for the scheduler's cooldown.
-pub use codex_response::is_transient_rate_limit;
+pub use codex_response::{is_transient_rate_limit, strip_error_headers};
 /// Go `Auth.ExpirationTime`, `authLastRefreshTimestamp` and `authPreferredInterval`, for
 /// the server's plugin refresh schedule (Go `shouldRefresh` for providers without a lead).
 pub use kimi_http::{expiration, last_refresh, preferred_interval};

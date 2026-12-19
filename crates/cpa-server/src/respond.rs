@@ -105,8 +105,25 @@ fn hop_by_hop(name: &str) -> bool {
     .any(|h| name.eq_ignore_ascii_case(h))
 }
 
+/// Credential headers, which never reach a client from an upstream answer or error,
+/// over HTTP or WebSocket (Go forwards all but `Set-Cookie` and proxy authorization).
+pub fn credential_header(name: &str) -> bool {
+    [
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "x-api-key",
+        "api-key",
+        "x-goog-api-key",
+    ]
+    .iter()
+    .any(|h| name.trim().eq_ignore_ascii_case(h))
+}
+
 /// Go `FilterUpstreamHeaders`: upstream headers without hop-by-hop, reserved,
-/// `Connection`-listed and AI-gateway headers (Claude Code reports gateways it sees).
+/// `Connection`-listed and AI-gateway headers (Claude Code reports gateways it sees),
+/// and without credentials.
 pub fn filter_upstream_headers(src: &axum::http::HeaderMap) -> axum::http::HeaderMap {
     const GATEWAY_PREFIXES: [&str; 6] = ["x-litellm-", "helicone-", "x-portkey-", "cf-aig-", "x-kong-", "x-bt-"];
     let scoped: Vec<String> = src
@@ -121,6 +138,7 @@ pub fn filter_upstream_headers(src: &axum::http::HeaderMap) -> axum::http::Heade
     for (name, value) in src {
         let key = name.as_str();
         if hop_by_hop(key)
+            || credential_header(key)
             || reserved_response_header(key)
             || scoped.iter().any(|s| s == key)
             || GATEWAY_PREFIXES.iter().any(|p| key.starts_with(p))
@@ -154,6 +172,7 @@ pub fn write_error_headers(dst: &mut axum::http::HeaderMap, src: &axum::http::He
     for name in src.keys() {
         if reserved_response_header(name.as_str())
             || hop_by_hop(name.as_str())
+            || credential_header(name.as_str())
             || name == axum::http::header::CONTENT_TYPE
         {
             continue;
@@ -310,6 +329,26 @@ pub fn event_name(frame: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Upstream credentials stay out of passed-through and error headers.
+    #[test]
+    fn credential_headers_never_pass_through() {
+        let mut src = axum::http::HeaderMap::new();
+        for (k, v) in [
+            ("authorization", "Bearer sk"),
+            ("cookie", "c=1"),
+            ("x-api-key", "sk"),
+            ("set-cookie", "s=1"),
+            ("x-request-id", "r1"),
+        ] {
+            src.insert(k, v.parse().unwrap());
+        }
+        let names = |h: &axum::http::HeaderMap| h.keys().map(|k| k.as_str().to_owned()).collect::<Vec<_>>();
+        assert_eq!(names(&filter_upstream_headers(&src)), ["x-request-id"]);
+        let mut dst = axum::http::HeaderMap::new();
+        write_error_headers(&mut dst, &src);
+        assert_eq!(names(&dst), ["x-request-id"]);
+    }
 
     struct Plain;
     impl Writer for Plain {
