@@ -571,26 +571,19 @@ pub async fn responses(
     .await
 }
 
-/// Go `isCodexResponsesClientRequest`.
+/// Go `isCodexResponsesClientRequest`, on the header bytes as Go's strings hold them, so
+/// a value with non-ASCII or non-UTF-8 bytes still matches.
 fn codex_client(headers: &HeaderMap) -> bool {
-    let get = |k: &str| {
-        headers
-            .get(k)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or_default()
-            .trim()
-            .to_owned()
-    };
+    let get = |k: &str| cpa_common::gostr::trim_space(headers.get(k).map_or(&b""[..], |v| v.as_bytes()));
     let ua = get("user-agent");
-    if ua.starts_with("Codex Desktop/")
-        || ua.starts_with("codex-tui/")
-        || ua == "codex_cli_rs"
-        || ua.starts_with("codex_cli_rs/")
-        || ua.starts_with("codex_exec/")
+    if [&b"Codex Desktop/"[..], b"codex-tui/", b"codex_cli_rs/", b"codex_exec/"]
+        .iter()
+        .any(|p| ua.starts_with(p))
+        || ua == b"codex_cli_rs"
     {
         return true;
     }
-    let originator = get("originator").go_lower();
+    let originator = cpa_common::gostr::lower_bytes(get("originator"));
     matches!(originator.as_str(), "codex desktop" | "codex-tui" | "codex_cli_rs")
         || ["codex desktop/", "codex-tui/", "codex_cli_rs/"]
             .iter()
@@ -822,7 +815,9 @@ impl ResponsesSse {
             || if self.codex {
                 name == "codex.rate_limits"
             } else {
-                name.starts_with("codex.")
+                // Go v8.1 (86d951cd) also drops the Codex backend's moderation event,
+                // which is not a public Responses event.
+                name.starts_with("codex.") || name == "response.metadata"
             }
     }
 
@@ -1141,6 +1136,44 @@ mod tests {
             chat_chunk_to_completions(&delta).unwrap(),
             r#"{"id":"c","object":"text_completion","created":1,"model":"m","choices":[{"finish_reason":"","index":0,"text":"x"}]}"#
         );
+    }
+
+    /// A Codex client is recognized from its header bytes: a User-Agent or Originator
+    /// with a non-ASCII or non-UTF-8 comment still counts, as in Go.
+    #[test]
+    fn codex_client_matches_header_bytes() {
+        fn headers(pairs: &[(&'static str, &[u8])]) -> HeaderMap {
+            let mut h = HeaderMap::new();
+            for (k, v) in pairs {
+                h.insert(*k, axum::http::HeaderValue::from_bytes(v).unwrap());
+            }
+            h
+        }
+        assert!(codex_client(&headers(&[(
+            "user-agent",
+            "codex-tui/0.154.0 (Mac OS; café)".as_bytes()
+        )])));
+        assert!(codex_client(&headers(&[("user-agent", b" codex_exec/1 (\xff) ")])));
+        assert!(codex_client(&headers(&[
+            ("user-agent", b"other/1 (\xff)"),
+            ("originator", "Codex-TUI/1 (é)".as_bytes()),
+        ])));
+        assert!(!codex_client(&headers(&[("user-agent", b"other/1 (\xff)")])));
+    }
+
+    /// Go v8.1 (86d951cd), a listed addition: the Codex backend's `response.metadata`
+    /// reaches official Codex clients only, by event name or payload type.
+    #[test]
+    fn responses_framer_drops_response_metadata_for_other_clients() {
+        let named =
+            b"event: response.metadata\ndata: {\"type\":\"response.metadata\",\"metadata\":{\"flagged\":false}}\n\n";
+        let typed = b"data: {\"type\":\"response.metadata\",\"metadata\":{}}\n\n";
+        let mut other = ResponsesSse::new(false);
+        assert!(other.chunk(Bytes::from_static(named)).is_empty());
+        assert!(other.chunk(Bytes::from_static(typed)).is_empty());
+        let mut codex = ResponsesSse::new(true);
+        assert_eq!(codex.chunk(Bytes::from_static(named)), [Bytes::from_static(named)]);
+        assert_eq!(codex.chunk(Bytes::from_static(typed)), [Bytes::from_static(typed)]);
     }
 
     #[test]

@@ -511,3 +511,29 @@ pub(crate) fn http_capture_problems(events: &[Captured], a: &HttpAttempt<'_>) ->
     }
     problems
 }
+
+/// Go v8.1 (5026f365), a listed addition (docs/DIFFERENCES-FROM-GO.md): where a request
+/// recorded at Go v8.0.35 sent the executor's own `User-Agent` (`recorded`), v8.1 sends
+/// the client's trimmed User-Agent, or `fallback` when the client sent none. Any other
+/// recorded value (a `header:User-Agent` attribute) is kept.
+pub(crate) fn v8_1_user_agent(raw: &[u8], recorded: &str, client: &http::HeaderMap, fallback: &str) -> Vec<u8> {
+    let ua = client
+        .get("user-agent")
+        .map(|v| String::from_utf8_lossy(v.as_bytes()).trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| fallback.to_owned());
+    let old = format!("\r\nUser-Agent: {recorded}\r\n");
+    let head = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map_or(raw.len(), |end| end + 2);
+    match raw[..head].windows(old.len()).position(|w| w == old.as_bytes()) {
+        Some(at) => [
+            &raw[..at],
+            format!("\r\nUser-Agent: {ua}\r\n").as_bytes(),
+            &raw[at + old.len()..],
+        ]
+        .concat(),
+        None => raw.to_vec(),
+    }
+}
