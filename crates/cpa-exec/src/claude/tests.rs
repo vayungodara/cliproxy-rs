@@ -1585,10 +1585,43 @@ async fn continuity_is_scoped_to_the_caller() {
         r#"{"previous_message_id":null}"#,
         "a new account under the old file name must not see the old account's message"
     );
+    // A setup token's account UUID derived from the file name names no account: the
+    // email tells two logins under one name apart.
+    let derived = crate::oauth::derived_account_uuid("auth-id|continuity-caller-scope");
+    let mut setup = credential.clone();
+    setup.metadata.insert("account_uuid".into(), derived.into());
+    setup.metadata.insert("email".into(), "first@example.invalid".into());
+    let first = prepare_as("caller-a", "config-inline", &setup).await;
+    session::commit(&first.continuity, "msg_setup_first", "req_setup_first");
+    setup.metadata.insert("email".into(), "second@example.invalid".into());
+    let second = prepare_as("caller-a", "config-inline", &setup).await;
+    assert_eq!(
+        rawjson::get(&second.body, "diagnostics").json(),
+        r#"{"previous_message_id":null}"#,
+        "a filename-derived account UUID must not join two logins"
+    );
     for prepared in [&a, &b] {
         let sent = prepared.headers.iter().find(|(k, _)| k == "X-Claude-Code-Session-Id");
         assert_eq!(sent.map(|(_, v)| v.as_str()), Some(session));
     }
+}
+
+/// An OAuth credential without an account (a delegated Kimi login) keeps one local
+/// identity across a token refresh, so its thread aliases survive it.
+#[test]
+fn continuity_identity_survives_a_token_refresh_without_an_account() {
+    let executor = ClaudeExecutor::with_client(wreq::Client::new(), DEFAULT_BASE_URL);
+    let cfg = Config::parse("").unwrap();
+    let body = r#"{"model":"claude-sonnet-4-6","max_tokens":8,"messages":[]}"#;
+    let req = client_request(body.into(), Default::default());
+    let identity = |token: &str| {
+        let mut credential = harness_credential();
+        credential.metadata.remove("account_uuid");
+        credential.metadata.remove("email");
+        credential.metadata.insert("access_token".into(), token.into());
+        Ctx::new(&executor, &credential, &req, &cfg, Default::default()).continuity_identity()
+    };
+    assert_eq!(identity("kimi-access-1"), identity("kimi-access-2"));
 }
 
 /// Sends `req` and reads the whole answer, so the turn is committed.

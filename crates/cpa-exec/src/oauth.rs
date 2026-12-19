@@ -66,6 +66,16 @@ pub struct OAuth {
     roles_url: String,
 }
 
+/// The account UUID OAuth preparation derives for a login whose profile has none, from
+/// `seed`: `auth-id|<file ID>`, or the token kind and access token without a file ID.
+pub(crate) fn derived_account_uuid(seed: &str) -> String {
+    uuid::Uuid::new_v5(
+        &uuid::Uuid::NAMESPACE_OID,
+        format!("cpa-claude-code-cli-account|{seed}").as_bytes(),
+    )
+    .to_string()
+}
+
 impl OAuth {
     pub fn new(client: wreq::Client) -> Self {
         Self::with_endpoints(client, TOKEN_URL, PROFILE_URL, ROLES_URL)
@@ -420,11 +430,9 @@ impl OAuth {
                     } else {
                         format!("auth-id|{}", credential.id.trim())
                     };
-                    let identity = uuid::Uuid::new_v5(
-                        &uuid::Uuid::NAMESPACE_OID,
-                        format!("cpa-claude-code-cli-account|{seed}").as_bytes(),
-                    );
-                    patch.set.insert("account_uuid".into(), identity.to_string().into());
+                    patch
+                        .set
+                        .insert("account_uuid".into(), derived_account_uuid(&seed).into());
                 }
                 patch
                     .set

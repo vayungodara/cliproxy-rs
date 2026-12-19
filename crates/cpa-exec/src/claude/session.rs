@@ -102,6 +102,22 @@ fn agent_identity(headers: &HeaderMap, original: &str, translated: &str, meta: &
     }
 }
 
+/// The local scope of a downstream caller: its access provider and principal exactly as
+/// the host passed them, hashed together, so two plugins never share state through an
+/// empty or equal principal. Only a caller with neither (the keyless proxy) has the
+/// shared empty scope.
+pub(crate) fn caller_scope(provider: &str, principal: &str) -> String {
+    if provider.is_empty() && principal.is_empty() {
+        return String::new();
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"cli-proxy-api:claude-caller-scope:v2\0");
+    hasher.update(provider.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(principal.as_bytes());
+    hex(&hasher.finalize())
+}
+
 /// `claudeCredentialSessionScope`: the credential a derived session ID belongs to.
 // ponytail: Go falls back to the auth index, device ID and file name when the ID is
 // empty; every loaded or synthesized credential here has an ID.
@@ -474,6 +490,26 @@ pub(crate) fn commit(c: &Continuity, message_id: &str, request_id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The caller scope hashes the provider and principal exactly; only a caller with
+    /// neither shares the empty scope.
+    #[test]
+    fn caller_scope_keeps_providers_and_principals_apart() {
+        assert_eq!(caller_scope("", ""), "");
+        let scopes = [
+            caller_scope("plugin-a", ""),
+            caller_scope("plugin-b", ""),
+            caller_scope("plugin-a", "user"),
+            caller_scope("plugin-a", " user"),
+            caller_scope("", "user"),
+        ];
+        for (i, a) in scopes.iter().enumerate() {
+            assert!(!a.is_empty());
+            for b in &scopes[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+    }
 
     /// Go v8.1.31 `ClaudeAgentSessionUUIDForRequestWithCredential` on the same inputs
     /// (901b3aa6): an unconfirmed caller's session header is ignored and its session is

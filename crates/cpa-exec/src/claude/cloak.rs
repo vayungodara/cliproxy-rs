@@ -203,8 +203,22 @@ pub(crate) fn ensure_sdk_cli_empty_tools(body: String) -> Result<String, String>
             .map_err(|e| format!("inject empty tools for sdk-cli cloak: {e}"))
     };
     let moved_count = |i: usize| keys.len() - i - 1 + usize::from(metadata.is_some_and(|m| m < i));
+    // sjson's delete scans back from an escaped quote as if it closed the key, so a
+    // moved key holding a quote goes the append-only way.
+    let moves_quoted_key = |i: usize| {
+        keys.iter()
+            .enumerate()
+            .any(|(at, key)| (at > i || (Some(at) == metadata && at < i)) && key.contains('"'))
+    };
     let system = match system {
-        Some(i) if reorder && (i + 1 < keys.len() || metadata.is_some()) && moved_count(i) <= MAX_MOVED_MEMBERS => i,
+        Some(i)
+            if reorder
+                && (i + 1 < keys.len() || metadata.is_some())
+                && moved_count(i) <= MAX_MOVED_MEMBERS
+                && !moves_quoted_key(i) =>
+        {
+            i
+        }
         _ => return set_tools(body.as_bytes()).map(utf8),
     };
     // A second walk copies only the members that move, once the bound holds: in walk
@@ -840,13 +854,47 @@ pub(crate) struct SystemPlan<'a> {
 /// one turn (5d89040, eca1d11, 39632e5), so the second turn of a conversation moves it
 /// and misses the cache from the identity block on (docs/DIFFERENCES-FROM-GO.md).
 pub(crate) fn install_system(body: String, plan: &SystemPlan<'_>) -> String {
+    // Explicit mode only: the caller's identity-block breakpoint moves to ours unless
+    // that breaks the breakpoint order or budget, which then drops just that marker.
+    if plan.explicit
+        && let Some(cc) = identity_marker(&body)
+    {
+        let moved = install_system_with(body.clone(), plan, Some(&cc));
+        if breakpoints_valid(&moved) {
+            return moved;
+        }
+    }
+    install_system_with(body, plan, None)
+}
+
+/// Whether `body`'s breakpoints, in tools, system, messages order and then a top-level
+/// automatic one, stay within Anthropic's four (three with a thread) and never put a
+/// 1h TTL after a 5m one.
+fn breakpoints_valid(body: &str) -> bool {
+    let long = |cc: &rawjson::Value| cc.get("ttl").str() == "1h";
+    let blocks = signals::blocks(body);
+    let mut ttls: Vec<bool> = blocks
+        .iter()
+        .map(|(_, block)| rawjson::get(block, "cache_control"))
+        .filter(valid_cache_control)
+        .map(|cc| long(&cc))
+        .collect();
+    let top = rawjson::get(body, "cache_control");
+    if valid_cache_control(&top) {
+        ttls.push(long(&top));
+    }
+    let budget = if super::thread::present(body) { 3 } else { 4 };
+    ttls.len() <= budget && ttls.windows(2).all(|w| w[0] || !w[1])
+}
+
+fn install_system_with(body: String, plan: &SystemPlan<'_>, marker: Option<&str>) -> String {
     let forwarded = forwarded_system_blocks(&body);
     let message = fingerprint_message(&body);
     let billing = Billing {
         message: &message,
         ..plan.billing
     };
-    let identity = match (plan.explicit, identity_marker(&body)) {
+    let identity = match (plan.explicit, marker) {
         (true, Some(cc)) => format!(
             r#"{{"type":"text","text":{},"cache_control":{cc}}}"#,
             js_string(plan.identity)
@@ -1369,6 +1417,60 @@ mod tests {
         assert_eq!(
             rawjson::get(&default, "system.1.cache_control").json(),
             r#"{"type":"ephemeral"}"#
+        );
+    }
+
+    /// A transfer that would put a 5m breakpoint before a caller's 1h one, or exceed the
+    /// budget with a top-level automatic breakpoint, is skipped; the caller's other
+    /// markers stay as they were.
+    #[test]
+    fn identity_marker_transfer_keeps_order_and_budget() {
+        let plan = SystemPlan {
+            strict: false,
+            identity: CLI_IDENTITY,
+            billing: Billing {
+                signed: false,
+                version: "2.1.351",
+                message: "",
+                entrypoint: "cli",
+                workload: "",
+                subagent: false,
+                prev_req: "",
+                prompt_id: "",
+                turn_origin: "",
+                turn_counters: None,
+            },
+            date: "2026-12-19",
+            explicit: true,
+        };
+        let order = format!(
+            r#"{{"model":"claude-sonnet-4-6","system":[{{"type":"text","text":"Be brief.","cache_control":{{"type":"ephemeral","ttl":"1h"}}}},{{"type":"text","text":"{CLI_IDENTITY}","cache_control":{{"type":"ephemeral"}}}}],"messages":[{{"role":"user","content":"hi"}}]}}"#
+        );
+        let out = install_system(order, &plan);
+        assert!(!rawjson::get(&out, "system.1.cache_control").exists(), "{out}");
+        assert_eq!(out.matches(r#""ttl":"1h""#).count(), 1, "{out}");
+        let marked = r#"{"type":"text","text":"m","cache_control":{"type":"ephemeral"}}"#;
+        let budget = format!(
+            r#"{{"model":"claude-sonnet-4-6","cache_control":{{"type":"ephemeral"}},"system":[{{"type":"text","text":"{CLI_IDENTITY}","cache_control":{{"type":"ephemeral"}}}}],"messages":[{{"role":"user","content":[{marked},{marked},{marked}]}}]}}"#
+        );
+        let out = install_system(budget, &plan);
+        assert!(!rawjson::get(&out, "system.1.cache_control").exists(), "{out}");
+        assert!(rawjson::get(&out, "cache_control").exists());
+        assert_eq!(
+            out.matches(r#""cache_control":{"type":"ephemeral"}"#).count(),
+            4,
+            "{out}"
+        );
+    }
+
+    /// A moved member whose name holds a quote would let the delete eat the member before
+    /// it, so `tools` goes last.
+    #[test]
+    fn sdk_cli_empty_tools_appends_past_a_quoted_key() {
+        let body = r#"{"system":"s","\"x":1,"b":2}"#;
+        assert_eq!(
+            ensure_sdk_cli_empty_tools(body.to_owned()).unwrap(),
+            r#"{"system":"s","\"x":1,"b":2,"tools":[]}"#
         );
     }
 

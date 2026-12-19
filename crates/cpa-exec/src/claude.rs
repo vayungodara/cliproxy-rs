@@ -964,14 +964,10 @@ impl WirePolicy {
 
 /// The downstream caller that local continuity and thread state belong to: the access
 /// provider and its principal, since two auth plugins may name different users alike.
-/// Without a principal (the keyless proxy, local-only unless `allow-open-access`) every
+/// Without either (the keyless proxy, local-only unless `allow-open-access`) every
 /// caller is one, as in Go.
 fn caller_scope(caller: &cpa_core::exec::Caller) -> String {
-    let principal = caller.principal.trim();
-    if principal.is_empty() {
-        return String::new();
-    }
-    cpa_common::session::caller_scope(&format!("{}\0{principal}", caller.provider.trim()))
+    session::caller_scope(&caller.provider, &caller.principal)
 }
 
 /// `config.NormalizeClaudeFingerprintProfile`: unknown values are the default ("").
@@ -1916,11 +1912,16 @@ impl<'a> Ctx<'a> {
     /// login saved under an old file name never continues the old account's
     /// conversations, while a token refresh within one account keeps them. Go keys the
     /// file ID alone (docs/DIFFERENCES-FROM-GO.md).
-    // ponytail: an OAuth file with neither `account_uuid` nor `email` still keys by its
-    // file ID alone; telling a replacement from a refresh there needs a login lineage.
+    /// A UUID OAuth preparation derived from the file ID names no account, so it counts
+    /// as none here; the wire keeps sending it.
+    // ponytail: an OAuth file with neither a real `account_uuid` nor `email` still keys
+    // by its file ID alone; telling a replacement from a refresh there needs a login
+    // lineage.
     fn continuity_identity(&self) -> String {
-        let account = identity::account_uuid(self.credential);
         let id = self.credential.id.trim();
+        let account = Some(identity::account_uuid(self.credential))
+            .filter(|a| id.is_empty() || *a != crate::oauth::derived_account_uuid(&format!("auth-id|{id}")))
+            .unwrap_or_default();
         if id.is_empty() {
             return if account.is_empty() {
                 String::new()
@@ -1933,7 +1934,8 @@ impl<'a> Ctx<'a> {
             format!("account:{account}")
         } else if !email.is_empty() {
             format!("email:{email}")
-        } else if !self.oauth_token {
+        } else if cpa_core::registry::dynamic::auth_kind(self.credential) == Some("apikey") {
+            // A configured key is fixed; an OAuth access token rotates on refresh.
             session::credential_scope("", "", &self.api_key)
         } else {
             String::new()
