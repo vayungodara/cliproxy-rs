@@ -4,6 +4,7 @@
 //!
 //! On shutdown Go closes the server at once (`Server.Stop` calls `http.Server.Close`,
 //! documented "without graceful draining"), so the caller simply drops the future.
+//! Go v8.1's `server.shutdown-timeout` (73b86c7f) drains first: see [`serve_draining`].
 
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -139,60 +140,209 @@ pub async fn serve_with_resp(
     tls: Option<Arc<SslAcceptor>>,
     management: Option<Arc<crate::management::Management>>,
 ) -> std::io::Result<()> {
-    loop {
-        let (stream, peer) = match listener.accept().await {
+    serve_draining(
+        listener,
+        app,
+        tls,
+        management,
+        std::future::pending::<tokio::time::Instant>(),
+    )
+    .await
+}
+
+/// What the server tells its connections: keep serving, drain, or close now.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Serving,
+    Draining,
+    Closing,
+}
+
+/// [`serve_with_resp`] that drains once `stop` resolves to a deadline, as Go v8.1's
+/// `Server.Stop` with a positive `server.shutdown-timeout` (73b86c7f): the listener
+/// closes, connections without a request in flight close (including ones still in TLS
+/// or protocol detection), and each other HTTP connection finishes its requests and
+/// closes. At the deadline every HTTP connection still open is closed, as Go's `Close`
+/// after `Shutdown`, and the future returns. Upgraded connections (WebSockets) and RESP
+/// connections are neither waited for nor closed, as Go does not track hijacked
+/// connections. Once `stop` resolves it wins over any connection already waiting.
+pub async fn serve_draining(
+    listener: TcpListener,
+    app: Router,
+    tls: Option<Arc<SslAcceptor>>,
+    management: Option<Arc<crate::management::Management>>,
+    stop: impl std::future::Future<Output = tokio::time::Instant>,
+) -> std::io::Result<()> {
+    // Each HTTP connection holds a receiver until it ends; `closed` waits for them all.
+    let (phase, _) = tokio::sync::watch::channel(Phase::Serving);
+    tokio::pin!(stop);
+    let deadline = loop {
+        let accepted = tokio::select! {
+            biased;
+            deadline = &mut stop => break deadline,
+            accepted = listener.accept() => accepted,
+        };
+        let (stream, peer) = match accepted {
             Ok(conn) => conn,
             // As axum's serve loop: connection errors are the peer's problem; anything
             // else (EMFILE) backs off.
             Err(e) if is_connection_error(&e) => continue,
             Err(e) => {
                 tracing::error!("accept error: {e}");
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                continue;
+                tokio::select! {
+                    biased;
+                    deadline = &mut stop => break deadline,
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => continue,
+                }
             }
         };
         go_socket_defaults(&stream);
+        // Subscribed before the task starts, so a stop sent meanwhile still reaches it.
+        let mut watcher = phase.subscribe();
         let (app, management, tls) = (app.clone(), management.clone(), tls.clone());
         let deadline = tokio::time::Instant::now() + HANDSHAKE_DEADLINE;
         tokio::spawn(async move {
             let Some(acceptor) = tls else {
                 let mut first = [0u8; 1];
-                match tokio::time::timeout_at(deadline, stream.peek(&mut first)).await {
-                    Ok(Ok(n)) if n > 0 => {}
-                    _ => return,
+                let peeked = before_drain(&mut watcher, async {
+                    matches!(tokio::time::timeout_at(deadline, stream.peek(&mut first)).await, Ok(Ok(n)) if n > 0)
+                        .then_some(())
+                });
+                if peeked.await.is_none() {
+                    return;
                 }
                 if crate::resp::is_resp_prefix(first[0]) {
+                    drop(watcher);
                     if let Some(management) = management {
                         crate::resp::serve(stream, peer, management).await;
                     }
                     return;
                 }
-                return serve_connection(stream, peer, app, false).await;
+                return serve_connection(stream, peer, app, false, watcher).await;
             };
-            let Some(mut tls) = handshake(&acceptor, stream, peer, deadline).await else {
+            let Some(mut tls) = before_drain(&mut watcher, handshake(&acceptor, stream, peer, deadline)).await else {
                 return;
             };
             match tls.ssl().selected_alpn_protocol() {
-                Some(b"h2") => return serve_connection(tls, peer, app, true).await,
-                Some(b"http/1.1") => return serve_connection(tls, peer, app, false).await,
+                Some(b"h2") => return serve_connection(tls, peer, app, true, watcher).await,
+                Some(b"http/1.1") => return serve_connection(tls, peer, app, false, watcher).await,
                 _ => {}
             }
-            let first = match tokio::time::timeout_at(deadline, tokio::io::AsyncReadExt::read_u8(&mut tls)).await {
-                Ok(Ok(byte)) => byte,
-                _ => return,
+            let read = before_drain(&mut watcher, async {
+                tokio::time::timeout_at(deadline, tokio::io::AsyncReadExt::read_u8(&mut tls))
+                    .await
+                    .ok()?
+                    .ok()
+            });
+            let Some(first) = read.await else {
+                return;
             };
             let io = Prefixed {
                 first: Some(first),
                 inner: tls,
             };
             if crate::resp::is_resp_prefix(first) {
+                drop(watcher);
                 if let Some(management) = management {
                     crate::resp::serve(io, peer, management).await;
                 }
                 return;
             }
-            serve_connection(io, peer, app, false).await;
+            serve_connection(io, peer, app, false, watcher).await;
         });
+    };
+    drop(listener);
+    let _ = phase.send(Phase::Draining);
+    tokio::select! {
+        biased;
+        _ = phase.closed() => {}
+        _ = tokio::time::sleep_until(deadline) => {
+            let _ = phase.send(Phase::Closing);
+            phase.closed().await;
+        }
+    }
+    Ok(())
+}
+
+/// Runs a protocol-detection step (sniffing, the TLS handshake) unless the server starts
+/// draining first: a connection that has sent no request yet then closes instead of
+/// holding the drain until the handshake deadline, as Go's `Shutdown` closes new idle
+/// connections. A drain already signalled wins over a ready step.
+async fn before_drain<T>(
+    watcher: &mut tokio::sync::watch::Receiver<Phase>,
+    step: impl std::future::Future<Output = Option<T>>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        Ok(()) = watcher.changed() => None,
+        out = step => out,
+    }
+}
+
+/// The requests of one connection whose response has not ended yet: counted from the
+/// service call until the response body is dropped (sent, or abandoned).
+#[derive(Default)]
+struct Active {
+    count: std::sync::atomic::AtomicUsize,
+    idle: tokio::sync::Notify,
+}
+
+impl Active {
+    fn enter(this: &Arc<Self>) -> ActiveGuard {
+        this.count.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        ActiveGuard(this.clone())
+    }
+
+    fn is_idle(&self) -> bool {
+        self.count.load(std::sync::atomic::Ordering::Acquire) == 0
+    }
+
+    async fn idle(&self) {
+        loop {
+            let notified = self.idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_idle() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+struct ActiveGuard(Arc<Active>);
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        if self.0.count.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+            self.0.idle.notify_waiters();
+        }
+    }
+}
+
+/// A response body that keeps its request counted as active until it is dropped.
+struct Tracked {
+    body: axum::body::Body,
+    _active: ActiveGuard,
+}
+
+impl http_body::Body for Tracked {
+    type Data = axum::body::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        std::pin::Pin::new(&mut self.get_mut().body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
     }
 }
 
@@ -287,29 +437,83 @@ async fn handshake(
 /// `disableExtendedConnectProtocol`).
 // ponytail: other HTTP/2 settings (window sizes, frame and header-list limits) are
 // hyper's defaults, not Go's.
-async fn serve_connection<I>(io: I, peer: SocketAddr, app: Router, h2: bool)
+async fn serve_connection<I>(io: I, peer: SocketAddr, app: Router, h2: bool, phase: tokio::sync::watch::Receiver<Phase>)
 where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let service = hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
-        req.extensions_mut().insert(axum::extract::ConnectInfo(peer));
-        let mut app = app.clone();
-        tower_service::Service::call(&mut app, req.map(axum::body::Body::new))
-    });
+    let active = Arc::new(Active::default());
+    let service = {
+        let active = active.clone();
+        hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+            let guard = Active::enter(&active);
+            req.extensions_mut().insert(axum::extract::ConnectInfo(peer));
+            let mut app = app.clone();
+            let call = tower_service::Service::call(&mut app, req.map(axum::body::Body::new));
+            async move {
+                let response = call.await?;
+                Ok::<_, std::convert::Infallible>(
+                    response.map(|body| axum::body::Body::new(Tracked { body, _active: guard })),
+                )
+            }
+        })
+    };
     let io = hyper_util::rt::TokioIo::new(io);
     let result = if h2 {
-        hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+        let conn = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
             .max_concurrent_streams(250)
-            .serve_connection(io, service)
-            .await
+            .serve_connection(io, service);
+        until_drained(conn, phase, &active, |c| c.graceful_shutdown()).await
     } else {
-        hyper::server::conn::http1::Builder::new()
+        let conn = hyper::server::conn::http1::Builder::new()
             .serve_connection(io, service)
-            .with_upgrades()
-            .await
+            .with_upgrades();
+        until_drained(conn, phase, &active, |c| c.graceful_shutdown()).await
     };
     if let Err(e) = result {
         tracing::trace!(%peer, "connection error: {e}");
+    }
+}
+
+/// x/net http2 `goAwayTimeout`: after its last stream ends, a draining connection gets
+/// this long to write what is left and close.
+const GO_AWAY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Runs `conn` to its end, or through a drain: a connection with no request in flight
+/// closes at once; one with requests refuses new ones (hyper's `graceful_shutdown`),
+/// finishes them, and closes within [`GO_AWAY_TIMEOUT`] of the last response ending, so
+/// an HTTP/2 client that never acknowledges the shutdown PING cannot hold it open. At the
+/// drain deadline the connection closes whatever it is doing. `phase` is held until the
+/// connection ends, which is what the drain waits for.
+async fn until_drained<C, E>(
+    conn: C,
+    mut phase: tokio::sync::watch::Receiver<Phase>,
+    active: &Active,
+    shutdown: impl FnOnce(std::pin::Pin<&mut C>),
+) -> Result<(), E>
+where
+    C: std::future::Future<Output = Result<(), E>>,
+{
+    tokio::pin!(conn);
+    tokio::select! {
+        biased;
+        Ok(()) = phase.changed() => {}
+        result = conn.as_mut() => return result,
+    }
+    if *phase.borrow_and_update() == Phase::Closing || active.is_idle() {
+        return Ok(());
+    }
+    shutdown(conn.as_mut());
+    tokio::select! {
+        biased;
+        Ok(()) = phase.changed() => return Ok(()),
+        result = conn.as_mut() => return result,
+        () = active.idle() => {}
+    }
+    tokio::select! {
+        biased;
+        Ok(()) = phase.changed() => Ok(()),
+        result = conn.as_mut() => result,
+        () = tokio::time::sleep(GO_AWAY_TIMEOUT) => Ok(()),
     }
 }
 
@@ -578,5 +782,344 @@ mod tests {
             let reply = socket.recv().await.unwrap().unwrap().into_text().unwrap();
             assert_eq!(reply.as_str(), "ping", "{scheme}");
         }
+    }
+
+    type Server = tokio::task::JoinHandle<io::Result<()>>;
+
+    /// `serve_draining` on a task; sending a deadline starts the drain.
+    fn draining(
+        tcp: TcpListener,
+        app: Router,
+        tls: Option<Arc<SslAcceptor>>,
+    ) -> (tokio::sync::oneshot::Sender<tokio::time::Instant>, Server) {
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(serve_draining(tcp, app, tls, None, async { stopped.await.unwrap() }));
+        (stop, server)
+    }
+
+    /// A drain deadline the tests never reach.
+    fn far() -> tokio::time::Instant {
+        tokio::time::Instant::now() + std::time::Duration::from_secs(60)
+    }
+
+    async fn finished(server: Server, within_ms: u64, what: &str) {
+        tokio::time::timeout(std::time::Duration::from_millis(within_ms), server)
+            .await
+            .unwrap_or_else(|_| panic!("{what}"))
+            .unwrap()
+            .unwrap();
+    }
+
+    /// An HTTPS listener with a throwaway certificate, and a client connected with ALPN h2.
+    async fn h2_over_tls(
+        app: Router,
+    ) -> (
+        tokio::sync::oneshot::Sender<tokio::time::Instant>,
+        Server,
+        tokio_btls::SslStream<TcpStream>,
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "cpa-tls-h2-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cert, key) = self_signed(&dir);
+        let acceptor = tls_acceptor(&cfg(&format!(
+            "server: {{tls: {{enable: true, cert: {cert}, key: {key}}}}}\n"
+        )))
+        .unwrap()
+        .unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let (stop, server) = draining(tcp, app, Some(acceptor));
+        let mut connector = SslConnector::builder(SslMethod::tls()).unwrap();
+        connector.set_verify(SslVerifyMode::NONE);
+        connector.set_alpn_protos(b"\x02h2").unwrap();
+        let ssl = connector.build().configure().unwrap().into_ssl("127.0.0.1").unwrap();
+        let mut tls = tokio_btls::SslStream::new(ssl, TcpStream::connect(addr).await.unwrap()).unwrap();
+        std::pin::Pin::new(&mut tls).connect().await.unwrap();
+        assert_eq!(tls.ssl().selected_alpn_protocol(), Some(&b"h2"[..]));
+        (stop, server, tls)
+    }
+
+    /// The server's HTTP/2 SETTINGS go out as soon as h2 is negotiated, before the client
+    /// sends its preface, as Go's server does.
+    #[tokio::test]
+    async fn h2_settings_are_not_held_for_the_client_preface() {
+        let (_stop, _server, mut tls) = h2_over_tls(app()).await;
+        let mut head = [0u8; 9];
+        tokio::time::timeout(std::time::Duration::from_secs(2), tls.read_exact(&mut head))
+            .await
+            .expect("SETTINGS before the client preface")
+            .unwrap();
+        assert!(is_h2_settings(&head), "{head:?}");
+    }
+
+    /// An idle HTTP/2 connection closes at once on drain, even when the client never
+    /// answers the shutdown PING.
+    #[tokio::test]
+    async fn drain_closes_idle_h2_connection_without_ping_ack() {
+        let (stop, server, mut tls) = h2_over_tls(app()).await;
+        tls.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
+            .await
+            .unwrap();
+        let mut head = [0u8; 9];
+        tls.read_exact(&mut head).await.unwrap();
+        assert!(is_h2_settings(&head), "{head:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        stop.send(far()).unwrap();
+        finished(server, 2000, "an idle h2 connection holds the drain").await;
+    }
+
+    /// Item 1: at the deadline the server closes a connection whose response is still
+    /// unfinished and returns; the process may go on (credential saves) without it.
+    #[tokio::test]
+    async fn drain_force_closes_unfinished_responses_at_the_deadline() {
+        let app = app().route(
+            "/stuck",
+            axum::routing::get(|| async { std::future::pending::<&'static str>().await }),
+        );
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let (stop, server) = draining(tcp, app, None);
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET /stuck HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let start = tokio::time::Instant::now();
+        stop.send(start + std::time::Duration::from_millis(300)).unwrap();
+        let mut buf = [0u8; 64];
+        let read = tokio::time::timeout(std::time::Duration::from_secs(2), client.read(&mut buf)).await;
+        assert!(
+            matches!(read, Ok(Ok(0)) | Ok(Err(_))),
+            "the connection closes at the deadline: {read:?}"
+        );
+        assert!(
+            start.elapsed() >= std::time::Duration::from_millis(290),
+            "{:?}",
+            start.elapsed()
+        );
+        finished(server, 1000, "the drain returns at its deadline").await;
+    }
+
+    /// A response whose headers are sent but whose body is still streaming counts as in
+    /// flight: the drain lets the body finish.
+    #[tokio::test]
+    async fn drain_waits_for_a_streaming_body() {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let r = release.clone();
+        let app = app().route(
+            "/stream",
+            axum::routing::get(move || async move {
+                let tail = futures_util::stream::once(async move {
+                    r.notified().await;
+                    Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"tail"))
+                });
+                let head = futures_util::stream::iter([Ok(axum::body::Bytes::from_static(b"head"))]);
+                axum::body::Body::from_stream(futures_util::StreamExt::chain(head, tail))
+            }),
+        );
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let (stop, server) = draining(tcp, app, None);
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET /stream HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let mut got = Vec::new();
+        while !String::from_utf8_lossy(&got).contains("head") {
+            let mut buf = [0u8; 512];
+            let n = client.read(&mut buf).await.unwrap();
+            assert!(n > 0, "{got:?}");
+            got.extend_from_slice(&buf[..n]);
+        }
+        stop.send(far()).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(2), client.read_to_end(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&got).contains("tail"),
+            "{:?}",
+            String::from_utf8_lossy(&got)
+        );
+        finished(server, 2000, "the drain returns once the body ends").await;
+    }
+
+    /// Item 1: an upgraded WebSocket neither holds the drain nor closes at its deadline.
+    #[tokio::test]
+    async fn drain_leaves_upgraded_websockets_open() {
+        let echo = Router::new().route(
+            "/ws",
+            axum::routing::get(|ws: axum::extract::ws::WebSocketUpgrade| async move {
+                ws.on_upgrade(|mut socket| async move {
+                    while let Some(Ok(message)) = socket.recv().await {
+                        if socket.send(message).await.is_err() {
+                            break;
+                        }
+                    }
+                })
+            }),
+        );
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let (stop, server) = draining(tcp, echo, None);
+        let client = wreq::Client::builder().http1_only().build().unwrap();
+        let mut socket = client
+            .websocket(format!("ws://{addr}/ws"))
+            .send()
+            .await
+            .unwrap()
+            .into_websocket()
+            .await
+            .unwrap();
+        stop.send(tokio::time::Instant::now() + std::time::Duration::from_millis(200))
+            .unwrap();
+        finished(server, 150, "an upgraded WebSocket holds the drain").await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        socket.send(wreq::ws::message::Message::text("ping")).await.unwrap();
+        let reply = socket.recv().await.unwrap().unwrap().into_text().unwrap();
+        assert_eq!(reply.as_str(), "ping");
+    }
+
+    /// Item 4: a stop that is already signalled wins over ready I/O, so a request that is
+    /// waiting in the socket when the drain starts is never served.
+    #[tokio::test]
+    async fn signalled_stop_wins_over_ready_io() {
+        for round in 0..40 {
+            let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = tcp.local_addr().unwrap();
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client
+                .write_all(b"GET /peer HTTP/1.1\r\nHost: x\r\n\r\n")
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            let server = tokio::spawn(serve_draining(tcp, app(), None, None, async { far() }));
+            finished(server, 2000, "the drain returns").await;
+            let mut got = Vec::new();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), client.read_to_end(&mut got)).await;
+            assert!(got.is_empty(), "round {round}: {:?}", String::from_utf8_lossy(&got));
+        }
+    }
+
+    /// A drain closes an HTTPS connection that negotiated h2 but has not sent its
+    /// preface, instead of waiting for it.
+    #[tokio::test]
+    async fn drain_closes_h2_connection_awaiting_preface() {
+        let dir = std::env::temp_dir().join(format!("cpa-tls-drain-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cert, key) = self_signed(&dir);
+        let acceptor = tls_acceptor(&cfg(&format!(
+            "server: {{tls: {{enable: true, cert: {cert}, key: {key}}}}}\n"
+        )))
+        .unwrap()
+        .unwrap();
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let (stop, server) = draining(tcp, app(), Some(acceptor));
+        let mut connector = SslConnector::builder(SslMethod::tls()).unwrap();
+        connector.set_verify(SslVerifyMode::NONE);
+        connector.set_alpn_protos(b"\x02h2").unwrap();
+        let ssl = connector.build().configure().unwrap().into_ssl("127.0.0.1").unwrap();
+        let mut tls = tokio_btls::SslStream::new(ssl, TcpStream::connect(addr).await.unwrap()).unwrap();
+        std::pin::Pin::new(&mut tls).connect().await.unwrap();
+        assert_eq!(tls.ssl().selected_alpn_protocol(), Some(&b"h2"[..]));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        stop.send(far()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .expect("the drain closes a connection still awaiting its preface")
+            .unwrap()
+            .unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Go v8.1 `Server.Stop` with `server.shutdown-timeout` (73b86c7f), a listed
+    /// addition: a drain refuses new connections, closes idle keep-alive ones and ones
+    /// that have sent nothing yet, lets the in-flight request finish and returns without
+    /// waiting for an upgraded WebSocket.
+    #[tokio::test]
+    async fn drain_finishes_in_flight_requests_only() {
+        use std::time::Duration;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (e, r) = (entered.clone(), release.clone());
+        let app = app()
+            .route(
+                "/slow",
+                axum::routing::get(move || async move {
+                    e.notify_one();
+                    r.notified().await;
+                    "done"
+                }),
+            )
+            .route(
+                "/ws",
+                axum::routing::any(|ws: axum::extract::ws::WebSocketUpgrade| async move {
+                    ws.on_upgrade(|mut socket| async move {
+                        while let Some(Ok(message)) = socket.recv().await {
+                            if socket.send(message).await.is_err() {
+                                break;
+                            }
+                        }
+                    })
+                }),
+            );
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let (stop, server) = draining(tcp, app, None);
+
+        // Connected but silent: still in protocol detection, which must not hold the drain
+        // until the 10 s handshake deadline.
+        let _silent = TcpStream::connect(addr).await.unwrap();
+        let mut idle = TcpStream::connect(addr).await.unwrap();
+        idle.write_all(b"GET /peer HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
+        let mut buf = [0u8; 512];
+        assert!(idle.read(&mut buf).await.unwrap() > 0);
+        let mut socket = wreq::Client::new()
+            .websocket(format!("ws://{addr}/ws"))
+            .send()
+            .await
+            .unwrap()
+            .into_websocket()
+            .await
+            .unwrap();
+        let mut slow = TcpStream::connect(addr).await.unwrap();
+        slow.write_all(b"GET /slow HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
+        entered.notified().await;
+
+        stop.send(far()).unwrap();
+        let closed = tokio::time::timeout(Duration::from_secs(2), idle.read(&mut buf)).await;
+        assert_eq!(closed.unwrap().unwrap(), 0, "the idle connection closes");
+        assert!(TcpStream::connect(addr).await.is_err(), "the listener is closed");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!server.is_finished(), "the drain waits for the in-flight request");
+
+        release.notify_one();
+        let mut reply = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), slow.read_to_end(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&reply).ends_with("done"), "{reply:?}");
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("the drain waits only for HTTP requests in flight")
+            .unwrap()
+            .unwrap();
+        socket.send(wreq::ws::message::Message::text("ping")).await.unwrap();
+        let echo = socket.recv().await.unwrap().unwrap().into_text().unwrap();
+        assert_eq!(echo.as_str(), "ping");
     }
 }

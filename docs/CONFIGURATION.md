@@ -36,6 +36,7 @@ observability:
 | `port` | The port, `8317` by default. |
 | `tls.enable`, `tls.cert`, `tls.key` | Serve HTTPS on the same port with this certificate and key file. |
 | `max-request-body-bytes` | The largest request body accepted, in bytes; `0` (the default) or a negative value sets no limit. A larger body gets `413` before it is processed: on the client routes, the Management API and plugin routes. As in Go, a streamed body whose JSON value or multipart form ends before the limit is handled from the bytes before it. Changes apply to the next request. The client routes also stop at 64 MiB whatever this says. The older top-level `max-request-body-bytes` also works; the one under `server` wins. |
+| `shutdown-timeout` | How many seconds a stopping server (SIGINT or SIGTERM) lets requests in flight finish, as in CLIProxyAPI v8.1. It stops accepting connections, closes idle ones, and closes the rest once the time is up. As in Go, the whole shutdown has 30 seconds from the signal, so a larger value, or a slow Home or pprof shutdown before it, shortens the wait. `0` (the default) or a negative value stops at once, as before. Open WebSockets are not waited for; they end with the process. The value in force when the server stops applies. The older top-level `shutdown-timeout` also works; the one under `server` wins. |
 | `github-token` | A GitHub token. CLIProxyAPI sends it to the GitHub API ahead of the `GITHUB_TOKEN` environment variable: on its release checks, its panel downloads and plugin store requests that no `plugins.store-auth` rule covers. cliproxy-rs keeps the setting but sends it nowhere yet: its release check sends no token, its dashboard is built in, and the plugin store use is upcoming. Management API config reads show it, as in CLIProxyAPI. The older top-level `github-token` also works; the one under `server` wins. |
 | `trusted-proxies` | Addresses of reverse proxies or tunnels whose `X-Forwarded-For` header is trusted. Set it when a tunnel on the same machine forwards requests, for example `[127.0.0.1, "::1"]`. See [running it safely](GETTING-STARTED.md#running-it-safely). |
 
@@ -218,17 +219,17 @@ This setting exists only in cliproxy-rs. CLIProxyAPI starts with it in the file 
 
 ## CLIProxyAPI v8.1 settings
 
-A config written for CLIProxyAPI v8.1.31 loads, in the current or the older flat layout, and saves through the v8 Management API keep its v8.1 settings instead of moving them into comments. Saves through the older `/v0/management` key-list endpoints still drop the v8.1 fields of the list they rewrite. Values are checked as Go checks them, except `server.server-id` and the `disable-image-generation` of a `codex` group or key: cliproxy-rs keeps those as written, unchecked, until it supports them. Two v8.1 settings work as in Go:
+A config written for CLIProxyAPI v8.1.31 loads, in the current or the older flat layout, and saves through the v8 Management API keep its v8.1 settings instead of moving them into comments. Saves through the older `/v0/management` key-list endpoints still drop the v8.1 fields of the list they rewrite. Values are checked as Go checks them, except `server.server-id` and the `disable-image-generation` of a `codex` group or key: cliproxy-rs keeps those as written, unchecked, until it supports them. Three v8.1 settings work as in Go:
 
 - `request-scoped-errors` on a `vertex` group or key ([`30a7c3bd`](https://github.com/router-for-me/CLIProxyAPI/commit/30a7c3bd)) classifies that key's upstream errors, as on the other providers' keys. A key's own list replaces the group's. Patterns are trimmed and rules without a positive `status`, a pattern or an `action` are dropped, as in Go.
 - `max-context-length` on a `vertex` model ([`4cadbf1e`](https://github.com/router-for-me/CLIProxyAPI/commit/4cadbf1e)) sets the context window the model list reports.
+- `server.shutdown-timeout` ([`73b86c7f`](https://github.com/router-for-me/CLIProxyAPI/commit/73b86c7f)) lets requests in flight finish on shutdown; see [server](#server).
 
-The others are accepted but do nothing yet. Each one a config sets is named in a warning when the config loads or reloads, such as `config: server.shutdown-timeout (CLIProxyAPI v8.1) is not supported yet and has no effect`. The warning never includes the value.
+The others are accepted but do nothing yet. Each one a config sets is named in a warning when the config loads or reloads, such as `config: server.kv-store (CLIProxyAPI v8.1) is not supported yet and has no effect`. The warning never includes the value.
 
 | Setting | Go commit |
 |---|---|
 | `server.server-id` (Go writes it on start; cliproxy-rs never writes one) | [`69607634`](https://github.com/router-for-me/CLIProxyAPI/commit/69607634) |
-| `server.shutdown-timeout` | [`73b86c7f`](https://github.com/router-for-me/CLIProxyAPI/commit/73b86c7f) |
 | `server.kv-store` | [`ec14dc47`](https://github.com/router-for-me/CLIProxyAPI/commit/ec14dc47), [`1d16ee48`](https://github.com/router-for-me/CLIProxyAPI/commit/1d16ee48) |
 | `server.response-compression`, `upstream.codex.upstream-request-compression`, `upstream.codex.upstream-request-compression-min-bytes`, `upstream.codex.websocket-compression` | [`064e008b`](https://github.com/router-for-me/CLIProxyAPI/commit/064e008b) |
 | `upstream.claude.upstream-request-compression` | [`57bf1812`](https://github.com/router-for-me/CLIProxyAPI/commit/57bf1812) |

@@ -1093,6 +1093,19 @@ impl Config {
         u64::try_from(go_int(value)?).ok().filter(|&n| n > 0)
     }
 
+    /// `server.shutdown-timeout` (legacy root `shutdown-timeout`), Go v8.1
+    /// `ShutdownTimeoutSeconds` (73b86c7f): how long a stopping server lets in-flight
+    /// requests finish. Zero when omitted or not positive: close at once, as before.
+    pub fn shutdown_timeout(&self) -> std::time::Duration {
+        let seconds = self
+            .document
+            .get("server")
+            .and_then(|s| s.get("shutdown-timeout"))
+            .and_then(go_int)
+            .and_then(|n| u64::try_from(n).ok());
+        std::time::Duration::from_secs(seconds.unwrap_or(0))
+    }
+
     /// Go `Config.ForAPIKey`: the view an API-key credential sees, with the v8
     /// OAuth-only provider settings set to their typed zero. Borrowed when there are
     /// none.
@@ -2135,7 +2148,6 @@ api-keys:
                 "server.kv-store",
                 "server.response-compression",
                 "server.server-id",
-                "server.shutdown-timeout",
                 "upstream.claude.cloak",
                 "upstream.claude.header-defaults.native-entrypoints",
                 "upstream.claude.server-side-fallback",
@@ -2147,6 +2159,17 @@ api-keys:
         schema::validate(&cfg.document, true).unwrap();
         let mut migrated = cfg.document.clone();
         assert!(schema::archive_unknown(&mut migrated).is_empty());
+    }
+
+    /// Go v8.1 `ShutdownTimeoutSeconds` (73b86c7f): seconds under `server`, or the
+    /// legacy top-level key; absent or not positive is 0, which closes at once.
+    #[test]
+    fn v81_shutdown_timeout_reads_seconds() {
+        let secs = |text: &str| Config::parse(text).unwrap().shutdown_timeout().as_secs();
+        assert_eq!(secs(V81), 30);
+        assert_eq!(secs("shutdown-timeout: 7\n"), 7);
+        assert_eq!(secs("server: {port: 8317}\n"), 0);
+        assert_eq!(secs("server: {shutdown-timeout: -5}\n"), 0);
     }
 
     /// The new keys are typed as in Go, and Go's per-provider group fields stay narrow.
