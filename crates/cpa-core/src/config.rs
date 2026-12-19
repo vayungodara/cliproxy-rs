@@ -322,7 +322,7 @@ pub fn config_value(text: &str) -> anyhow::Result<Value> {
     let mut value = parse_yaml(text)?;
     timestamp::refuse_wide_offsets(&value)?;
     binary::decode(text, &mut value, Some(&[]), binary::Mode::File)?;
-    binary::check_image_modes(text)?;
+    binary::check_image_modes(text, &value)?;
     Ok(value)
 }
 
@@ -2219,6 +2219,25 @@ api-keys:
         assert_eq!(
             multimedia.document["multimedia"]["disable-image-generation"],
             Value::Bool(true)
+        );
+        // yaml.v3 v3.0.1 never decodes a merged field that an explicit key or an earlier
+        // merge source shadows, so Go loads these; only a winning spelling is checked.
+        for (text, want) in [
+            (
+                "plugins: {configs: {p: &b {disable-image-generation: 0x1}}}\nmultimedia: {<<: *b, disable-image-generation: chat}\n",
+                Value::from("chat"),
+            ),
+            (
+                "plugins: {configs: {a: &a {disable-image-generation: false}, b: &b {disable-image-generation: 0x1}}}\nmultimedia: {<<: [*a, *b]}\n",
+                Value::Bool(false),
+            ),
+        ] {
+            let cfg = Config::parse(text).unwrap_or_else(|e| panic!("{text}: {e:#}"));
+            assert_eq!(cfg.document["multimedia"]["disable-image-generation"], want, "{text}");
+        }
+        assert!(
+            Config::parse("plugins: {configs: {p: &b {disable-image-generation: 0x1}}}\nmultimedia: {<<: *b}\n")
+                .is_err()
         );
 
         let cfg = Config::parse(

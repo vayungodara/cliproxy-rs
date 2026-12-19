@@ -95,15 +95,47 @@ pub(super) fn decode(text: &str, value: &mut Value, literals: Option<&[&str]>, m
 /// Go `parseDisableImageGenerationNode` reads a mode's source text, where serde_yaml_ng
 /// reads `0x1` as the number 1: refuses a config file whose `disable-image-generation`
 /// spelling Go refuses. The document keeps the YAML type ([`super::schema::image_mode`]).
-pub(super) fn check_image_modes(text: &str) -> anyhow::Result<()> {
+/// yaml.v3 v3.0.1 never decodes a merged field that an explicit key or an earlier
+/// merge source shadows, so only the spellings that survive merge expansion count.
+/// `value` is `text` parsed, merges not yet expanded.
+pub(super) fn check_image_modes(text: &str, value: &Value) -> anyhow::Result<()> {
     if !text.contains("disable-image-generation") {
         return Ok(());
     }
-    let walk = Walk::run(text, Some(&[]), Mode::ImageModes)?;
-    for found in walk.found.iter().filter(|f| f.kind == Kind::Literal(true)) {
-        super::schema::image_mode(&found.value).map_err(anyhow::Error::msg)?;
+    let tag = serde_yaml_ng::value::Tag::new("cpa-image-mode");
+    let mut found: Vec<Found> = Walk::run(text, Some(&[]), Mode::ImageModes)?
+        .found
+        .into_iter()
+        .filter(|f| f.kind == Kind::Literal(true))
+        .map(|mut f| {
+            let value = std::mem::take(&mut f.value);
+            f.value = Value::Tagged(Box::new(serde_yaml_ng::value::TaggedValue {
+                tag: tag.clone(),
+                value,
+            }));
+            f
+        })
+        .collect();
+    if found.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    found.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut marked = value.clone();
+    apply(&mut marked, 0, &found)?;
+    super::expand_merges(&mut marked)?;
+    check_marked(&marked, &tag)
+}
+
+fn check_marked(value: &Value, tag: &serde_yaml_ng::value::Tag) -> anyhow::Result<()> {
+    match value {
+        Value::Tagged(t) if t.tag == *tag => super::schema::image_mode(&t.value)
+            .map(drop)
+            .map_err(anyhow::Error::msg),
+        Value::Tagged(t) => check_marked(&t.value, tag),
+        Value::Mapping(m) => m.values().try_for_each(|v| check_marked(v, tag)),
+        Value::Sequence(items) => items.iter().try_for_each(|v| check_marked(v, tag)),
+        _ => Ok(()),
+    }
 }
 
 /// Whether `value` holds a `<<` key or a mapping or sequence used as a key (whose own
