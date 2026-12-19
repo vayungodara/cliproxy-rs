@@ -11,6 +11,7 @@ use cpa_core::gostr::GoStr;
 use http::HeaderMap;
 
 use super::betas::{self, Requested};
+use super::cloak;
 use super::detect::{header, header_values};
 use super::profile::{self, Profile};
 use super::settings::Settings;
@@ -119,6 +120,10 @@ pub(crate) const MESSAGES_ORDER: &[&str] = &[
     "anthropic-dangerous-direct-browser-access",
     "anthropic-version",
     "x-app",
+    "x-claude-1p-request-class",
+    "x-claude-code-prompt-id",
+    "x-claude-code-request-class",
+    "x-claude-code-sandy-plover",
     "x-client-request-id",
     "Connection",
     "Host",
@@ -132,6 +137,10 @@ const WIRE_CASING: &[(&str, &str)] = &[
     ("Anthropic-Beta", "anthropic-beta"),
     ("Anthropic-Version", "anthropic-version"),
     ("X-App", "x-app"),
+    ("X-Claude-1p-Request-Class", "x-claude-1p-request-class"),
+    ("X-Claude-Code-Prompt-Id", "x-claude-code-prompt-id"),
+    ("X-Claude-Code-Request-Class", "x-claude-code-request-class"),
+    ("X-Claude-Code-Sandy-Plover", "x-claude-code-sandy-plover"),
     ("X-Client-Request-Id", "x-client-request-id"),
     (
         "Anthropic-Dangerous-Direct-Browser-Access",
@@ -207,7 +216,7 @@ pub(crate) fn build(p: &Plan<'_>) -> GoHeader {
 
     let mut base = incoming_betas.clone();
     if !preserve_caller {
-        base = betas::cli(p.body, &requested, p.use_oauth_betas);
+        base = betas::cli(p.body, &requested, p.use_oauth_betas, "cli");
         if p.count_tokens {
             base = betas::count_tokens(p.use_oauth_betas);
             if advisor {
@@ -220,6 +229,14 @@ pub(crate) fn build(p: &Plan<'_>) -> GoHeader {
         if advisor {
             base = betas::with_advisor(&base);
         }
+        // 704d76b3: Claude Code drops some first-party betas behind a custom base URL;
+        // they go back in their wire slots on the way to api.anthropic.com.
+        let merge = p.first_party
+            && !p.count_tokens
+            && !p.helper
+            && !signals::probe_or_helper(p.body)
+            && (p.cli_fingerprint || p.use_oauth_betas);
+        let mut extended_ttl = false;
         if p.use_oauth_betas && !p.helper {
             if p.count_tokens {
                 base = betas::with_count_oauth(&base);
@@ -227,8 +244,15 @@ pub(crate) fn build(p: &Plan<'_>) -> GoHeader {
                 let sub = signals::subagent(p.incoming, p.body);
                 let probe = signals::probe_or_helper(p.body);
                 let sub1h = sub && signals::subagent_requests_1h(p.incoming, p.body);
-                base = betas::with_oauth_credential(&base, (!sub || sub1h) && !probe);
+                extended_ttl = (!sub || sub1h) && !probe;
+                // The merge places extended-cache-ttl before cache-diagnosis instead.
+                base = betas::with_oauth_credential(&base, extended_ttl && !merge);
             }
+        }
+        if merge {
+            let entrypoint = passthrough_entrypoint(p.body, p.incoming);
+            let baseline = betas::cli(p.body, &requested, p.use_oauth_betas, &entrypoint);
+            base = betas::merge_passthrough_first_party(&base, &baseline, extended_ttl);
         }
     } else if preserve_caller && p.use_oauth_betas {
         base = if p.count_tokens {
@@ -415,7 +439,10 @@ pub(crate) fn build(p: &Plan<'_>) -> GoHeader {
     }
     if p.confirmed {
         for name in [
+            "X-Claude-1P-Request-Class",
             "X-Claude-Code-Request-Class",
+            "X-Claude-Code-Prompt-Id",
+            "X-Claude-Code-Sandy-Plover",
             "X-Claude-Code-Agent-Type",
             "X-Claude-Code-Prev-Tool-Durations",
             "X-Claude-Code-Compaction",
@@ -425,6 +452,28 @@ pub(crate) fn build(p: &Plan<'_>) -> GoHeader {
             if !v.is_empty() {
                 h.set(name, v);
             }
+        }
+    }
+    // 704d76b3: the first-party request headers Claude Code omits behind a custom base
+    // URL. An unconfirmed caller's values were not copied above, so these are CPA's.
+    if p.first_party && !p.count_tokens && !p.helper && !signals::probe_or_helper(p.body) {
+        if !signals::subagent(p.incoming, p.body) {
+            // 1fb379b7: x-claude-1p-request-class from 2.1.345 on; removed below for an
+            // older outgoing User-Agent.
+            for name in ["X-Claude-1P-Request-Class", "X-Claude-Code-Request-Class"] {
+                if h.get(name).is_empty() {
+                    h.set(name, "main");
+                }
+            }
+        }
+        let (_, prompt_id) = signals::billing_tags(p.body);
+        if !prompt_id.is_empty() {
+            h.set("X-Claude-Code-Prompt-Id", prompt_id);
+        } else if h.get("X-Claude-Code-Prompt-Id").is_empty() {
+            h.set("X-Claude-Code-Prompt-Id", new_request_id());
+        }
+        if h.get("X-Claude-Code-Sandy-Plover").is_empty() {
+            h.set("X-Claude-Code-Sandy-Plover", "[]");
         }
     }
     if p.first_party || (p.helper && !header(p.incoming, "x-client-request-id").is_empty()) {
@@ -457,6 +506,12 @@ pub(crate) fn build(p: &Plan<'_>) -> GoHeader {
         None => legacy_device_headers(&mut h, p),
     }
     custom_headers(&mut h, p);
+    let outgoing = h.get("User-Agent").trim();
+    if !(super::detect::native_user_agent(outgoing)
+        && matches!(profile::version(outgoing), Some((2, 1, patch)) if patch >= 345))
+    {
+        h.del("X-Claude-1P-Request-Class");
+    }
     if p.first_party {
         h.set("Anthropic-Beta", base.as_str());
         transport(&mut h);
@@ -495,7 +550,7 @@ fn legacy_device_headers(h: &mut GoHeader, p: &Plan<'_>) {
             .trim();
         // A newer native release keeps its own SDK and runtime versions, so they match
         // its User-Agent (docs/DIFFERENCES-FROM-GO.md); otherwise Go's baseline values.
-        let newer = profile::newer_than_baseline(ua, p.settings);
+        let newer = profile::newer_than_floor(ua, p.settings);
         ensure_valid("X-Stainless-Runtime-Version", &d.runtime_version, &|v| {
             v == d.runtime_version || (newer && profile::runtime_version_ok(v))
         });
@@ -533,7 +588,9 @@ fn copy_caller_fingerprint(h: &mut GoHeader, incoming: &HeaderMap, confirmed: bo
             || n.starts_with("x-stainless-")
             || n.starts_with("x-claude-code-")
             || n.starts_with("x-claude-remote-");
-        if !fingerprint || (!confirmed && (n.starts_with("x-claude-code-") || n.starts_with("x-claude-remote-"))) {
+        let claude_code =
+            n == "x-claude-1p-request-class" || n.starts_with("x-claude-code-") || n.starts_with("x-claude-remote-");
+        if !(fingerprint || claude_code) || (!confirmed && claude_code) {
             continue;
         }
         h.del(n);
@@ -541,6 +598,37 @@ fn copy_caller_fingerprint(h: &mut GoHeader, incoming: &HeaderMap, confirmed: bo
             h.add(n, value);
         }
     }
+}
+
+/// `claudePassthroughEntrypoint`: the billing block's `cc_entrypoint`, else the second
+/// field of the User-Agent's `(external, <entrypoint>, ...)` comment, else `cli`.
+fn passthrough_entrypoint(body: &str, incoming: &HeaderMap) -> String {
+    let system = rawjson::get(body, "system");
+    let billing = match system.kind() {
+        gjson::Kind::Array => system
+            .array()
+            .first()
+            .map(|b| b.get("text").str().to_owned())
+            .unwrap_or_default(),
+        gjson::Kind::String => system.str().to_owned(),
+        _ => String::new(),
+    };
+    let tag = cloak::billing_tag(&billing, "cc_entrypoint");
+    if !tag.is_empty() {
+        return tag.to_owned();
+    }
+    let comment = header(incoming, "user-agent")
+        .trim()
+        .split_once('(')
+        .and_then(|(_, rest)| rest.split_once(')'))
+        .map(|(inner, _)| inner);
+    if let Some(inner) = comment {
+        let fields: Vec<&str> = inner.split(',').collect();
+        if fields.len() >= 2 && fields[0].trim().go_eq_fold("external") && !fields[1].trim().is_empty() {
+            return fields[1].trim().to_owned();
+        }
+    }
+    "cli".into()
 }
 
 /// `util.ApplyCustomHeadersFromAttrs` through the shared `cpa_common::headers`.
@@ -623,20 +711,8 @@ mod tests {
         assert!(!needs_cached_session(true, true, "explicit-session"));
     }
 
-    #[test]
-    fn harness_unconfirmed_oauth_messages_headers_match_go_capture() {
-        let settings = super::super::tests::go_settings();
-        let incoming: HeaderMap = [
-            ("authorization", "Bearer fixture-client-key"),
-            ("content-type", "application/json"),
-            ("anthropic-version", "2023-06-01"),
-            ("x-claude-code-session-id", "11111111-2222-4333-8444-555555555555"),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.parse().unwrap(), v.parse().unwrap()))
-        .collect();
+    fn plan_headers(settings: &Settings, incoming: &HeaderMap, body: &str, confirmed: bool) -> Vec<(String, String)> {
         let attributes = Default::default();
-        let body = r#"{"model":"claude-sonnet-4-6","diagnostics":{"previous_message_id":null}}"#;
         let h = build(&Plan {
             api_key: "sk-ant-oat01-FAKE",
             bearer: true,
@@ -645,19 +721,40 @@ mod tests {
             stream: false,
             extra_betas: &[],
             body,
-            incoming: &incoming,
-            confirmed: false,
+            incoming,
+            confirmed,
             helper: false,
             cli_fingerprint: true,
             use_oauth_betas: true,
             session_id: "dd01238e-cdb5-5572-8f27-a28d98fe9075",
-            settings: &settings,
+            settings,
             attributes: &attributes,
             cpa_session: "",
             device_profile: None,
             cached_session_id: "",
         });
-        let (pairs, order) = wire(h, true, false);
+        wire(h, true, false).0
+    }
+
+    /// Go v8.1.31's cloaked Claude Code 2.1.351 Messages headers on api.anthropic.com:
+    /// the measured order and casing (utls_client.go, claudeWireHeaderCasing) with the
+    /// first-party request headers 704d76b3 and 1fb379b7 complete.
+    #[test]
+    fn unconfirmed_oauth_messages_headers_match_go_v8_1() {
+        let incoming: HeaderMap = [
+            ("authorization", "Bearer fixture-client-key"),
+            ("content-type", "application/json"),
+            ("anthropic-version", "2023-06-01"),
+            ("x-claude-code-session-id", "11111111-2222-4333-8444-555555555555"),
+            // An unconfirmed caller's values are never forwarded.
+            ("x-claude-code-request-class", "spoofed"),
+            ("x-claude-1p-request-class", "spoofed"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.parse().unwrap(), v.parse().unwrap()))
+        .collect();
+        let body = r#"{"model":"claude-sonnet-4-6","diagnostics":{"previous_message_id":null}}"#;
+        let pairs = plan_headers(&Settings::default(), &incoming, body, false);
         let names: Vec<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(
             names,
@@ -679,17 +776,116 @@ mod tests {
                 "anthropic-dangerous-direct-browser-access",
                 "anthropic-version",
                 "x-app",
+                "x-claude-1p-request-class",
+                "x-claude-code-prompt-id",
+                "x-claude-code-request-class",
+                "x-claude-code-sandy-plover",
                 "x-client-request-id",
                 "Connection",
                 "Accept-Encoding"
             ]
         );
-        assert_eq!(order[19], "Host");
-        assert_eq!(order[21], "Content-Length");
         let get = |n: &str| pairs.iter().find(|(k, _)| k == n).unwrap().1.clone();
-        assert_eq!(get("User-Agent"), "claude-cli/2.1.280 (external, cli)");
+        assert_eq!(get("User-Agent"), "claude-cli/2.1.351 (external, cli)");
+        assert_eq!(get("X-Stainless-Package-Version"), "0.128.0");
+        assert_eq!(get("X-Stainless-Runtime-Version"), "v26.12.1");
         assert_eq!(get("X-Stainless-OS"), "MacOS");
         assert_eq!(get("Accept-Encoding"), "gzip, deflate, br, zstd");
+        assert_eq!(get("x-claude-1p-request-class"), "main");
+        assert_eq!(get("x-claude-code-request-class"), "main");
+        assert_eq!(get("x-claude-code-sandy-plover"), "[]");
+        // Without a billing prompt ID the prompt ID is a fresh UUID.
+        assert!(uuid::Uuid::parse_str(&get("x-claude-code-prompt-id")).is_ok());
+        assert_eq!(
+            get("anthropic-beta"),
+            "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,context-management-2025-06-27,prompt-caching-scope-2026-01-05,tool-provenance-2026-10-26,thinking-token-count-2026-05-13,effort-2025-11-24,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07"
+        );
+    }
+
+    /// The billing prompt ID becomes x-claude-code-prompt-id; a confirmed caller keeps
+    /// its own request class, and x-claude-1p-request-class goes only with a 2.1.345 or
+    /// newer outgoing User-Agent. Subagents send no request class.
+    #[test]
+    fn first_party_request_headers_follow_the_request() {
+        let billed = r#"{"model":"claude-sonnet-4-6","system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.351.128; cc_entrypoint=cli; cch=00000; cc_prompt_id=83ec619f-ab81-4d70-9c67-44c3865291b9;"}]}"#;
+        let native = |ua: &str, extra: &[(&str, &str)]| -> HeaderMap {
+            [
+                ("user-agent", ua),
+                ("x-stainless-package-version", "0.128.0"),
+                ("x-stainless-runtime-version", "v26.12.1"),
+            ]
+            .iter()
+            .chain(extra)
+            .map(|(k, v)| (k.parse().unwrap(), v.parse().unwrap()))
+            .collect()
+        };
+        let get = |pairs: &[(String, String)], n: &str| pairs.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone());
+        let pairs = plan_headers(
+            &Settings::default(),
+            &native(
+                "claude-cli/2.1.351 (external, cli)",
+                &[("x-claude-code-request-class", "compact")],
+            ),
+            billed,
+            true,
+        );
+        assert_eq!(
+            get(&pairs, "x-claude-code-prompt-id").as_deref(),
+            Some("83ec619f-ab81-4d70-9c67-44c3865291b9")
+        );
+        assert_eq!(get(&pairs, "x-claude-code-request-class").as_deref(), Some("compact"));
+        assert_eq!(get(&pairs, "x-claude-1p-request-class").as_deref(), Some("main"));
+        let pairs = plan_headers(
+            &Settings::default(),
+            &native("claude-cli/2.1.344 (external, cli)", &[]),
+            billed,
+            true,
+        );
+        assert_eq!(
+            get(&pairs, "User-Agent").as_deref(),
+            Some("claude-cli/2.1.344 (external, cli)")
+        );
+        assert_eq!(get(&pairs, "x-claude-1p-request-class"), None);
+        assert_eq!(get(&pairs, "x-claude-code-request-class").as_deref(), Some("main"));
+        let pairs = plan_headers(
+            &Settings::default(),
+            &native(
+                "claude-cli/2.1.345 (external, cli)",
+                &[("x-claude-code-agent-id", "agent-1")],
+            ),
+            billed,
+            true,
+        );
+        assert_eq!(get(&pairs, "x-claude-1p-request-class"), None);
+        assert_eq!(get(&pairs, "x-claude-code-request-class"), None);
+        assert_eq!(get(&pairs, "x-claude-code-sandy-plover").as_deref(), Some("[]"));
+    }
+
+    /// Confirmed Claude Code behind a custom base URL drops some first-party betas; on the
+    /// way to api.anthropic.com they go back in their wire slots (704d76b3).
+    #[test]
+    fn confirmed_passthrough_restores_first_party_betas() {
+        let mut incoming: HeaderMap = [
+            ("user-agent", "claude-cli/2.1.351 (external, cli)"),
+            ("x-stainless-package-version", "0.128.0"),
+            ("x-stainless-runtime-version", "v26.12.1"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.parse().unwrap(), v.parse().unwrap()))
+        .collect();
+        incoming.insert(
+            "anthropic-beta",
+            "claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27,thinking-token-count-2026-05-13,effort-2025-11-24"
+                .parse()
+                .unwrap(),
+        );
+        let body = r#"{"model":"claude-sonnet-4-6","diagnostics":{"previous_message_id":null}}"#;
+        let pairs = plan_headers(&Settings::default(), &incoming, body, true);
+        let beta = pairs.iter().find(|(k, _)| k == "anthropic-beta").unwrap().1.clone();
+        assert_eq!(
+            beta,
+            "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,tool-provenance-2026-10-26,thinking-token-count-2026-05-13,effort-2025-11-24,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07"
+        );
     }
 }
 
@@ -750,7 +946,8 @@ mod version_tests {
                 "v27.0.1".into()
             )
         );
-        // The baseline release itself keeps Go's baseline SDK and runtime versions.
+        // The 2.1.321 floor itself keeps Go's baseline SDK and runtime versions; a release
+        // between it and the 2.1.351 baseline keeps its own.
         assert_eq!(
             sent("claude-cli/2.1.321 (external, cli)"),
             (
@@ -759,12 +956,24 @@ mod version_tests {
                 "v26.12.1".into()
             )
         );
+        assert_eq!(
+            sent("claude-cli/2.1.334 (external, cli)"),
+            (
+                "claude-cli/2.1.334 (external, cli)".into(),
+                "0.120.4".into(),
+                "v27.0.1".into()
+            )
+        );
         // Another major, or an older release, gets the whole baseline identity.
-        for refused in ["claude-cli/3.0.0 (external, cli)", "claude-cli/2.1.220 (external, cli)"] {
+        for refused in [
+            "claude-cli/3.0.0 (external, cli)",
+            "claude-cli/2.1.320 (external, cli)",
+            "claude-cli/2.1.220 (external, cli)",
+        ] {
             assert_eq!(
                 sent(refused),
                 (
-                    "claude-cli/2.1.321 (external, cli)".into(),
+                    "claude-cli/2.1.351 (external, cli)".into(),
                     "0.128.0".into(),
                     "v26.12.1".into()
                 ),

@@ -1,11 +1,13 @@
 //! Claude transports (helps/utls_client.go, auth/claude/utls_transport.go).
 //!
-//! First-party Anthropic inference uses the deterministic Node/OpenSSL ClientHello
-//! with HTTP/1.1-only ALPN and a final pre_shared_key extension that stays silent
-//! until a session is cached. Clients are cached per effective proxy in a bounded
-//! 64-entry LRU, and each owns its own 32-entry TLS session cache, so resumption
-//! never crosses proxy boundaries. OAuth acquisition has its own compact profile.
-//! Every other origin uses Go's standard transport from [`crate::proxy`].
+//! First-party Anthropic inference uses the deterministic ClientHello of the native
+//! Claude Code 2.1.334 build (Bun, BoringSSL; Go 6a44d386, a listed v8.1 addition):
+//! X25519MLKEM768 first with key shares for it and X25519, HTTP/1.1-only ALPN and a
+//! final pre_shared_key extension that stays silent until a session is cached.
+//! Clients are cached per effective proxy in a bounded 64-entry LRU, and each owns
+//! its own 32-entry TLS session cache, so resumption never crosses proxy boundaries.
+//! OAuth acquisition has its own compact profile. Every other origin uses Go's
+//! standard transport from [`crate::proxy`].
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -116,16 +118,31 @@ enum Profile {
 }
 
 pub(crate) fn options(oauth: bool) -> TlsOptions {
-    // The cipher order is shared by both Go profiles; preserve the TLS 1.3 prefix.
-    let ciphers = concat!(
-        "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:",
-        "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:",
-        "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:",
-        "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:",
-        "ECDHE-ECDSA-AES128-SHA:ECDHE-RSA-AES128-SHA:",
-        "ECDHE-ECDSA-AES256-SHA:ECDHE-RSA-AES256-SHA:",
-        "AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA",
-    );
+    // Both Go profiles follow the native Claude Code 2.1.334 capture (6a44d386). The
+    // OAuth hello uses Node's default cipher order as Bun's node:tls applies it; keep
+    // the TLS 1.3 prefix as given.
+    let ciphers = if oauth {
+        concat!(
+            "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:",
+            "ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:",
+            "ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384:",
+            "ECDHE-RSA-AES128-SHA256:",
+            "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:",
+            "ECDHE-ECDSA-AES128-SHA:ECDHE-RSA-AES128-SHA:",
+            "ECDHE-ECDSA-AES256-SHA:ECDHE-RSA-AES256-SHA:",
+            "AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA",
+        )
+    } else {
+        concat!(
+            "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:",
+            "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:",
+            "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:",
+            "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:",
+            "ECDHE-ECDSA-AES128-SHA:ECDHE-RSA-AES128-SHA:",
+            "ECDHE-ECDSA-AES256-SHA:ECDHE-RSA-AES256-SHA:",
+            "AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA",
+        )
+    };
     let extensions: Vec<ExtensionType> = if oauth {
         [0, 23, 65281, 10, 11, 35, 13, 51, 45, 43, 21, 41]
             .into_iter()
@@ -140,9 +157,9 @@ pub(crate) fn options(oauth: bool) -> TlsOptions {
     TlsOptions::builder()
         .min_tls_version(TlsVersion::TLS_1_2).max_tls_version(TlsVersion::TLS_1_3)
         .cipher_list(ciphers).preserve_tls13_cipher_list(true)
-        .curves_list("X25519:P-256:P-384")
-        .sigalgs_list("ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:rsa_pss_rsae_sha512:rsa_pkcs1_sha512:rsa_pkcs1_sha1")
-        .key_shares(vec![KeyShare::X25519])
+        .curves_list("X25519MLKEM768:X25519:P-256:P-384")
+        .sigalgs_list("ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:rsa_pss_rsae_sha512:rsa_pkcs1_sha512:ed25519:ecdsa_secp521r1_sha512:rsa_pkcs1_sha1")
+        .key_shares(vec![KeyShare::X25519_MLKEM768, KeyShare::X25519])
         .grease_enabled(false).permute_extensions(false).extension_permutation(extensions)
         .alpn_protocols(if oauth { Vec::new() } else { vec![AlpnProtocol::HTTP1] })
         .enable_ocsp_stapling(!oauth).enable_signed_cert_timestamps(!oauth)
@@ -230,17 +247,25 @@ mod tests {
         for oauth in [false, true] {
             let hello = capture(oauth).await;
             assert_eq!(hello.session_len, 32);
-            // Captured from the actual four Go spec/config builders at 6fecc6e
-            // using uTLS v1.8.2 and a local raw TCP listener with the same SNI.
-            assert_eq!(hello.record_len, if oauth { 251 } else { 512 });
-            // Source-derived cipher sequence: helps/utls_client.go and auth/claude/utls_transport.go.
-            assert_eq!(
-                hello.ciphers,
-                [
-                    0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc009, 0xc013, 0xc00a,
-                    0xc014, 0x009c, 0x009d, 0x002f, 0x0035
+            // Go 6a44d386 pins the native Claude Code 2.1.334 capture: a ClientHello body of
+            // 1499 bytes (inference) and 1473 (OAuth) with SNI api.anthropic.com. This SNI is
+            // two bytes longer, and the record adds the four-byte handshake header. The
+            // X25519MLKEM768 share puts the hello past BoringSSL's padding window, so the
+            // inference hello no longer carries a padding extension.
+            assert_eq!(hello.record_len, if oauth { 1473 } else { 1499 } + 2 + 4);
+            // helps/utls_client.go and auth/claude/utls_transport.go at v8.1.31.
+            let ciphers: &[u16] = if oauth {
+                &[
+                    0x1301, 0x1302, 0x1303, 0xc02f, 0xc02b, 0xc030, 0xc02c, 0xc027, 0xcca9, 0xcca8, 0xc009, 0xc013,
+                    0xc00a, 0xc014, 0x009c, 0x009d, 0x002f, 0x0035,
                 ]
-            );
+            } else {
+                &[
+                    0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc009, 0xc013, 0xc00a,
+                    0xc014, 0x009c, 0x009d, 0x002f, 0x0035,
+                ]
+            };
+            assert_eq!(hello.ciphers, ciphers);
             let extension = |id| {
                 hello
                     .extensions
@@ -248,7 +273,7 @@ mod tests {
                     .find(|(key, _)| *key == id)
                     .map(|(_, bytes)| bytes.as_slice())
             };
-            assert_eq!(extension(10), Some([0, 6, 0, 29, 0, 23, 0, 24].as_slice()));
+            assert_eq!(extension(10), Some([0, 8, 0x11, 0xec, 0, 29, 0, 23, 0, 24].as_slice()));
             assert_eq!(extension(43), Some([4, 3, 4, 3, 3].as_slice()));
             assert_eq!(extension(45), Some([1, 1].as_slice()));
             assert_eq!(
@@ -261,18 +286,22 @@ mod tests {
             assert_eq!(extension(65281), Some([0].as_slice()));
             assert_eq!(
                 extension(13),
-                Some([0, 18, 4, 3, 8, 4, 4, 1, 5, 3, 8, 5, 5, 1, 8, 6, 6, 1, 2, 1].as_slice())
+                Some([0, 22, 4, 3, 8, 4, 4, 1, 5, 3, 8, 5, 5, 1, 8, 6, 6, 1, 8, 7, 6, 3, 2, 1].as_slice())
             );
+            // X25519MLKEM768 (0x11ec): the ML-KEM-768 encapsulation key (1184 bytes) and an
+            // X25519 public key; then a separate X25519 share. BoringSSL draws the two X25519
+            // keys independently, as the native client does.
             let key_share = extension(51).unwrap();
-            assert_eq!(key_share.len(), 38);
-            assert_eq!(&key_share[..6], [0, 36, 0, 29, 0, 32]);
+            assert_eq!(key_share.len(), 1258);
+            assert_eq!(&key_share[..6], [0x04, 0xe8, 0x11, 0xec, 0x04, 0xc0]);
+            assert_eq!(&key_share[1222..1226], [0, 29, 0, 32]);
+            assert_ne!(key_share[6 + 1184..1222], key_share[1226..]);
             let ids: Vec<_> = hello.extensions.iter().map(|(id, _)| *id).collect();
             if !oauth {
-                assert_eq!(ids, [0, 23, 65281, 10, 11, 35, 16, 5, 13, 18, 51, 45, 43, 21]);
+                assert_eq!(ids, [0, 23, 65281, 10, 11, 35, 16, 5, 13, 18, 51, 45, 43]);
                 assert_eq!(extension(16), Some(b"\x00\x09\x08http/1.1".as_slice()));
                 assert_eq!(extension(5), Some([1, 0, 0, 0, 0].as_slice()));
                 assert_eq!(extension(18), Some([].as_slice()));
-                assert_eq!(extension(21), Some([0; 229].as_slice()));
             } else {
                 assert_eq!(ids, [0, 23, 65281, 10, 11, 35, 13, 51, 45, 43]);
             }

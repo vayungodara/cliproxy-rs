@@ -789,7 +789,7 @@ struct Completion {
 impl Completion {
     fn complete(&self, message_id: &str, request_id: &str) {
         let c = &self.continuity;
-        session::commit(&c.key, c.sequence, message_id, request_id, &c.prompt_id);
+        session::commit(c, message_id, request_id);
         if let Some((thread, aliases, store)) = &self.thread {
             store.remember(thread, aliases, message_id);
         }
@@ -922,6 +922,9 @@ struct Ctx<'a> {
     today: String,
     /// The thread continuation aliases of the executor serving the request.
     thread_aliases: Arc<thread::Aliases>,
+    /// `session.CallerScope` of the downstream client key: scopes the local continuity
+    /// store, never the session ID sent upstream.
+    caller_scope: String,
 }
 
 struct Prepared {
@@ -1151,6 +1154,7 @@ impl<'a> Ctx<'a> {
             api_key,
             base_url,
             today: String::new(),
+            caller_scope: cpa_common::session::caller_scope(&req.caller.principal),
             thread_aliases: if delegation.request_log_provider.is_some() {
                 exec.delegated_thread_aliases.clone()
             } else {
@@ -1342,8 +1346,14 @@ impl<'a> Ctx<'a> {
             if !probe_before {
                 subagent = signals::subagent(&req.headers, &body);
                 let (existing_prev, existing_prompt) = signals::billing_tags(&body);
-                (prev, prompt, continuity) =
-                    self.continuity_tags(&req.headers, &body, &session_id, &existing_prev, &existing_prompt);
+                (prev, prompt, continuity) = self.continuity_tags(
+                    &req.headers,
+                    &body,
+                    &session_id,
+                    &existing_prev,
+                    &existing_prompt,
+                    confirmed,
+                );
             }
             let version = profile::default_version(&self.settings);
             let workload = detect::header(&req.headers, "x-cpa-claude-workload").to_owned();
@@ -1363,7 +1373,14 @@ impl<'a> Ctx<'a> {
                         subagent,
                         prev_req: &prev,
                         prompt_id: &prompt,
-                        human_turn: !probe_before && !subagent,
+                        turn_origin: if !probe_before && !subagent {
+                            cloak::turn_origin("cli")
+                        } else {
+                            ""
+                        },
+                        turn_counters: self
+                            .first_party
+                            .then_some((continuity.prompt_index, continuity.turn_index)),
                     },
                     date: &date,
                     explicit,
@@ -1398,6 +1415,19 @@ impl<'a> Ctx<'a> {
             cloaked = true;
         }
         let probe = probe_before || signals::probe_or_helper(&body);
+        // 704d76b3: confirmed Claude Code passed through to api.anthropic.com gets the
+        // first-party billing turn fields and diagnostics it omits behind a proxy.
+        let passthrough = confirmed && !cloaked && self.cli_profile && self.first_party;
+        if passthrough && !probe && !detection.helper_profile {
+            body = self.complete_passthrough_billing(
+                &req.headers,
+                body,
+                &session_id,
+                cch,
+                &detection.entrypoint,
+                &mut continuity,
+            );
+        }
         let eligible = cloaked && self.first_party;
         let caller_owned_cm = rawjson::get(&body, "context_management").exists();
         let mut injected_cm = false;
@@ -1405,20 +1435,23 @@ impl<'a> Ctx<'a> {
         if continuity.initialized {
             diagnostics = continuity.clone();
         }
-        if eligible {
-            if let Some(updated) = cloak::inject_context_management(&body) {
-                body = updated;
-                injected_cm = true;
+        if eligible && let Some(updated) = cloak::inject_context_management(&body) {
+            body = updated;
+            injected_cm = true;
+        }
+        let diagnostics_eligible = self.first_party
+            && self.cli_profile
+            && !probe
+            && !detection.helper_profile
+            && (cloaked || (passthrough && !rawjson::get(&body, "diagnostics").exists()));
+        if diagnostics_eligible {
+            if !continuity.initialized {
+                let begun = session::begin(&self.continuity_identity(), &session_id, &self.caller_scope, false, "");
+                diagnostics = begun;
+                diagnostics.initialized = !diagnostics.key.is_empty();
             }
-            if self.cli_profile && !probe {
-                if !continuity.initialized {
-                    let begun = session::begin(&self.continuity_identity(), &session_id, false, "");
-                    diagnostics = begun;
-                    diagnostics.initialized = !diagnostics.key.is_empty();
-                }
-                if diagnostics.initialized || !diagnostics.key.is_empty() {
-                    body = inject_diagnostics(&body, &diagnostics.previous_message_id);
-                }
+            if diagnostics.initialized || !diagnostics.key.is_empty() {
+                body = inject_diagnostics(&body, &diagnostics.previous_message_id);
             }
         }
         body = self.ensure_max_tokens(body);
@@ -1479,6 +1512,17 @@ impl<'a> Ctx<'a> {
         {
             body = m.obfuscate(&body);
         }
+        // d30609e1: a stabilized device profile pins the version the billing block names.
+        let mut device_profile = None;
+        if confirmed && !cloaked && self.settings.header_defaults.stabilize_device_profile {
+            let profile = profile::resolve_required(&self.credential.id, &self.api_key, &req.headers, &self.settings)
+                .await
+                .map_err(|e| ExecError::local(500, FailureScope::Transport, e))?;
+            if let Some(version) = profile.version_string() {
+                body = cloak::rewrite_billing_version(body, &version, cch);
+            }
+            device_profile = Some(profile);
+        }
         if cch {
             let fallback = if !detection.helper_profile || rawjson::get(&body, "system").exists() {
                 self.fallback_billing(&req.headers, &body, &detection.entrypoint, &continuity, confirmed)
@@ -1514,7 +1558,7 @@ impl<'a> Ctx<'a> {
         );
         body = text(edited);
         if touched.contains("diagnostics") {
-            diagnostics = session::Continuity::default();
+            diagnostics.skip_message_id = true;
         }
         let (extra_betas, stripped) = extract_betas(body);
         body = cloak::strip_prompt_cache_options(stripped);
@@ -1535,6 +1579,7 @@ impl<'a> Ctx<'a> {
                 detection.helper_profile,
                 &session_id,
                 cloaked,
+                device_profile,
             )
             .await?;
         let fast = fast
@@ -1652,6 +1697,7 @@ impl<'a> Ctx<'a> {
                 false,
                 &session_id,
                 cloak,
+                None,
             )
             .await?;
         Ok(Prepared {
@@ -1677,6 +1723,7 @@ impl<'a> Ctx<'a> {
         helper: bool,
         session_id: &str,
         cloak: bool,
+        resolved: Option<profile::Profile>,
     ) -> Result<(Vec<(String, String)>, Vec<String>), ExecError> {
         let cpa_session = cpa_common::session::cpa_session_id(req.session.as_deref()).unwrap_or_default();
         // Only a fingerprinted request replaces the caller's identity; an API key without
@@ -1686,7 +1733,9 @@ impl<'a> Ctx<'a> {
         }
         // Go: stabilizeDeviceProfile && confirmedClaudeCode, and the error (Home KV
         // unreachable in Home mode) fails the request before it is sent.
-        let device_profile = if self.settings.header_defaults.stabilize_device_profile && confirmed {
+        let device_profile = if resolved.is_some() {
+            resolved
+        } else if self.settings.header_defaults.stabilize_device_profile && confirmed {
             let profile = profile::resolve_required(&self.credential.id, &self.api_key, &req.headers, &self.settings)
                 .await
                 .map_err(|e| ExecError::local(500, FailureScope::Transport, e))?;
@@ -1797,6 +1846,7 @@ impl<'a> Ctx<'a> {
         session_id: &str,
         existing_prev: &str,
         existing_prompt: &str,
+        confirmed: bool,
     ) -> (String, String, session::Continuity) {
         let session = if session_id.is_empty() {
             session::agent_session_uuid(
@@ -1814,24 +1864,35 @@ impl<'a> Ctx<'a> {
         };
         // ClaudeRequestHasExecutionMetadata.
         let has_execution_metadata = !self.execution.is_empty();
+        // 704d76b3: a confirmed native session counts like execution metadata.
+        let has_session = has_execution_metadata || (confirmed && explicit_native_session(headers, body));
         let new_turn = signals::new_prompt_turn(body);
-        let begun = session::begin(&self.continuity_identity(), &session, new_turn, existing_prompt);
+        let begun = session::begin(
+            &self.continuity_identity(),
+            &session,
+            &self.caller_scope,
+            new_turn,
+            existing_prompt,
+        );
         if begun.key.is_empty() {
             return Default::default();
         }
+        let prior = begun.has_prior_committed;
         let prompt = if !existing_prompt.is_empty() {
             existing_prompt.to_owned()
-        } else if !begun.previous_message_id.is_empty()
-            && !begun.prompt_id.is_empty()
-            && (has_execution_metadata || !new_turn)
-        {
+        } else if prior && !begun.prompt_id.is_empty() && (has_session || !new_turn) {
             begun.prompt_id.clone()
-        } else if !has_execution_metadata {
+        } else if !has_execution_metadata && (!has_session || !prior) {
             session::deterministic_prompt_id(&format!("cpa:prompt:{}", cloak::fingerprint_message(body)))
         } else {
             begun.prompt_id.clone()
         };
-        let use_stored = has_execution_metadata || !existing_prev.is_empty();
+        let (prompt_index, turn_index) = if !has_session && existing_prev.is_empty() && (new_turn || !prior) {
+            (0, 1)
+        } else {
+            (begun.prompt_index, begun.turn_index)
+        };
+        let use_stored = has_session || !existing_prev.is_empty();
         let prev = if use_stored && !begun.previous_request_id.is_empty() {
             begun.previous_request_id.clone()
         } else {
@@ -1851,9 +1912,88 @@ impl<'a> Ctx<'a> {
                 String::new()
             },
             prompt_id: prompt.clone(),
+            prompt_index,
+            turn_index,
+            has_prior_committed: prior,
             initialized: true,
+            counters: true,
+            skip_message_id: false,
         };
         (prev, prompt, continuity)
+    }
+
+    /// `completeClaudePassthroughBillingTurnFieldsDoc` (704d76b3): resolves continuity for
+    /// a confirmed native request and, when signing, appends the first-party turn fields
+    /// Claude Code omits behind a custom base URL to its billing block. Fields the caller
+    /// sent stay as they are.
+    fn complete_passthrough_billing(
+        &self,
+        headers: &http::HeaderMap,
+        body: String,
+        session_id: &str,
+        cch: bool,
+        entrypoint: &str,
+        continuity: &mut session::Continuity,
+    ) -> String {
+        let subagent = signals::subagent(headers, &body);
+        let (existing_prev, existing_prompt) = signals::billing_tags(&body);
+        let (prev, prompt, resolved) =
+            self.continuity_tags(headers, &body, session_id, &existing_prev, &existing_prompt, true);
+        if resolved.initialized {
+            *continuity = resolved;
+        }
+        if !cch {
+            return body;
+        }
+        let system = rawjson::get(&body, "system");
+        let (text, string_system) = match system.kind() {
+            gjson::Kind::Array => {
+                let first = rawjson::get(&body, "system.0.text");
+                if first.kind() != gjson::Kind::String {
+                    return body;
+                }
+                (first.str().to_owned(), false)
+            }
+            gjson::Kind::String => (system.str().to_owned(), true),
+            _ => return body,
+        };
+        if !text.starts_with(cloak::BILLING_PREFIX) {
+            return body;
+        }
+        let mut updated = text.trim().to_owned();
+        let mut changed = false;
+        let mut append = |updated: &mut String, key: &str, value: &str| {
+            if value.is_empty() || !cloak::billing_tag(updated, key).is_empty() {
+                return;
+            }
+            if !updated.ends_with(';') {
+                updated.push(';');
+            }
+            updated.push_str(&format!(" {key}={value};"));
+            changed = true;
+        };
+        append(&mut updated, "cc_prev_req", &prev);
+        append(&mut updated, "cc_prompt_id", &prompt);
+        if !subagent {
+            let billing_entrypoint = match cloak::billing_tag(&updated, "cc_entrypoint") {
+                "" => entrypoint.trim().to_owned(),
+                tag => tag.to_owned(),
+            };
+            append(&mut updated, "cc_turn_origin", cloak::turn_origin(&billing_entrypoint));
+            if !cloak::billing_tag(&updated, "cc_prompt_id").is_empty() {
+                let (prompt_index, turn_index) = if continuity.initialized {
+                    (continuity.prompt_index, continuity.turn_index.max(1))
+                } else {
+                    (0, 1)
+                };
+                append(&mut updated, "cc_prompt_index", &prompt_index.to_string());
+                append(&mut updated, "cc_turn_index", &turn_index.to_string());
+            }
+        }
+        if !changed {
+            return body;
+        }
+        cloak::set_billing_text(&body, &updated, string_system)
     }
 
     /// `claudeCCHFallbackBillingHeader`.
@@ -1876,6 +2016,13 @@ impl<'a> Ctx<'a> {
             }
         }
         let message = cloak::fingerprint_message(body);
+        let subagent = signals::subagent(headers, body);
+        let counted = !probe && !subagent;
+        let counters = if continuity.initialized {
+            (continuity.prompt_index, continuity.turn_index)
+        } else {
+            (0, 1)
+        };
         cloak::billing_header(&cloak::Billing {
             signed: true,
             // A forwarded newer release signs with its own version, as its User-Agent
@@ -1884,10 +2031,12 @@ impl<'a> Ctx<'a> {
             message: &message,
             entrypoint,
             workload: detect::header(headers, "x-cpa-claude-workload"),
-            subagent: signals::subagent(headers, body),
+            subagent,
             prev_req: &prev,
             prompt_id: &prompt,
-            human_turn: false,
+            // 704d76b3: a main turn names its origin, with counters on first-party upstreams.
+            turn_origin: if counted { cloak::turn_origin(entrypoint) } else { "" },
+            turn_counters: (counted && self.first_party).then_some(counters),
         })
     }
 
@@ -1952,6 +2101,20 @@ fn cloak_thinking_display(body: String) -> String {
 
 /// `injectFakeUserID`: a caller's valid Claude Code user ID is kept.
 /// `injectFakeUserID`: a missing or invalid `metadata.user_id` is replaced.
+/// `hasExplicitNativeClaudeSession`: a session header, or a `session_id` in
+/// `metadata.user_id` (a JSON string or an object).
+fn explicit_native_session(headers: &http::HeaderMap, body: &str) -> bool {
+    if !detect::header(headers, "x-claude-code-session-id").trim().is_empty() {
+        return true;
+    }
+    let user_id = rawjson::get(body, "metadata.user_id");
+    match user_id.kind() {
+        gjson::Kind::String => !rawjson::string(user_id.str(), "session_id").trim().is_empty(),
+        gjson::Kind::Object => !user_id.get("session_id").str().trim().is_empty(),
+        _ => false,
+    }
+}
+
 fn needs_fake_user_id(body: &str) -> bool {
     let existing = rawjson::string(body, "metadata.user_id");
     !rawjson::get(body, "metadata").exists() || existing.is_empty() || !detect::valid_user_id(&existing)

@@ -11,6 +11,12 @@ use super::detect::{header, header_values};
 use super::session::{valid_prompt_id, valid_request_id};
 use crate::rawjson;
 
+/// `IsClaudeQuotaProbeRequest`: the max_tokens=1 quota probe alone, without the
+/// session-title helper that [`probe_or_helper`] also covers.
+pub(crate) fn quota_probe(body: &str) -> bool {
+    probe(body)
+}
+
 fn probe(body: &str) -> bool {
     let max_tokens = rawjson::get(body, "max_tokens");
     if !max_tokens.exists() || max_tokens.i64() != 1 {

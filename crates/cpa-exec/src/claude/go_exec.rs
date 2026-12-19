@@ -21,6 +21,7 @@ use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::ClaudeExecutor;
+use super::tests::v8_1;
 
 /// A request the Rust executor sent.
 #[derive(Debug, Clone)]
@@ -755,7 +756,19 @@ pub(super) async fn replay(test: &str, record: &Value) -> Result<Verdict, String
         if RELOCATES_API_KEY_SYSTEM.contains(&test) {
             go_body = super::tests::with_relocated_system(&go_body);
         }
-        sent.push((got, want, text(&rust.body), go_body));
+        // The v8.1 Claude Code fingerprint is a listed addition over these goldens.
+        got.retain(|k, _| !v8_1::new_header(k, want.contains_key(k)));
+        let go_betas = want.get("anthropic-beta").map(|v| v.join(",")).unwrap_or_default();
+        if let Some(values) = got.get_mut("anthropic-beta") {
+            values.iter_mut().for_each(|v| *v = v8_1::restored(v, &go_betas));
+        }
+        for headers in [&mut got, &mut want] {
+            if let Some(values) = headers.get_mut("anthropic-beta") {
+                values.iter_mut().for_each(|v| *v = v8_1::betas(v, &go_body));
+            }
+        }
+        let rust_body = v8_1::body(&text(&rust.body), &go_body, test);
+        sent.push((got, want, rust_body, go_body));
     }
     // Identifiers to keep verbatim: the recorded inputs (config, credential, request,
     // upstream replies) and whatever both implementations produced.

@@ -75,7 +75,9 @@ pub(crate) enum ApplyError {
 }
 
 /// `ApplyClaudeCredentialMetadata`: rewrites metadata.user_id as
-/// `{"device_id","account_uuid","session_id",...caller extras}`.
+/// `{"device_id","account_uuid","session_id"}`, plus the caller's `parent_session_id`.
+/// Go v8.1.31 drops every other caller key, such as Claude Code 2.1.351's
+/// `cc_entrypoint` (1fb379b7, a listed v8.1 addition).
 pub(crate) fn apply(body: &str, device: &str, account: &str, session: &str) -> Result<String, ApplyError> {
     let existing = existing_user_id(body).map_err(ApplyError::Request)?;
     if session.trim().is_empty() {
@@ -102,7 +104,7 @@ pub(crate) fn apply(body: &str, device: &str, account: &str, session: &str) -> R
                 duplicate = Some(key);
                 return false;
             }
-            if !matches!(key.as_str(), "device_id" | "account_uuid" | "session_id") {
+            if key == "parent_session_id" {
                 out.push(',');
                 out.push_str(&rawjson::go_string(&key));
                 out.push(':');
@@ -170,9 +172,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rebuild_keeps_caller_extras_after_identity() {
-        let body =
-            r#"{"metadata":{"user_id":"{\"session_id\":\"x\",\"parent_session_id\":\"p\",\"device_id\":\"d\"}"}}"#;
+    fn rebuild_keeps_only_parent_session_after_identity() {
+        let body = r#"{"metadata":{"user_id":"{\"session_id\":\"x\",\"cc_entrypoint\":\"cli\",\"parent_session_id\":\"p\",\"agent_id\":\"a\",\"device_id\":\"d\"}"}}"#;
         let out = apply(body, "dev", "acct", "sess").unwrap();
         assert_eq!(
             rawjson::get(&out, "metadata.user_id").str(),
