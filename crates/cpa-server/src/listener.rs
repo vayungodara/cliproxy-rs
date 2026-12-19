@@ -510,17 +510,24 @@ where
     }
     shutdown(conn.as_mut());
     if let Some(active) = active {
-        tokio::select! {
-            biased;
-            Ok(()) = phase.changed() => return Ok(()),
-            result = conn.as_mut() => return result,
-            () = active.idle() => {}
-        }
-        tokio::select! {
-            biased;
-            Ok(()) = phase.changed() => return Ok(()),
-            result = conn.as_mut() => return result,
-            () = tokio::time::sleep(GO_AWAY_TIMEOUT) => return Ok(()),
+        // Until the client acknowledges the shutdown PING it may still open streams, so a
+        // response that started during the wait gets its own wait once it ends.
+        loop {
+            tokio::select! {
+                biased;
+                Ok(()) = phase.changed() => return Ok(()),
+                result = conn.as_mut() => return result,
+                () = active.idle() => {}
+            }
+            tokio::select! {
+                biased;
+                Ok(()) = phase.changed() => return Ok(()),
+                result = conn.as_mut() => return result,
+                () = tokio::time::sleep(GO_AWAY_TIMEOUT) => {}
+            }
+            if active.is_idle() {
+                return Ok(());
+            }
         }
     }
     tokio::select! {
@@ -997,6 +1004,47 @@ mod tests {
             .map_or(0, |i| got.len() - i - 4);
         assert_eq!(body, LEN);
         finished(server, 2000, "the drain returns once the response is sent").await;
+    }
+
+    /// An HTTP/2 stream the client opens after the drain starts, before it acknowledges
+    /// the shutdown PING, is still served to the end; the go-away cutoff does not cut it.
+    #[tokio::test]
+    async fn drain_serves_an_h2_stream_opened_during_the_go_away_wait() {
+        let app = app().route(
+            "/slow",
+            axum::routing::get(|| async {
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                "done"
+            }),
+        );
+        let (stop, server, mut tls) = h2_over_tls(app).await;
+        tls.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
+            .await
+            .unwrap();
+        let mut head = [0u8; 9];
+        tls.read_exact(&mut head).await.unwrap();
+        assert!(is_h2_settings(&head), "{head:?}");
+        stop.send(far()).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // HEADERS, END_STREAM | END_HEADERS, stream 1: GET https x /slow (HPACK static
+        // table entries and literals without indexing).
+        let block = b"\x82\x87\x01\x01x\x04\x05/slow";
+        let mut frame = vec![0, 0, block.len() as u8, 1, 5, 0, 0, 0, 1];
+        frame.extend_from_slice(block);
+        tls.write_all(&frame).await.unwrap();
+        let mut got = Vec::new();
+        let read = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !got.windows(4).any(|w| w == b"done") {
+                let mut buf = [0u8; 4096];
+                match tls.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => got.extend_from_slice(&buf[..n]),
+                }
+            }
+        });
+        read.await.unwrap();
+        assert!(got.windows(4).any(|w| w == b"done"), "the stream was cut: {got:?}");
+        finished(server, 4000, "the drain returns after the stream").await;
     }
 
     /// Item 1: an upgraded WebSocket neither holds the drain nor closes at its deadline.
