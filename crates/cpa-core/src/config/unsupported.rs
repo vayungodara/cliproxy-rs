@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 /// `[]` after a segment walks the items of its list.
 const PATHS: &[&str] = &[
     "server.server-id",
+    "server.shutdown-timeout",
     "server.kv-store",
     "server.response-compression",
     "routing.session-affinity-rebind-on-models",

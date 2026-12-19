@@ -655,6 +655,12 @@ fn should_retry_send(error: &ExecError) -> bool {
 /// `applyXAIWebsocketHeaders`.
 fn handshake_headers(credential: &Credential, token: &str, session_id: &str, req: &ExecRequest) -> HeaderMap {
     let mut headers = HeaderMap::new();
+    // Go v8.1 `ensureXAIUserAgent` (5026f365), the client's bytes as sent; v8.0.35 left
+    // the dialer's default.
+    let fallback = crate::xai::default_user_agent();
+    if let Ok(ua) = HeaderValue::from_bytes(cpa_common::headers::client_user_agent(&req.headers, &fallback)) {
+        headers.insert(http::header::USER_AGENT, ua);
+    }
     let mut set = |name: &str, value: &str| {
         if let (Ok(name), Ok(value)) = (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(value)) {
             headers.insert(name, value);
@@ -667,11 +673,6 @@ fn handshake_headers(credential: &Credential, token: &str, session_id: &str, req
     if !session_id.is_empty() {
         set("x-grok-conv-id", session_id);
     }
-    // Go v8.1 `ensureXAIUserAgent` (5026f365); v8.0.35 left the dialer's default.
-    set(
-        "user-agent",
-        &cpa_common::headers::client_user_agent(&req.headers, &crate::xai::default_user_agent()),
-    );
     let session = cpa_common::session::cpa_session_id(req.session.as_deref());
     for (name, value) in cpa_common::headers::custom_headers(&credential.attributes, &req.headers, session.as_deref()) {
         set(&name, &value);

@@ -1484,15 +1484,11 @@ async fn serve(
     let app = heap_trim::layer(app);
     // Go's listener also serves the Redis protocol (usage queue) to management clients;
     // in Home mode it answers "ERR redis usage output disabled in home mode".
-    let (stop_serving, stopped) = tokio::sync::oneshot::channel::<()>();
-    let mut server = Box::pin(cpa_server::listener::serve_draining(
+    let mut server = Box::pin(cpa_server::listener::serve_with_resp(
         listener,
         app,
         tls,
         Some(management),
-        async {
-            let _ = stopped.await;
-        },
     ));
     let mut home = home;
     // Go `cancelServiceRun`: a Home subscriber that stops on its own (an unsafe drain or
@@ -1530,6 +1526,8 @@ async fn serve(
         }
         pprof.shutdown().await;
         advertiser.shutdown().await;
+        // A Codex refresh holding a credential file's lock writes its tokens first.
+        rt.shutdown_codex_refreshes().await;
     };
     tokio::pin!(cleanup);
     if server_done {
@@ -1540,19 +1538,8 @@ async fn serve(
             _ = &mut server => cleanup.await,
         }
     }
-    // Go v8.1 Server.Stop (73b86c7f): with a positive server.shutdown-timeout, in-flight
-    // requests may finish within it (http.Server.Shutdown); then, or at once with the
-    // default 0, the server closes without draining (http.Server.Close).
-    let drain = rt.config().shutdown_timeout();
-    if !server_done && !drain.is_zero() {
-        tracing::debug!("draining HTTP connections for up to {}s", drain.as_secs());
-        let _ = stop_serving.send(());
-        let _ = tokio::time::timeout(drain, &mut server).await;
-    }
+    // Server.Stop closes the HTTP server without draining (http.Server.Close).
     drop(server);
-    // After the drain, so requests it lets finish can still refresh Codex tokens. A
-    // refresh holding a credential file's lock writes its tokens first.
-    rt.shutdown_codex_refreshes().await;
     served
 }
 

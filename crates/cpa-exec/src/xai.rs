@@ -301,7 +301,7 @@ pub(crate) fn default_user_agent() -> String {
 /// attribute still wins.
 fn plain_headers(c: &Credential, token: &str, stream: bool, session: &str, req: &ExecRequest) -> GoHeaders {
     let mut h = default_headers(token, stream, session);
-    h.set(
+    h.set_bytes(
         "User-Agent",
         cpa_common::headers::client_user_agent(&req.headers, &default_user_agent()),
     );

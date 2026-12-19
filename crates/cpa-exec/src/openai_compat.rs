@@ -250,7 +250,7 @@ fn base_headers(api_key: &str, content_type: &str, req: &ExecRequest) -> GoHeade
     if !api_key.is_empty() {
         headers.set("Authorization", format!("Bearer {api_key}"));
     }
-    headers.set(
+    headers.set_bytes(
         "User-Agent",
         cpa_common::headers::client_user_agent(&req.headers, USER_AGENT),
     );
