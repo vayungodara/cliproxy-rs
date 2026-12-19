@@ -1736,6 +1736,8 @@ mod tests {
     /// accounts and Sign in with ChatGPT sections.
     #[test]
     fn vertex_openapi_models_follow_go() {
+        // Go recorded this against its v8.0.35 catalogs; the binary embeds newer ones.
+        crate::registry::go_v8035::install();
         use crate::registry::dynamic;
         let go: Json =
             serde_json::from_str(include_str!("../../tests/fixtures/vertex_openapi_models_go.json")).unwrap();

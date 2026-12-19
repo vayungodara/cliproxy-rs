@@ -9,6 +9,8 @@ use cpa_core::credential::{Credential, Source};
 use serde_json::{Value, json};
 
 fn fixture() -> &'static Value {
+    // Go recorded these against its v8.0.35 catalogs; the binary embeds newer ones.
+    cpa_common::codex_catalog::install_go_v8035();
     static FIXTURE: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
         serde_json::from_str(include_str!("fixtures/manage_go.json")).expect("fixture JSON")
     });

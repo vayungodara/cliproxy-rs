@@ -494,7 +494,7 @@ async fn stopped_bootstrap_failure_skips_bootstrap_retries() {
         let (url, proxy) = serve(router(rt)).await;
         let response = wreq::Client::new()
             .post(format!("{url}/v1/responses"))
-            .body(r#"{"model":"gpt-5.5","stream":true,"input":"hi"}"#)
+            .body(r#"{"model":"gpt-6-luna","stream":true,"input":"hi"}"#)
             .send()
             .await
             .unwrap();

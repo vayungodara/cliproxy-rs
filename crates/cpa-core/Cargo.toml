@@ -13,7 +13,8 @@ categories.workspace = true
 
 [features]
 # Lets a test install a plugin auth parser for its own thread only
-# (`credentials::with_thread_plugin_auth_parser`), so tests sharing a process do not see it.
+# (`credentials::with_thread_plugin_auth_parser`), so tests sharing a process do not see it,
+# and use Go v8.0.35's built-in model catalogs (`registry::go_v8035`).
 test-support = []
 
 [dependencies]

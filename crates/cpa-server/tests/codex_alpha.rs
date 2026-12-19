@@ -106,7 +106,7 @@ async fn alpha_search_uses_policy_eligible_credential_and_passes_upstream_throug
         .header("version", "0.150.0")
         .header("session_id", "s-1")
         .header("authorization", "Bearer client-key-not-forwarded")
-        .body(r#"{"id":"s-1","model":"gpt-5.5","query":"rust <ws>","prompt_cache_key":"k","prompt_cache_retention":"24h"}"#)
+        .body(r#"{"id":"s-1","model":"gpt-6-luna","query":"rust <ws>","prompt_cache_key":"k","prompt_cache_retention":"24h"}"#)
         .send()
         .await
         .unwrap();
@@ -119,7 +119,7 @@ async fn alpha_search_uses_policy_eligible_credential_and_passes_upstream_throug
     assert_eq!(path, "/backend-api/codex/alpha/search");
     assert_eq!(
         String::from_utf8_lossy(body),
-        r#"{"id":"s-1","model":"gpt-5.5","query":"rust \u003cws\u003e"}"#,
+        r#"{"id":"s-1","model":"gpt-6-luna","query":"rust \u003cws\u003e"}"#,
         "prompt cache fields stripped with Go's map re-marshal"
     );
     assert_eq!(headers["authorization"], "Bearer at-FAKE", "client key never forwarded");

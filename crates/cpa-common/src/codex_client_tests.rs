@@ -31,6 +31,11 @@ fn flag(v: &Value, key: &str) -> bool {
 
 #[test]
 fn replays_every_go_vector() {
+    // `spawn_models` reads Go's catalogs; only the Go vector tests read the Codex store.
+    use cpa_core::registry::go_v8035;
+    crate::codex_catalog::load(go_v8035::CODEX_CLIENT_MODELS_JSON).unwrap();
+    let go_models = cpa_core::registry::Catalog::parse(go_v8035::MODELS_JSON).unwrap();
+    let registry_facts = |id: &str| go_models.lookup(id).cloned().map(model_facts);
     let vectors = vectors();
     let mut counts: HashMap<String, usize> = HashMap::new();
     for v in &vectors {

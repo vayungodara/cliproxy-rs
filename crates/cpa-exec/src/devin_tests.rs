@@ -21,20 +21,22 @@ fn b64(raw: &[u8]) -> String {
 
 #[test]
 fn catalog_matches_go_get_devin_models() {
+    // Go recorded these against its v8.0.35 catalogs; the binary embeds newer ones.
+    use cpa_core::registry::go_v8035;
+    let devin = cpa_core::registry::devin::Store::empty();
+    devin.load(go_v8035::DEVIN_MODELS_JSON, "go").unwrap();
+    let statics = cpa_core::registry::Catalog::parse(go_v8035::MODELS_JSON).unwrap();
     let v = vectors();
-    let rust: Vec<Value> = cpa_core::registry::devin::models()
-        .into_iter()
-        .map(|m| Value::Object(m.raw))
-        .collect();
+    let rust: Vec<Value> = devin.models().into_iter().map(|m| Value::Object(m.raw)).collect();
     assert_eq!(Value::Array(rust), v["catalog"]);
     for case in v["lookup"].as_array().unwrap() {
         let id = case["id"].as_str().unwrap();
-        let found = cpa_core::registry::devin::lookup(id).map(|m| m.id);
+        let found = devin.lookup(id).map(|m| m.id);
         assert_eq!(found.as_deref(), case["found"].as_str(), "LookupDevinModel({id:?})");
     }
     for case in v["static_lookup"].as_array().unwrap() {
         let id = case["id"].as_str().unwrap();
-        let found = cpa_core::registry::pinned().lookup(id);
+        let found = statics.lookup(id);
         assert_eq!(
             found.map(|m| m.kind.clone()).as_deref(),
             case["type"].as_str(),

@@ -354,6 +354,8 @@ fn compared(headers: impl Iterator<Item = (String, String)>) -> Vec<(String, Str
 }
 
 async fn run(name: &str) {
+    // Go recorded these against its v8.0.35 catalogs; the binary embeds newer ones.
+    cpa_common::codex_catalog::install_go_v8035();
     let scenario = FIXTURE
         .iter()
         .find(|s| s["name"] == name)

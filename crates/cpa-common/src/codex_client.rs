@@ -794,7 +794,11 @@ pub fn served_spawn_agent_models() -> String {
 
 /// `registry.LookupModelInfo` as the facts the model list reads.
 pub fn registry_facts(id: &str) -> Option<ModelFacts> {
-    cpa_core::registry::lookup_model(id, None).map(|m| ModelFacts {
+    cpa_core::registry::lookup_model(id, None).map(model_facts)
+}
+
+fn model_facts(m: cpa_core::registry::ModelInfo) -> ModelFacts {
+    ModelFacts {
         description: m
             .raw
             .get("description")
@@ -802,7 +806,7 @@ pub fn registry_facts(id: &str) -> Option<ModelFacts> {
             .unwrap_or_default()
             .to_owned(),
         thinking_levels: m.thinking.map(|t| t.levels).unwrap_or_default(),
-    })
+    }
 }
 
 /// `replaceCodexSpawnAgentModels`: one model section, placed on the line that holds

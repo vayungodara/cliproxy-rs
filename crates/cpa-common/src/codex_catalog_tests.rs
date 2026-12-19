@@ -65,6 +65,8 @@ impl Registry for Recorded<'_> {
 
 #[test]
 fn catalogs_match_go() {
+    // Go built these from its own Codex client catalog; only the Go vector tests read the store.
+    load(cpa_core::registry::go_v8035::CODEX_CLIENT_MODELS_JSON).unwrap();
     let fixture = fixture();
     let available: Vec<Map> = fixture["available"]
         .as_array()

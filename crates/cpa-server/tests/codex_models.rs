@@ -10,6 +10,9 @@ use cpa_server::router;
 use serde_json::Value;
 
 async fn get(path: &str, cfg: &str) -> (u16, String, Value) {
+    // Several tests replay Go vectors recorded against Go v8.0.35's catalogs, so every
+    // test in this binary reads those (the binary embeds newer ones).
+    cpa_common::codex_catalog::install_go_v8035();
     let cfg = Config::parse(cfg).unwrap();
     let credentials = cpa_core::config::credentials::from_config(&cfg);
     let executors = Executors {

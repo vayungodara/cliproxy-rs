@@ -2065,6 +2065,8 @@ mod tests {
 
     #[test]
     fn oauth_claude_registers_go_catalog_minus_disabled() {
+        // Go's v8.0.35 catalog, as the Go-recorded tests in this binary use (vertex_openapi_models_follow_go).
+        crate::registry::go_v8035::install();
         let cfg = Config::default();
         let live = file("a.json", serde_json::json!({"type":"claude"}), &[]);
         let off = file("b.json", serde_json::json!({"type":"claude","disabled":true}), &[]);

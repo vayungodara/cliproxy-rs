@@ -561,6 +561,25 @@ pub fn pinned() -> &'static Catalog {
         .unwrap_or(&EMBEDDED)
 }
 
+/// Go v8.0.35's built-in catalogs. The binary embeds newer ones from router-for-me/models
+/// (docs/DIFFERENCES-FROM-GO.md); tests that replay vectors Go recorded against these use
+/// them instead.
+#[cfg(any(test, feature = "test-support"))]
+pub mod go_v8035 {
+    pub const MODELS_JSON: &str = include_str!("../tests/fixtures/go-v8.0.35-catalogs/models.json");
+    pub const CODEX_CLIENT_MODELS_JSON: &[u8] =
+        include_bytes!("../tests/fixtures/go-v8.0.35-catalogs/codex_client_models.json");
+    pub const DEVIN_MODELS_JSON: &[u8] = include_bytes!("../tests/fixtures/go-v8.0.35-catalogs/devin_models.json");
+
+    /// Publishes Go's models.json and Devin catalog process-wide, as a remote refresh
+    /// would. Tests sharing a process (`cargo test`) see them too; CI runs each test in
+    /// its own process (nextest).
+    pub fn install() {
+        super::publish_catalog(super::check_catalog(MODELS_JSON).unwrap()).unwrap();
+        super::devin::global().load(DEVIN_MODELS_JSON, "go v8.0.35").unwrap();
+    }
+}
+
 /// The refreshed catalog, once one replaced the embedded copy.
 // ponytail: `pinned()` hands out `'static` borrows, so a replaced catalog is kept alive
 // (leaked) rather than freed: about half a megabyte per upstream catalog change, which
@@ -905,31 +924,34 @@ mod tests {
                 "{input}"
             );
         }
-        // The embedded catalog decodes as Go's does.
-        decode_catalog(&serde_json::from_str(MODELS_JSON).unwrap()).unwrap();
-        check_catalog_members(MODELS_JSON).unwrap();
+        // The embedded catalog passes the check a refresh applies (.github/scripts/sync-catalogs.sh).
+        check_catalog(MODELS_JSON).unwrap();
     }
 
     #[test]
-    fn embedded_catalog_matches_go_channel_sizes() {
-        let catalog = pinned();
+    fn embedded_catalog_channel_sizes() {
+        // The embedded file itself: Go-recorded tests in this binary publish Go's catalog.
+        let catalog = Catalog::parse(MODELS_JSON).unwrap();
         let sizes: Vec<(&str, usize)> = catalog.channels.iter().map(|(n, m)| (n.as_str(), m.len())).collect();
+        // router-for-me/models 0a760880 (.github/scripts/sync-catalogs.sh).
         assert_eq!(
             sizes,
             [
-                ("claude", 19),
-                ("gemini", 14),
-                ("vertex", 21),
+                ("copilot", 31),
+                ("claude", 20),
+                ("gemini", 16),
+                ("vertex", 26),
                 ("gemini-cli", 7),
-                ("aistudio", 15),
+                ("aistudio", 20),
                 ("codex-free", 5),
-                ("codex-team", 9),
-                ("codex-plus", 9),
-                ("codex-pro", 9),
-                ("kimi", 10),
-                ("antigravity", 11),
-                ("xai", 12),
-                ("meta", 9),
+                ("codex-team", 13),
+                ("codex-plus", 13),
+                ("codex-pro", 13),
+                ("kimi", 12),
+                ("antigravity", 15),
+                ("xai", 18),
+                ("meta", 11),
+                ("google-ultra", 5),
             ]
         );
     }
