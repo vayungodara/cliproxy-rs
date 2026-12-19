@@ -639,7 +639,8 @@ impl Stream {
         let reason = if self.saw_tool_call {
             "tool_calls"
         } else if self.upstream_finish == b"MAX_TOKENS" {
-            "max_tokens"
+            // v8.1 07290e18: OpenAI's value for an output token limit.
+            "length"
         } else {
             "stop"
         };

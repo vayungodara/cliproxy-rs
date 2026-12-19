@@ -732,7 +732,8 @@ pub fn import(auth_dir: &Path, key_path: &str, prefix: &str) -> Result<PathBuf, 
     doc.insert("disabled".to_owned(), GoValue::Bool(false));
     doc.insert("email".to_owned(), GoValue::String(email.clone()));
     doc.insert("label".to_owned(), GoValue::String(label(&project, &email)));
-    doc.insert("location".to_owned(), GoValue::String("us-central1".into()));
+    // v8.1 ba06ec58: `-vertex-import` writes the global location.
+    doc.insert("location".to_owned(), GoValue::String("global".into()));
     doc.insert("prefix".to_owned(), GoValue::String(prefix.to_owned()));
     doc.insert("project_id".to_owned(), GoValue::String(project));
     doc.insert("service_account".to_owned(), GoValue::Object(sa));

@@ -37,7 +37,8 @@ use crate::{vertex_auth, vertex_openapi};
 pub const PROVIDER: &str = "vertex";
 const API_VERSION: &str = "v1";
 const DEFAULT_API_KEY_BASE: &str = "https://aiplatform.googleapis.com";
-const DEFAULT_LOCATION: &str = "us-central1";
+// v8.1 ba06ec58: credentials without a location use the global endpoint.
+const DEFAULT_LOCATION: &str = "global";
 
 pub struct VertexExecutor {
     clients: GoClients,
@@ -85,7 +86,7 @@ fn api_creds(credential: &Credential) -> (String, String) {
 }
 
 /// `vertexCreds`: project (`project_id`, then `project`), location (default
-/// us-central1) and the normalized service account.
+/// global) and the normalized service account.
 fn service_account(credential: &Credential) -> Result<Auth, ExecError> {
     let text = |k: &str| credential.str(k).map(str::trim).unwrap_or_default().to_owned();
     let mut project = text("project_id");
@@ -170,8 +171,7 @@ fn interactions_url(base: &str, project: &str, stream: bool) -> String {
 /// `vertexBaseURL`.
 fn regional_base(location: &str) -> String {
     match location.trim() {
-        "" => format!("https://{DEFAULT_LOCATION}-aiplatform.googleapis.com"),
-        "global" => DEFAULT_API_KEY_BASE.into(),
+        "" | "global" => DEFAULT_API_KEY_BASE.into(),
         loc => format!("https://{loc}-aiplatform.googleapis.com"),
     }
 }
@@ -731,6 +731,9 @@ impl VertexExecutor {
             req.usage.response_body(Format::Gemini, &data);
             if imagen_wire {
                 data = imagen_response(&data, &base_model);
+            }
+            if !imagen {
+                g::check_zero_output(req, &data)?;
             }
             let out = g::translate_non_stream(req, Format::Gemini, &body, &data)?;
             g::claude_error(req, &out)?;

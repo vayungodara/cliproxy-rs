@@ -305,6 +305,16 @@ fn check(client: Format, upstream: Format, f: &Value, bytes: bool, tool_search: 
         .iter()
         .flat_map(|o| o.as_array().unwrap().iter().map(|c| field(c, bytes)))
         .collect();
+    if client == Format::OpenAI && matches!(upstream, Format::Gemini | Format::Antigravity) {
+        // v8.1 07290e18 (DIFFERENCES-FROM-GO.md): MAX_TOKENS answers finish_reason
+        // "length" where v8.0.35 recorded "max_tokens"; native_finish_reason keeps it.
+        const FROM: &[u8] = br#""finish_reason":"max_tokens""#;
+        for out in &mut expected {
+            while let Some(at) = out.windows(FROM.len()).position(|w| w == FROM) {
+                out.splice(at..at + FROM.len(), br#""finish_reason":"length""#.iter().copied());
+            }
+        }
+    }
     if let Some(refusal) = f["request_error"].as_str() {
         expected = vec![format!("REFUSED:{refusal}").into_bytes()];
     }
