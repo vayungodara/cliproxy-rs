@@ -279,73 +279,6 @@ async fn before_drain<T>(
     }
 }
 
-/// The requests of one connection whose response has not ended yet: counted from the
-/// service call until the response body is dropped (sent, or abandoned).
-#[derive(Default)]
-struct Active {
-    count: std::sync::atomic::AtomicUsize,
-    idle: tokio::sync::Notify,
-}
-
-impl Active {
-    fn enter(this: &Arc<Self>) -> ActiveGuard {
-        this.count.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        ActiveGuard(this.clone())
-    }
-
-    fn is_idle(&self) -> bool {
-        self.count.load(std::sync::atomic::Ordering::Acquire) == 0
-    }
-
-    async fn idle(&self) {
-        loop {
-            let notified = self.idle.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self.is_idle() {
-                return;
-            }
-            notified.await;
-        }
-    }
-}
-
-struct ActiveGuard(Arc<Active>);
-
-impl Drop for ActiveGuard {
-    fn drop(&mut self) {
-        if self.0.count.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
-            self.0.idle.notify_waiters();
-        }
-    }
-}
-
-/// A response body that keeps its request counted as active until it is dropped.
-struct Tracked {
-    body: axum::body::Body,
-    _active: ActiveGuard,
-}
-
-impl http_body::Body for Tracked {
-    type Data = axum::body::Bytes;
-    type Error = axum::Error;
-
-    fn poll_frame(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
-        std::pin::Pin::new(&mut self.get_mut().body).poll_frame(cx)
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
-    }
-
-    fn size_hint(&self) -> http_body::SizeHint {
-        self.body.size_hint()
-    }
-}
-
 /// A stream whose first byte was already read for sniffing (Go `bufferedConn`).
 struct Prefixed<I> {
     first: Option<u8>,
@@ -441,22 +374,15 @@ async fn serve_connection<I>(io: I, peer: SocketAddr, app: Router, h2: bool, pha
 where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    // Only HTTP/2 needs to know when its responses end; see `until_drained`.
-    let active = h2.then(Arc::<Active>::default);
+    // Whether a request has reached the service yet; see `until_drained`.
+    let served = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let service = {
-        let active = active.clone();
+        let served = served.clone();
         hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
-            let guard = active.as_ref().map(Active::enter);
+            served.store(true, std::sync::atomic::Ordering::Release);
             req.extensions_mut().insert(axum::extract::ConnectInfo(peer));
             let mut app = app.clone();
-            let call = tower_service::Service::call(&mut app, req.map(axum::body::Body::new));
-            async move {
-                let response = call.await?;
-                Ok::<_, std::convert::Infallible>(match guard {
-                    Some(guard) => response.map(|body| axum::body::Body::new(Tracked { body, _active: guard })),
-                    None => response,
-                })
-            }
+            tower_service::Service::call(&mut app, req.map(axum::body::Body::new))
         })
     };
     let io = hyper_util::rt::TokioIo::new(io);
@@ -464,70 +390,61 @@ where
         let conn = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
             .max_concurrent_streams(250)
             .serve_connection(io, service);
-        until_drained(conn, phase, active.as_deref(), |c| c.graceful_shutdown()).await
+        until_drained(conn, phase, &served, true, |c| c.graceful_shutdown()).await
     } else {
         let conn = hyper::server::conn::http1::Builder::new()
             .serve_connection(io, service)
             .with_upgrades();
-        until_drained(conn, phase, None, |c| c.graceful_shutdown()).await
+        until_drained(conn, phase, &served, false, |c| c.graceful_shutdown()).await
     };
     if let Err(e) = result {
         tracing::trace!(%peer, "connection error: {e}");
     }
 }
 
-/// x/net http2 `goAwayTimeout`: after its last stream ends, a draining connection gets
-/// this long to write what is left and close.
+/// x/net http2 `goAwayTimeout`: how long a draining HTTP/2 connection that never served a
+/// stream waits for the client to acknowledge the shutdown before it closes.
 const GO_AWAY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Runs `conn` to its end, or through a drain: the connection refuses new requests
-/// (hyper's `graceful_shutdown`), finishes and flushes the ones it has, and closes; an
-/// HTTP/1 connection with no request closes at once. HTTP/2 passes `active`: once no
-/// response is unfinished, the connection gets [`GO_AWAY_TIMEOUT`] to write what is left,
-/// so a client that never acknowledges the shutdown PING cannot hold it open. At the drain
-/// deadline the connection closes whatever it is doing. `phase` is held until the
-/// connection ends, which is what the drain waits for.
-// ponytail: HTTP/2 counts a response as ended when hyper drops its body, which can be
-// before flow control lets the last chunk out; a client too slow to read that chunk
-// within GO_AWAY_TIMEOUT loses its tail. Tracking stream closure needs hyper internals.
+/// Runs `conn` to its end, or through a drain. A connection that has never served a
+/// request closes: HTTP/1 at once (a partial first request is never dispatched), HTTP/2
+/// after a GOAWAY and up to [`GO_AWAY_TIMEOUT`] for the client to acknowledge it, unless
+/// it opens a stream meanwhile. A used connection refuses new requests (hyper's
+/// `graceful_shutdown`), finishes and flushes the ones it has, and closes. A used, idle
+/// HTTP/2 peer that never acknowledges the GOAWAY keeps its connection until the drain
+/// deadline, so it can take the rest of the budget. At the deadline the connection closes
+/// whatever it is doing. `phase` is held until the connection ends, which is what the
+/// drain waits for.
 async fn until_drained<C, E>(
     conn: C,
     mut phase: tokio::sync::watch::Receiver<Phase>,
-    active: Option<&Active>,
+    served: &std::sync::atomic::AtomicBool,
+    h2: bool,
     shutdown: impl FnOnce(std::pin::Pin<&mut C>),
 ) -> Result<(), E>
 where
     C: std::future::Future<Output = Result<(), E>>,
 {
+    let served = || served.load(std::sync::atomic::Ordering::Acquire);
     tokio::pin!(conn);
     tokio::select! {
         biased;
         Ok(()) = phase.changed() => {}
         result = conn.as_mut() => return result,
     }
-    if *phase.borrow_and_update() == Phase::Closing {
+    if *phase.borrow_and_update() == Phase::Closing || (!h2 && !served()) {
         return Ok(());
     }
     shutdown(conn.as_mut());
-    if let Some(active) = active {
-        // Until the client acknowledges the shutdown PING it may still open streams, so a
-        // response that started during the wait gets its own wait once it ends.
-        loop {
-            tokio::select! {
-                biased;
-                Ok(()) = phase.changed() => return Ok(()),
-                result = conn.as_mut() => return result,
-                () = active.idle() => {}
-            }
-            tokio::select! {
-                biased;
-                Ok(()) = phase.changed() => return Ok(()),
-                result = conn.as_mut() => return result,
-                () = tokio::time::sleep(GO_AWAY_TIMEOUT) => {}
-            }
-            if active.is_idle() {
-                return Ok(());
-            }
+    if !served() {
+        tokio::select! {
+            biased;
+            Ok(()) = phase.changed() => return Ok(()),
+            result = conn.as_mut() => return result,
+            () = tokio::time::sleep(GO_AWAY_TIMEOUT) => {}
+        }
+        if !served() {
+            return Ok(());
         }
     }
     tokio::select! {
@@ -1044,7 +961,80 @@ mod tests {
         });
         read.await.unwrap();
         assert!(got.windows(4).any(|w| w == b"done"), "the stream was cut: {got:?}");
-        finished(server, 4000, "the drain returns after the stream").await;
+        // The connection is used now and the client never acknowledges the PING, so it
+        // may stay open until the drain deadline.
+        drop(server);
+    }
+
+    /// Frames from `tls` until stream 1 ends: the DATA bytes, or `None` if the connection
+    /// closes first.
+    async fn h2_stream_1_data(tls: &mut tokio_btls::SslStream<TcpStream>) -> Option<usize> {
+        let mut total = 0;
+        loop {
+            let mut head = [0u8; 9];
+            tls.read_exact(&mut head).await.ok()?;
+            let len = (head[0] as usize) << 16 | (head[1] as usize) << 8 | head[2] as usize;
+            let mut payload = vec![0u8; len];
+            tls.read_exact(&mut payload).await.ok()?;
+            let stream = u32::from_be_bytes([head[5], head[6], head[7], head[8]]) & 0x7fff_ffff;
+            if head[3] == 0 && stream == 1 {
+                total += len;
+                if head[4] & 1 != 0 {
+                    return Some(total);
+                }
+            }
+        }
+    }
+
+    /// Item 2: a used HTTP/2 connection is not cut while hyper still holds a response it
+    /// has taken from the body but flow control has not let out.
+    #[tokio::test]
+    async fn drain_lets_h2_flow_control_release_a_buffered_response() {
+        const LEN: usize = 1 << 20;
+        let app = app().route(
+            "/big",
+            axum::routing::get(|| async { axum::body::Bytes::from(vec![b'x'; LEN]) }),
+        );
+        let (stop, _server, mut tls) = h2_over_tls(app).await;
+        tls.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
+            .await
+            .unwrap();
+        let block = b"\x82\x87\x01\x01x\x04\x04/big";
+        let mut frame = vec![0, 0, block.len() as u8, 1, 5, 0, 0, 0, 1];
+        frame.extend_from_slice(block);
+        tls.write_all(&frame).await.unwrap();
+        // Hyper sends the first 64 KiB window and buffers the rest.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        stop.send(far()).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        for stream in [0u8, 1] {
+            tls.write_all(&[0, 0, 4, 8, 0, 0, 0, 0, stream, 0x7f, 0, 0, 0])
+                .await
+                .unwrap();
+        }
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), h2_stream_1_data(&mut tls))
+            .await
+            .unwrap();
+        assert_eq!(got, Some(LEN));
+    }
+
+    /// Item 3: a fresh HTTP/1 connection still sending its first request's headers when
+    /// the drain starts is closed, not served once the headers complete.
+    #[tokio::test]
+    async fn drain_closes_h1_connection_with_partial_first_request() {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let (stop, server) = draining(tcp, app(), None);
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(b"GET /peer HTTP/1.1\r\nHost: x\r\n").await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        stop.send(far()).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let _ = client.write_all(b"\r\n").await;
+        let mut got = Vec::new();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), client.read_to_end(&mut got)).await;
+        assert!(got.is_empty(), "{:?}", String::from_utf8_lossy(&got));
+        finished(server, 1000, "the drain returns").await;
     }
 
     /// Item 1: an upgraded WebSocket neither holds the drain nor closes at its deadline.
