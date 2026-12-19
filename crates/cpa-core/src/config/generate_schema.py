@@ -106,14 +106,18 @@ for old, family in re.findall(r'\{"([^"]+)", "([^"]+)"\}', families):
         if family in ("xai", "meta"):
             # Go's ExpandV8Groups refuses the shared struct field outside codex.
             fields.pop("disable-image-generation", None)
+        elif family == "codex":
+            # No behaviour yet (unsupported.rs): kept as written, unchecked.
+            fields["disable-image-generation"] = "opaque"
         for field in shared + extra_shared.get(family, []):
             if field in fields:
                 group["fields"][field] = copy.deepcopy(fields[field])
         group["fields"]["keys"] = {"list": key}
     put("api-keys." + family, {"list": group})
 schema["fields"]["config-version"] = "version"
-# Go reads and persists the server identity outside the structs (server_id.go).
-put("server.server-id", "string")
+# Go reads and persists the server identity outside the structs (server_id.go). No
+# behaviour yet (unsupported.rs): kept as written, unchecked.
+put("server.server-id", "opaque")
 # cliproxy-rs additions (docs/DIFFERENCES-FROM-GO.md). Go starts with them and ignores
 # them; a config edit through its v8 Management API moves them into comments.
 put("access.allow-open-access", "bool")

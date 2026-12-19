@@ -322,7 +322,6 @@ pub fn config_value(text: &str) -> anyhow::Result<Value> {
     let mut value = parse_yaml(text)?;
     timestamp::refuse_wide_offsets(&value)?;
     binary::decode(text, &mut value, Some(&[]), binary::Mode::File)?;
-    binary::check_image_modes(text, &value)?;
     Ok(value)
 }
 
@@ -981,26 +980,6 @@ fn decode(text: &str, mode: Decode) -> anyhow::Result<(Mapping, ConfigDocument)>
     Ok((root, document))
 }
 
-/// Go v8.1.31 `configuredServerID` (server_id.go): whether an explicit
-/// `server.server-id` (the canonical document's `value`) is valid: absent, empty, or a
-/// nonzero hyphenated UUID. cliproxy-rs never generates one. Go refuses an invalid one
-/// at startup; cliproxy-rs, which ignored the field before v8.1, loads it with a
-/// warning and refuses only writes that set one (docs/DIFFERENCES-FROM-GO.md).
-pub fn server_id_valid(value: Option<&Value>) -> bool {
-    let id = match value {
-        None | Some(Value::Null) => return true,
-        Some(Value::String(s)) => s.trim(),
-        Some(_) => return false,
-    };
-    id.is_empty()
-        || (id.len() == 36
-            && id.char_indices().all(|(i, c)| match i {
-                8 | 13 | 18 | 23 => c == '-',
-                _ => c.is_ascii_hexdigit(),
-            })
-            && id.chars().any(|c| c != '0' && c != '-'))
-}
-
 impl Config {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         Self::load_text(path, &std::fs::read_to_string(path)?)
@@ -1010,9 +989,6 @@ impl Config {
     /// bytes it parsed.
     pub fn load_text(path: &Path, text: &str) -> anyhow::Result<Self> {
         let mut config = Self::parse(text)?;
-        if !server_id_valid(config.document.get("server").and_then(|s| s.get("server-id"))) {
-            tracing::warn!("config: server.server-id is not a UUID; CLIProxyAPI v8.1 refuses to start with it");
-        }
         for key in config.unsupported_keys() {
             tracing::warn!("config: {key} (CLIProxyAPI v8.1) is not supported yet and has no effect");
         }
@@ -2180,9 +2156,6 @@ api-keys:
             assert!(V81.contains(from));
             Config::parse(&V81.replace(from, to)).err().map(|e| e.to_string())
         };
-        // Go refuses this mode (parseDisableImageGenerationNode).
-        let e = refused("disable-image-generation: chat", "disable-image-generation: sometimes").unwrap();
-        assert!(e.contains("disable-image-generation"), "{e}");
         assert!(refused("shutdown-timeout: 30", "shutdown-timeout: [30]").is_some());
         // `stream-function-call-arguments` is a group field for vertex only.
         let e = refused(
@@ -2193,54 +2166,31 @@ api-keys:
         assert!(e.contains("group field stream-function-call-arguments"), "{e}");
     }
 
-    /// Go `parseDisableImageGenerationNode` reads the scalar's source text: `1` and `0`
-    /// are modes, `0x1` and `1.0` are not. Go decodes a null rule into a zero rule, which
-    /// the Vertex sanitizer drops, so `[null]` is an empty key override.
+    /// Settings without behaviour yet keep the value as written, unchecked: a Codex
+    /// group's `disable-image-generation` that Go refuses, inherited or overridden, and a
+    /// `server.server-id` that is a list or a number. A flat `disable-image-generation`
+    /// that the canonical `multimedia` one replaces is never checked, as in Go.
+    /// Go decodes a null rule into a zero rule, which the sanitizers drop, so `[null]`
+    /// is an empty key override.
     #[test]
-    fn v81_scalar_spellings_and_null_rules_load_as_in_go() {
-        let codex = |mode: &str| {
-            Config::parse(&format!(
-                "api-keys:\n  codex:\n    - base-url: https://codex.invalid\n      keys:\n        - api-key: ck\n          disable-image-generation: {mode}\n"
-            ))
-        };
-        for (mode, want) in [("1", true), ("0", false), ("yes", true), ("chat", true)] {
-            let cfg = codex(mode).unwrap_or_else(|e| panic!("{mode}: {e}"));
-            let got = &cfg.document["api-keys"]["codex"][0]["keys"][0]["disable-image-generation"];
-            assert_eq!(
-                got.as_bool().is_some_and(|b| b) || got.is_string(),
-                want,
-                "{mode}: {got:?}"
-            );
-        }
-        for mode in ["0x1", "1.0", "2"] {
-            assert!(codex(mode).is_err(), "{mode} loaded");
-        }
-        let multimedia = Config::parse("multimedia: {disable-image-generation: 1}\n").unwrap();
+    fn v81_unported_values_stay_as_written_and_null_rules_drop() {
+        let text = "api-keys:\n  codex:\n    - base-url: https://codex.invalid\n      disable-image-generation: sometimes\n      \
+                    keys:\n        - api-key: a\n        - {api-key: b, disable-image-generation: 0x1}\n\
+                    server: {server-id: [edge-west]}\n";
+        let cfg = Config::parse(text).unwrap();
+        let group = &cfg.document["api-keys"]["codex"][0];
+        assert_eq!(group["disable-image-generation"], Value::from("sometimes"));
+        assert_eq!(group["keys"][1]["disable-image-generation"], Value::from(1));
+        let list: Value = serde_yaml_ng::from_str("[edge-west]").unwrap();
+        assert_eq!(cfg.document["server"]["server-id"], list);
+        let cfg = Config::parse("server: {server-id: 123}\n").unwrap();
+        assert_eq!(cfg.document["server"]["server-id"], Value::from(123));
+        let cfg =
+            Config::parse("disable-image-generation: 0x1\nmultimedia: {disable-image-generation: false}\n").unwrap();
         assert_eq!(
-            multimedia.document["multimedia"]["disable-image-generation"],
-            Value::Bool(true)
+            cfg.document["multimedia"]["disable-image-generation"],
+            Value::Bool(false)
         );
-        // yaml.v3 v3.0.1 never decodes a merged field that an explicit key or an earlier
-        // merge source shadows, so Go loads these; only a winning spelling is checked.
-        for (text, want) in [
-            (
-                "plugins: {configs: {p: &b {disable-image-generation: 0x1}}}\nmultimedia: {<<: *b, disable-image-generation: chat}\n",
-                Value::from("chat"),
-            ),
-            (
-                "plugins: {configs: {a: &a {disable-image-generation: false}, b: &b {disable-image-generation: 0x1}}}\nmultimedia: {<<: [*a, *b]}\n",
-                Value::Bool(false),
-            ),
-        ] {
-            let cfg = Config::parse(text).unwrap_or_else(|e| panic!("{text}: {e:#}"));
-            assert_eq!(cfg.document["multimedia"]["disable-image-generation"], want, "{text}");
-        }
-        assert!(
-            Config::parse("plugins: {configs: {p: &b {disable-image-generation: 0x1}}}\nmultimedia: {<<: *b}\n")
-                .is_err()
-        );
-        // An escaped key is the same key once decoded.
-        assert!(Config::parse("multimedia: {\"disable-image-generatio\\u006e\": 0x1}\n").is_err());
 
         let cfg = Config::parse(
             "api-keys:\n  vertex:\n    - base-url: https://vertex.invalid\n      \
@@ -2258,17 +2208,20 @@ api-keys:
     }
 
     /// Go v8.1.31 migrates leaves before empty containers: a legacy
-    /// `claude.oauth-include-create-api-key` fills an empty `oauth.providers.claude`
+    /// `claude.oauth-include-create-api-key` fills an empty or null `oauth.providers.claude`
     /// instead of that container moving to `upstream.claude`.
     #[test]
     fn v81_leaf_fills_an_empty_claude_container() {
-        let text = "claude: {oauth-include-create-api-key: false}\noauth: {providers: {claude: {}}}\n";
-        let doc = ConfigDocument::parse(text).unwrap();
         let want: Value = serde_yaml_ng::from_str(
             "oauth: {providers: {claude: {oauth-include-create-api-key: false}}}\nconfig-version: 8\n",
         )
         .unwrap();
-        assert_eq!(doc.value(), &want, "{}", doc.yaml().unwrap());
+        for empty in ["{}", "null"] {
+            let text =
+                format!("claude: {{oauth-include-create-api-key: false}}\noauth: {{providers: {{claude: {empty}}}}}\n");
+            let doc = ConfigDocument::parse(&text).unwrap_or_else(|e| panic!("{empty}: {e:#}"));
+            assert_eq!(doc.value(), &want, "{empty}: {}", doc.yaml().unwrap());
+        }
     }
 
     /// Go v8.1.31 `buildV8Paths`: the new flat legacy keys move to their v8 paths, and a

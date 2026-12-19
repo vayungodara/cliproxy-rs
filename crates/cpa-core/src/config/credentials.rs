@@ -203,10 +203,15 @@ fn decode(item: &serde_yaml_ng::Mapping) -> Key {
         excluded: strings(get("excluded-models")),
         disable_cooling: boolean(get("disable-cooling")),
         request_retry: int(get("request-retry")),
+        // After group resolution: yaml.v3 decodes a null rule into a zero one, which Go
+        // drops, so a key's `[null]` still replaces the group's rules with none.
         rules: get("request-scoped-errors")
             .and_then(Value::as_sequence)
+            .into_iter()
+            .flatten()
+            .filter(|r| !r.is_null())
             .cloned()
-            .unwrap_or_default(),
+            .collect(),
         models: get("models")
             .and_then(Value::as_sequence)
             .into_iter()

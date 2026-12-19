@@ -1162,17 +1162,6 @@ fn config_sync_locked(
     if let Some(e) = cpa_core::config::v8_layout_error(doc.value()) {
         return invalid_config(StatusCode::BAD_REQUEST, e);
     }
-    // Go v8.1.31 refuses an invalid `server.server-id`; an existing one that 0.4.7
-    // loaded stays through unrelated writes, and a write that sets one must be valid.
-    let id = |d: &ConfigDocument| d.get(&["server", "server-id"]).cloned();
-    if id(&doc) != id(&before)
-        && !cpa_core::config::server_id_valid(doc.value().get("server").and_then(|s| s.get("server-id")))
-    {
-        return invalid_config(
-            StatusCode::BAD_REQUEST,
-            "server.server-id must be a nonzero hyphenated UUID",
-        );
-    }
     if let Err(e) = cpa_core::config::validate_config_fields(doc.value(), true) {
         return invalid_config(StatusCode::BAD_REQUEST, e);
     }

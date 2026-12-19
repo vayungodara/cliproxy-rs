@@ -1205,8 +1205,11 @@ pub fn is_v8_layout(root: &Value) -> bool {
 fn insert_missing(root: &mut Mapping, path: &str, value: Value) -> anyhow::Result<()> {
     let parts: Vec<_> = path.split('.').collect();
     let mut map = root;
-    for part in &parts[..parts.len() - 1] {
-        if *part == "routing" && map.get(*part).is_some_and(Value::is_null) {
+    for (i, part) in parts[..parts.len() - 1].iter().enumerate() {
+        // Go v8.1.31 (config_v8.go): a null `routing` is defaults, and a null
+        // `oauth.providers.claude` an empty container that a leaf can fill.
+        let null_container = *part == "routing" || parts[..=i] == ["oauth", "providers", "claude"];
+        if null_container && map.get(*part).is_some_and(Value::is_null) {
             map.insert(Value::from(*part), Value::Mapping(Mapping::new()));
         }
         map = map

@@ -110,17 +110,6 @@ pub fn coerce_typed_scalars(value: &mut Value) {
 /// Whether the v8 path `keys` (a field or map key, or `None` for a list item, per step)
 /// is a Go `string`, which yaml.v3 decodes any plain scalar into as its text.
 pub(super) fn is_string(keys: &[Option<&str>]) -> bool {
-    kind_at(keys) == Some("string")
-}
-
-/// Whether the v8 path `keys` is a `disable-image-generation` mode, whose Go parser
-/// reads the scalar's source text ([`super::binary::check_image_modes`]).
-pub(super) fn is_image_mode(keys: &[Option<&str>]) -> bool {
-    kind_at(keys) == Some("image-mode")
-}
-
-/// The leaf kind at the v8 path `keys`, such as `string`.
-fn kind_at(keys: &[Option<&str>]) -> Option<&'static str> {
     let mut schema = &*SCHEMA;
     for key in keys {
         schema = schema.get("optional").unwrap_or(schema);
@@ -128,9 +117,10 @@ fn kind_at(keys: &[Option<&str>]) -> Option<&'static str> {
             None => schema.get("list"),
             Some(key) => schema.get("map").or_else(|| schema.get("fields")?.get(*key)),
         };
-        schema = next?;
+        let Some(next) = next else { return false };
+        schema = next;
     }
-    schema.get("optional").unwrap_or(schema).as_str()
+    schema.get("optional").unwrap_or(schema).as_str() == Some("string")
 }
 
 pub(super) fn is_struct(path: &str) -> bool {
@@ -168,7 +158,7 @@ fn walk(value: &Value, schema: &Schema, path: &str, strict: bool) -> anyhow::Res
         return Ok(());
     }
     if let Some(kind) = schema.as_str() {
-        if kind == "image-mode" {
+        if kind == "image-mode" && !value.is_number() {
             return image_mode(value).map(drop).map_err(anyhow::Error::msg);
         }
         let valid = match kind {
@@ -185,6 +175,8 @@ fn walk(value: &Value, schema: &Schema, path: &str, strict: bool) -> anyhow::Res
             "duration" => value
                 .as_str()
                 .is_some_and(|s| super::validate::parse_duration(s).is_some()),
+            // yaml.v3 hands the number's own text to the mode parser.
+            "image-mode" => false,
             _ => false,
         };
         if !valid {
@@ -468,20 +460,14 @@ pub(super) fn zero_at(doc: &mut Value, path: &str) {
 /// selects, as `false`, `true`, `"chat"` or `"passthrough"`, or Go's error. Null is
 /// off; any other scalar is read as text, lowercased and trimmed.
 ///
-/// The document keeps the scalar's YAML type; a number counts as the text `0` or `1`
-/// it is when written in JSON (Go reads a JSON body's number by its text). A config
-/// file's source spelling is checked first ([`super::binary::check_image_modes`]), so
-/// `0x1` and `1.0` fail as in Go.
-pub(super) fn image_mode(value: &Value) -> Result<Value, String> {
+/// ponytail: the validator refuses a number (`has an invalid type`): Go parses its
+/// source text, so `1` is `true` but `0x1` and `1.0` are errors, and the parsed value
+/// no longer tells those apart.
+fn image_mode(value: &Value) -> Result<Value, String> {
     let text = match value {
         Value::Null => return Ok(Value::Bool(false)),
         Value::Bool(b) => return Ok(Value::Bool(*b)),
         Value::String(s) => s.go_lower(),
-        Value::Number(n) => match n.as_i64() {
-            Some(0) => return Ok(Value::Bool(false)),
-            Some(1) => return Ok(Value::Bool(true)),
-            _ => n.to_string(),
-        },
         _ => return Err("invalid disable-image-generation value".to_owned()),
     };
     let text = String::from_utf8_lossy(super::go_trim_space(text.as_bytes()));

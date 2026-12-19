@@ -218,7 +218,7 @@ This setting exists only in cliproxy-rs. CLIProxyAPI starts with it in the file 
 
 ## CLIProxyAPI v8.1 settings
 
-A config written for CLIProxyAPI v8.1.31 loads, in the current or the older flat layout, and saves through the v8 Management API keep its v8.1 settings instead of moving them into comments. Saves through the older `/v0/management` key-list endpoints still drop the v8.1 fields of the list they rewrite. Values are checked as Go checks them; for example, a `disable-image-generation` other than `true`, `false`, `chat` or `passthrough` refuses the config. Two v8.1 settings work as in Go:
+A config written for CLIProxyAPI v8.1.31 loads, in the current or the older flat layout, and saves through the v8 Management API keep its v8.1 settings instead of moving them into comments. Saves through the older `/v0/management` key-list endpoints still drop the v8.1 fields of the list they rewrite. Values are checked as Go checks them, except `server.server-id` and the `disable-image-generation` of a `codex` group or key: cliproxy-rs keeps those as written, unchecked, until it supports them. Two v8.1 settings work as in Go:
 
 - `request-scoped-errors` on a `vertex` group or key ([`30a7c3bd`](https://github.com/router-for-me/CLIProxyAPI/commit/30a7c3bd)) classifies that key's upstream errors, as on the other providers' keys. A key's own list replaces the group's. Patterns are trimmed and rules without a positive `status`, a pattern or an `action` are dropped, as in Go.
 - `max-context-length` on a `vertex` model ([`4cadbf1e`](https://github.com/router-for-me/CLIProxyAPI/commit/4cadbf1e)) sets the context window the model list reports.
@@ -227,7 +227,7 @@ The others are accepted but do nothing yet. Each one a config sets is named in a
 
 | Setting | Go commit |
 |---|---|
-| `server.server-id` (Go writes it on start; an explicit value must be a UUID, as in Go, and cliproxy-rs never writes one) | [`69607634`](https://github.com/router-for-me/CLIProxyAPI/commit/69607634) |
+| `server.server-id` (Go writes it on start; cliproxy-rs never writes one) | [`69607634`](https://github.com/router-for-me/CLIProxyAPI/commit/69607634) |
 | `server.shutdown-timeout` | [`73b86c7f`](https://github.com/router-for-me/CLIProxyAPI/commit/73b86c7f) |
 | `server.kv-store` | [`ec14dc47`](https://github.com/router-for-me/CLIProxyAPI/commit/ec14dc47), [`1d16ee48`](https://github.com/router-for-me/CLIProxyAPI/commit/1d16ee48) |
 | `server.response-compression`, `upstream.codex.upstream-request-compression`, `upstream.codex.upstream-request-compression-min-bytes`, `upstream.codex.websocket-compression` | [`064e008b`](https://github.com/router-for-me/CLIProxyAPI/commit/064e008b) |

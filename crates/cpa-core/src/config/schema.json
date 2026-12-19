@@ -166,7 +166,7 @@
             "min-bytes": "int"
           }
         },
-        "server-id": "string"
+        "server-id": "opaque"
       }
     },
     "management": {
@@ -1353,9 +1353,7 @@
                   }
                 }
               },
-              "disable-image-generation": {
-                "optional": "image-mode"
-              },
+              "disable-image-generation": "opaque",
               "keys": {
                 "list": {
                   "fields": {
@@ -1424,9 +1422,7 @@
                     "disable-codex-cloaking": {
                       "optional": "bool"
                     },
-                    "disable-image-generation": {
-                      "optional": "image-mode"
-                    },
+                    "disable-image-generation": "opaque",
                     "request-retry": {
                       "optional": "int"
                     },
