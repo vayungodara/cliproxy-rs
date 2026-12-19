@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, bail};
+use anyhow::{Context, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_yaml_ng::{Mapping, Value};
 
@@ -980,6 +980,27 @@ fn decode(text: &str, mode: Decode) -> anyhow::Result<(Mapping, ConfigDocument)>
     Ok((root, document))
 }
 
+/// Go v8.1.31 `configuredServerID` (server_id.go): an explicit `server.server-id` is
+/// empty or a nonzero hyphenated UUID. cliproxy-rs never generates one.
+fn server_id(value: Option<&Value>) -> anyhow::Result<()> {
+    let id = match value {
+        None | Some(Value::Null) => return Ok(()),
+        Some(Value::String(s)) => s.trim(),
+        Some(_) => bail!("server.server-id must be a UUID string"),
+    };
+    let uuid = id.len() == 36
+        && id.char_indices().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => c == '-',
+            _ => c.is_ascii_hexdigit(),
+        })
+        && id.chars().any(|c| c != '0' && c != '-');
+    ensure!(
+        id.is_empty() || uuid,
+        "server.server-id must be a nonzero hyphenated UUID"
+    );
+    Ok(())
+}
+
 impl Config {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         Self::load_text(path, &std::fs::read_to_string(path)?)
@@ -1051,6 +1072,7 @@ impl Config {
         };
         trusted::validate(&trusted_proxies)?;
         validate::go_custom(document.value())?;
+        server_id(lookup(canonical, "server.server-id"))?;
         let oauth_only = schema::oauth_only_paths(&Value::Mapping(root.clone()));
         let plugin_configs = plugin_configs(text, &root);
         Ok(Config {
@@ -1517,6 +1539,15 @@ mod tests {
             ("config-version: 8\nrequest-retry: 3\n", true),
             ("oauth: {providers: {codex: {response-steering: true}}}\n", true),
             ("server: {}\n", true),
+            // Go v8.1.31: a `server` holding only `server-id` does not make a file v8.
+            (
+                "server: {server-id: 9b2f3c1e-4d5a-4b6c-8d7e-0f1a2b3c4d5e}\nrequest-retry: 3\n",
+                false,
+            ),
+            (
+                "server: {server-id: 9b2f3c1e-4d5a-4b6c-8d7e-0f1a2b3c4d5e, port: 8317}\n",
+                true,
+            ),
             ("upstream: {xai: {inject-x-search: false}}\n", true),
             ("api-keys: {}\n", true),
             ("request-retry: 3\nrouting: {retry: {max-retry-credentials: 2}}\n", true),
@@ -2158,6 +2189,49 @@ api-keys:
         )
         .unwrap();
         assert!(e.contains("group field stream-function-call-arguments"), "{e}");
+    }
+
+    /// Go `parseDisableImageGenerationNode` reads the scalar's source text: `1` and `0`
+    /// are modes, `0x1` and `1.0` are not. Go decodes a null rule into a zero rule, which
+    /// the Vertex sanitizer drops, so `[null]` is an empty key override.
+    #[test]
+    fn v81_scalar_spellings_and_null_rules_load_as_in_go() {
+        let codex = |mode: &str| {
+            Config::parse(&format!(
+                "api-keys:\n  codex:\n    - base-url: https://codex.invalid\n      keys:\n        - api-key: ck\n          disable-image-generation: {mode}\n"
+            ))
+        };
+        for (mode, want) in [("1", true), ("0", false), ("yes", true), ("chat", true)] {
+            let cfg = codex(mode).unwrap_or_else(|e| panic!("{mode}: {e}"));
+            let got = &cfg.document["api-keys"]["codex"][0]["keys"][0]["disable-image-generation"];
+            assert_eq!(
+                got.as_bool().is_some_and(|b| b) || got.is_string(),
+                want,
+                "{mode}: {got:?}"
+            );
+        }
+        for mode in ["0x1", "1.0", "2"] {
+            assert!(codex(mode).is_err(), "{mode} loaded");
+        }
+        let multimedia = Config::parse("multimedia: {disable-image-generation: 1}\n").unwrap();
+        assert_eq!(
+            multimedia.document["multimedia"]["disable-image-generation"],
+            Value::Bool(true)
+        );
+
+        let cfg = Config::parse(
+            "api-keys:\n  vertex:\n    - base-url: https://vertex.invalid\n      \
+             request-scoped-errors: [{status: 429, match: [q], action: stop}]\n      \
+             keys:\n        - api-key: vk\n          request-scoped-errors: [null]\n",
+        )
+        .unwrap();
+        let creds = credentials::from_config(&cfg);
+        let vertex = creds.iter().find(|c| c.provider == "vertex").unwrap();
+        assert!(
+            vertex.metadata.get("request_scoped_errors").is_none(),
+            "{:?}",
+            vertex.metadata
+        );
     }
 
     /// Go v8.1.31 `buildV8Paths`: the new flat legacy keys move to their v8 paths, and a

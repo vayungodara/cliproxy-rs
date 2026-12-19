@@ -477,6 +477,11 @@ impl ConfigDocument {
             if value.as_mapping().is_some_and(|m| !m.is_empty()) {
                 continue;
             }
+            // Go v8.1.31: an empty canonical container never replaces a historical
+            // one that is there (a populated `oauth.providers.claude`).
+            if value.as_mapping().is_some() && lookup(root, old).is_some() {
+                continue;
+            }
             set_path(root, old, value);
             remove(root, current);
         }
@@ -504,6 +509,13 @@ impl ConfigDocument {
                 }
             }
             remove(root, container);
+            // Go v8.1.31: v8 fields that live inside the container itself
+            // (`oauth.providers.claude.oauth-include-create-api-key`) reset too.
+            for (_, current) in PATHS {
+                if current.starts_with(&prefix) && lookup(root, current).is_none() {
+                    set_path(root, current, Value::Null);
+                }
+            }
         }
         for (old, current) in CLIENT_PATHS.iter().chain(SHARED_PATHS) {
             if let Some(value) = lookup(root, old).cloned() {
@@ -984,8 +996,16 @@ pub fn v8_layout_error(root: &Value) -> Option<String> {
     let leaves = LEGACY.leaves.iter().map(|(old, new)| (old.as_str(), new.as_str()));
     let aliases = CLIENT_PATHS.iter().chain(SHARED_PATHS).chain(SHARED_STRUCTS).copied();
     for (old, new) in leaves.chain(aliases) {
-        // Go `legacyPath`: an `api-keys` mapping is the v8 key map.
-        if lookup(map, old).is_some_and(|v| !(old == "api-keys" && v.is_mapping())) {
+        // Go `legacyPath`: an `api-keys` mapping is the v8 key map. Go v8.1.31: a
+        // populated `oauth.providers.claude` holds v8 OAuth fields
+        // (`oauth-include-create-api-key`); only a null or empty one is the legacy
+        // container.
+        let legacy = |v: &Value| match v {
+            Value::Mapping(_) if old == "api-keys" => false,
+            Value::Mapping(m) if old == "oauth.providers.claude" => m.is_empty(),
+            _ => true,
+        };
+        if lookup(map, old).is_some_and(legacy) {
             return Some(format!("legacy field {old} is not accepted by v8; use {new}"));
         }
     }
@@ -1147,9 +1167,17 @@ pub fn is_v8_layout(root: &Value) -> bool {
         "multimedia",
         "observability",
     ];
-    if map.keys().any(|k| k.as_str().is_some_and(|k| SECTIONS.contains(&k)))
-        || map.get("api-keys").is_some_and(Value::is_mapping)
-    {
+    // Go v8.1.31 writes `server.server-id` into flat files too: a `server` that holds
+    // only it is not a v8 section.
+    let id_only = |v: &Value| {
+        v.as_mapping()
+            .is_some_and(|m| m.len() == 1 && m.contains_key("server-id"))
+    };
+    let section = |(k, v): (&Value, &Value)| {
+        k.as_str()
+            .is_some_and(|k| SECTIONS.contains(&k) && !(k == "server" && id_only(v)))
+    };
+    if map.iter().any(section) || map.get("api-keys").is_some_and(Value::is_mapping) {
         return true;
     }
     CLIENT_PATHS

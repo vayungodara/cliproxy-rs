@@ -227,7 +227,7 @@ The others are accepted but do nothing yet. Each one a config sets is named in a
 
 | Setting | Go commit |
 |---|---|
-| `server.server-id` (Go writes it on start) | [`69607634`](https://github.com/router-for-me/CLIProxyAPI/commit/69607634) |
+| `server.server-id` (Go writes it on start; an explicit value must be a UUID, as in Go, and cliproxy-rs never writes one) | [`69607634`](https://github.com/router-for-me/CLIProxyAPI/commit/69607634) |
 | `server.shutdown-timeout` | [`73b86c7f`](https://github.com/router-for-me/CLIProxyAPI/commit/73b86c7f) |
 | `server.kv-store` | [`ec14dc47`](https://github.com/router-for-me/CLIProxyAPI/commit/ec14dc47), [`1d16ee48`](https://github.com/router-for-me/CLIProxyAPI/commit/1d16ee48) |
 | `server.response-compression`, `upstream.codex.upstream-request-compression`, `upstream.codex.upstream-request-compression-min-bytes`, `upstream.codex.websocket-compression` | [`064e008b`](https://github.com/router-for-me/CLIProxyAPI/commit/064e008b) |

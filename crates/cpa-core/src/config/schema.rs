@@ -108,7 +108,8 @@ pub fn coerce_typed_scalars(value: &mut Value) {
 }
 
 /// Whether the v8 path `keys` (a field or map key, or `None` for a list item, per step)
-/// is a Go `string`, which yaml.v3 decodes any plain scalar into as its text.
+/// is a Go `string`, which yaml.v3 decodes any plain scalar into as its text, or a
+/// `disable-image-generation` mode, whose parser reads the scalar's source text.
 pub(super) fn is_string(keys: &[Option<&str>]) -> bool {
     let mut schema = &*SCHEMA;
     for key in keys {
@@ -120,7 +121,10 @@ pub(super) fn is_string(keys: &[Option<&str>]) -> bool {
         let Some(next) = next else { return false };
         schema = next;
     }
-    schema.get("optional").unwrap_or(schema).as_str() == Some("string")
+    matches!(
+        schema.get("optional").unwrap_or(schema).as_str(),
+        Some("string" | "image-mode")
+    )
 }
 
 pub(super) fn is_struct(path: &str) -> bool {
@@ -139,7 +143,13 @@ fn walk(value: &Value, schema: &Schema, path: &str, strict: bool) -> anyhow::Res
         // Routing is shared with the legacy layout, and `models` is no v8 path parent:
         // Go decodes null into their zero structs. yaml.v3 skips the web search result
         // cache's own unmarshaler for null, which leaves its zero config.
+        // yaml.v3 decodes a null rule into a zero rule, which never matches (Vertex's
+        // sanitizer drops it), so `request-scoped-errors: [null]` is an empty override.
+        let null_rule = path
+            .rsplit_once('.')
+            .is_some_and(|(_, last)| last.starts_with("request-scoped-errors[") && last.ends_with(']'));
         if schema.get("fields").is_some()
+            && !null_rule
             && !matches!(
                 path,
                 "config.routing" | "config.models" | "config.client.codex.web-search-result-cache"
@@ -455,9 +465,9 @@ pub(super) fn zero_at(doc: &mut Value, path: &str) {
 /// selects, as `false`, `true`, `"chat"` or `"passthrough"`, or Go's error. Null is
 /// off; any other scalar is read as text, lowercased and trimmed.
 ///
-/// ponytail: the validator refuses a number (`has an invalid type`): Go parses its
-/// source text, so `1` is `true` but `0x1` and `1.0` are errors, and the parsed value
-/// no longer tells those apart.
+/// A config file's plain scalars arrive here as their source text ([`is_string`]), so
+/// `1` is `true` but `0x1` and `1.0` are errors, as in Go. A JSON number from a
+/// management write has no source text and is refused (`has an invalid type`).
 fn image_mode(value: &Value) -> Result<Value, String> {
     let text = match value {
         Value::Null => return Ok(Value::Bool(false)),

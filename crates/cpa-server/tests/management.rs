@@ -945,6 +945,102 @@ async fn writes_normalize_only_what_they_touch() {
     server.abort();
 }
 
+/// Go v8.1.31 `ValidateV8Config`: a populated `oauth.providers.claude` (its
+/// `oauth-include-create-api-key`) is not the legacy Claude container, so an unrelated
+/// v8 write succeeds and keeps the explicit false. A null container still resets the
+/// key (`NormalizeV8ConfigAliases`).
+#[tokio::test]
+async fn claude_oauth_include_create_api_key_survives_unrelated_writes() {
+    let f = Fixture::new("claude-create-key");
+    let path = f.dir.join("config.yaml");
+    let text = f.file().replacen(
+        "oauth:\n",
+        "oauth:\n  providers:\n    claude:\n      oauth-include-create-api-key: false\n",
+        1,
+    ) + "upstream:\n  claude: {}\n";
+    std::fs::write(&path, &text).unwrap();
+    let (base, server) = f.server().await;
+    let client = wreq::Client::new();
+    let send = |method, at: &str, body: &str| {
+        client
+            .request(method, format!("{base}/v8/management{at}"))
+            .bearer_auth("fake-management-only")
+            .body(body.to_owned())
+            .send()
+    };
+    let r = send(
+        wreq::Method::PATCH,
+        "/config",
+        r#"{"observability":{"logs":{"debug":true}}}"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    let key = "/config/oauth/providers/claude/oauth-include-create-api-key";
+    assert_eq!(
+        send(wreq::Method::GET, key, "").await.unwrap().text().await.unwrap(),
+        "false"
+    );
+    let file: serde_yaml_ng::Value = serde_yaml_ng::from_str(&f.file()).unwrap();
+    assert_eq!(file["observability"]["logs"]["debug"], serde_yaml_ng::Value::Bool(true));
+    assert_eq!(
+        file["oauth"]["providers"]["claude"]["oauth-include-create-api-key"],
+        serde_yaml_ng::Value::Bool(false)
+    );
+    // Reading the historical container keeps the populated block where it is.
+    let r = send(wreq::Method::GET, "/config/oauth/providers/claude", "")
+        .await
+        .unwrap();
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["oauth-include-create-api-key"], json!(false), "{body}");
+    // A null historical container resets the key.
+    let r = send(
+        wreq::Method::PATCH,
+        "/config",
+        r#"{"oauth":{"providers":{"claude":null}}}"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    let file: serde_yaml_ng::Value = serde_yaml_ng::from_str(&f.file()).unwrap();
+    let kept = file["oauth"]["providers"]["claude"]["oauth-include-create-api-key"].as_bool();
+    assert_ne!(kept, Some(false), "{}", f.file());
+    server.abort();
+}
+
+/// Go v8.1.31 `configuredServerID`: an explicit `server.server-id` must be a nonzero
+/// hyphenated UUID, so a v8 write cannot save one Go refuses at startup. An empty one
+/// is allowed and none is generated.
+#[tokio::test]
+async fn server_id_writes_must_be_uuids() {
+    let f = Fixture::new("server-id");
+    let (base, server) = f.server().await;
+    let client = wreq::Client::new();
+    let put = |body: &str| {
+        client
+            .put(format!("{base}/v8/management/config/server/server-id"))
+            .bearer_auth("fake-management-only")
+            .body(body.to_owned())
+            .send()
+    };
+    for bad in [
+        r#""not-a-uuid""#,
+        r#""00000000-0000-0000-0000-000000000000""#,
+        r#""9b2f3c1e4d5a4b6c8d7e0f1a2b3c4d5e""#,
+    ] {
+        let before = f.file();
+        let r = put(bad).await.unwrap();
+        assert!(r.status().is_client_error(), "{bad}: {}", r.status());
+        assert_eq!(f.file(), before, "{bad} was saved");
+    }
+    let r = put(r#""9B2F3C1E-4D5A-4B6C-8D7E-0F1A2B3C4D5E""#).await.unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    let r = put(r#""""#).await.unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    assert!(!f.file().contains("server-id: 9"), "{}", f.file());
+    server.abort();
+}
+
 /// Go v8.0.35 `TestConfigV8ETagIfMatch`: reads carry the file's SHA-256 as a strong
 /// ETag, and a write whose `If-Match` names another version fails with 412.
 #[tokio::test]
@@ -5330,6 +5426,8 @@ async fn v0_setters_keep_a_legacy_layout() {
     for raw in [
         "request-retry: 3\ncodex: {response-steering: true}\nxai: {inject-x-search: true}\nrouting: {strategy: fill-first}\n",
         "request-retry: 3\ncodex: {response-steering: true}\nxai: {inject-x-search: true}\ncodex-header-defaults: {user-agent: legacy-agent}\n",
+        // Go v8.1 writes `server.server-id` into flat files too; alone it is no v8 section.
+        "server:\n  server-id: 9b2f3c1e-4d5a-4b6c-8d7e-0f1a2b3c4d5e\nrequest-retry: 3\ncodex: {response-steering: true}\nxai: {inject-x-search: true}\ncodex-header-defaults: {user-agent: legacy-agent}\n",
     ] {
         let f = Fixture::from_yaml("v0-legacy-version", |auth, hash| private_config(raw, auth, hash, true));
         let (base, server) = f.server().await;
