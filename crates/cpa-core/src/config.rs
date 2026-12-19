@@ -2239,6 +2239,8 @@ api-keys:
             Config::parse("plugins: {configs: {p: &b {disable-image-generation: 0x1}}}\nmultimedia: {<<: *b}\n")
                 .is_err()
         );
+        // An escaped key is the same key once decoded.
+        assert!(Config::parse("multimedia: {\"disable-image-generatio\\u006e\": 0x1}\n").is_err());
 
         let cfg = Config::parse(
             "api-keys:\n  vertex:\n    - base-url: https://vertex.invalid\n      \

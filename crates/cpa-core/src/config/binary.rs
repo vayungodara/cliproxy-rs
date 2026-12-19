@@ -99,7 +99,8 @@ pub(super) fn decode(text: &str, value: &mut Value, literals: Option<&[&str]>, m
 /// merge source shadows, so only the spellings that survive merge expansion count.
 /// `value` is `text` parsed, merges not yet expanded.
 pub(super) fn check_image_modes(text: &str, value: &Value) -> anyhow::Result<()> {
-    if !text.contains("disable-image-generation") {
+    // Keys decoded (`"disable-image-generatio\u006e"` is the key too).
+    if !has_image_mode_key(value) {
         return Ok(());
     }
     let tag = serde_yaml_ng::value::Tag::new("cpa-image-mode");
@@ -124,6 +125,17 @@ pub(super) fn check_image_modes(text: &str, value: &Value) -> anyhow::Result<()>
     apply(&mut marked, 0, &found)?;
     super::expand_merges(&mut marked)?;
     check_marked(&marked, &tag)
+}
+
+fn has_image_mode_key(value: &Value) -> bool {
+    match value {
+        Value::Tagged(t) => has_image_mode_key(&t.value),
+        Value::Mapping(m) => m
+            .iter()
+            .any(|(k, v)| k.as_str() == Some("disable-image-generation") || has_image_mode_key(v)),
+        Value::Sequence(items) => items.iter().any(has_image_mode_key),
+        _ => false,
+    }
 }
 
 fn check_marked(value: &Value, tag: &serde_yaml_ng::value::Tag) -> anyhow::Result<()> {
