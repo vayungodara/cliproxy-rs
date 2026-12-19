@@ -1612,3 +1612,73 @@ fn websocket_error_hints_follow_go() {
     // Without headers, a frame with no status is still not a status error.
     assert!(ws_error(r#"{"type":"error","error":{"code":"server_is_overloaded"}}"#, false).is_none());
 }
+
+/// v8.1.31 5a373ede: an explicit nested status wins over the inferred one, so a 429 rule
+/// still sees the 429 of an overloaded body.
+#[test]
+fn websocket_nested_statuses_beat_inference() {
+    for (frame, status) in [
+        (
+            r#"{"type":"error","headers":{"x-request-id":"r"},"body":{"status":429,"error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"busy"}}}"#,
+            429,
+        ),
+        (
+            r#"{"type":"error","error":{"status_code":429,"code":"server_is_overloaded","message":"busy"}}"#,
+            429,
+        ),
+        (
+            r#"{"type":"error","response":{"error":{"status":408,"message":"slow"}}}"#,
+            408,
+        ),
+    ] {
+        let error = ws_error(frame, false).unwrap_or_else(|| panic!("{frame}: not classified"));
+        assert_eq!(error.status, status, "{frame}");
+    }
+}
+
+/// Only the frame's top-level `headers` reach the client (v8.0.35's
+/// `statusErrWithHeaders`); nested copies inside the error body still give the hint.
+#[test]
+fn websocket_error_addon_keeps_only_top_level_headers() {
+    let frame = r#"{"type":"error","status":429,"headers":{"x-request-id":"r1"},"body":{"headers":{"x-upstream-secret":"s1"}},"error":{"code":"turn_rate_limit_exceeded","message":"busy","headers":{"retry-after":"9","set-cookie":"session=s2"}}}"#;
+    let error = ws_error(frame, false).unwrap();
+    assert_eq!(error.retry_after, Some(Duration::from_secs(9)));
+    let addon = error.addon.expect("top-level headers");
+    let names: Vec<_> = addon.keys().map(|k| k.as_str()).collect();
+    assert_eq!(names, ["x-request-id"]);
+    let nested_only = r#"{"type":"error","status":503,"error":{"code":"server_is_overloaded","headers":{"retry-after":"9","set-cookie":"session=s2"}}}"#;
+    assert!(ws_error(nested_only, false).unwrap().addon.is_none());
+}
+
+/// Go v8.1.31 `codexTerminalFailureBody`: `error` events read `error`, `body.error`, then
+/// `response.error`; `response.failed` reads `response.error` first; nulls are skipped,
+/// and the event's status reaches the body and the error.
+#[test]
+fn terminal_failure_bodies_follow_go_order_and_status() {
+    for (event, status, message) in [
+        (
+            r#"{"type":"error","status":429,"body":{"error":{"type":"server_error","message":"slow down"}}}"#,
+            429,
+            "slow down",
+        ),
+        (
+            r#"{"type":"error","error":null,"body":{"status_code":429,"error":{"message":"nested"}}}"#,
+            429,
+            "nested",
+        ),
+        (
+            r#"{"type":"response.failed","error":{"message":"outer"},"response":{"error":{"message":"inner"}}}"#,
+            502,
+            "inner",
+        ),
+        (
+            r#"{"type":"response.failed","response":{"error":null},"body":{"error":{"message":"body","code":"rate_limit_exceeded"}}}"#,
+            429,
+            "body",
+        ),
+    ] {
+        let (error, body) = response::terminal_failure(event, false).unwrap();
+        assert_eq!(error.status, status, "{event}: {body}");
+        assert_eq!(gjson::get(&body, "error.message").str(), message, "{event}");
+    }
+}

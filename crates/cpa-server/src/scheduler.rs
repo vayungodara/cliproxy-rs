@@ -613,8 +613,10 @@ pub(crate) struct Cooldown {
     pub quota_kind: Option<QuotaKind>,
     /// A live quota block (its end and kind) that this non-quota failure answered: Go
     /// keeps `ModelState.Quota` when it records a 401, and a recovery that clears the 401
-    /// keeps the block. Not saved: a record saved meanwhile is the failure's alone, and
-    /// a restore keeps a live block from the entry it merges with.
+    /// keeps the block. A later unhinted quota 429 reuses it. Saved only under a Codex
+    /// transient rate limit (restored as the quota); a record saved under another failure
+    /// is the failure's alone, and a restore keeps a live block from the entry it merges
+    /// with.
     pub quota_under: Option<(Instant, QuotaKind)>,
     /// The dispatch watermark when a failure last recorded this entry (Go
     /// `cooldownRecordedSeq`): a success from a dispatch at or before it predates the
@@ -1493,20 +1495,26 @@ impl Scheduler {
             window: prev_trust.window,
             ..Trust::default()
         };
-        let hint = error.retry_after.filter(|d| !d.is_zero());
-        // Codex hints are trusted (v8.0.45 9a35fa12, v8.0.76 deacbf21) up to the
-        // max-trusted-cooldown bound, where Go waits the whole stated time.
+        // A wait longer than Go's `time.Duration` holds (about 292 years) is no hint: its
+        // deadline could not be saved.
+        let retry_after = error.retry_after.filter(|d| d.as_nanos() <= i64::MAX as u128);
+        let hint = retry_after.filter(|d| !d.is_zero());
+        // Codex hints, and xAI's from the same frame parser, are trusted (v8.0.45
+        // 9a35fa12, v8.0.76 deacbf21) up to the max-trusted-cooldown bound for every
+        // non-quota deadline, where Go waits the whole stated time.
         let codex = c.provider == "codex";
         let cap = policy.max_trusted_cooldown;
         let codex_hint = |hint: Option<Duration>| match hint {
-            Some(h) if codex && !cap.is_zero() => Some(h.min(cap)),
+            Some(h) if (codex || c.provider == "xai") && !cap.is_zero() => Some(h.min(cap)),
             h => h,
         };
-        let transient_rate_limit = codex && cpa_exec::is_transient_rate_limit(error);
+        // A matched stop-and-cooldown or continue-and-cooldown rule replaces Go's
+        // transient error code, so the quota path applies.
+        let transient_rate_limit = codex && !action.force_cooldown && cpa_exec::is_transient_rate_limit(error);
         let mut quota = false;
         let mut cloudflare = false;
         let duration = if crate::classify::is_model_support(status, &text) {
-            (!disabled).then(|| hint.unwrap_or(Duration::from_secs(43200)))
+            (!disabled).then(|| codex_hint(hint).unwrap_or(Duration::from_secs(43200)))
         } else if crate::classify::is_cloudflare(status, &text) {
             quota = true;
             cloudflare = true;
@@ -1520,16 +1528,16 @@ impl Scheduler {
         } else {
             match status {
                 401..=403 => (!disabled).then_some(Duration::from_secs(1800)),
-                404 => (!disabled).then(|| hint.unwrap_or(Duration::from_secs(43200))),
+                404 => (!disabled).then(|| codex_hint(hint).unwrap_or(Duration::from_secs(43200))),
                 // Go v8.0.45 `transientRateLimitRetryAfter`: a transient capacity 429 cools
                 // only its model, without quota state or backoff; an explicit zero hint
-                // means an immediate retry. A zero-length entry still records the failure
-                // for the retry wait and keeps a live quota block (`quota_under`).
-                429 if transient_rate_limit => match error.retry_after {
-                    Some(d) if d.is_zero() => Some(Duration::ZERO),
-                    // Disabled transient cooldowns still keep a live quota block, as Go does.
-                    _ => transient(policy, codex_hint(hint), disabled).or(quota_under.map(|_| Duration::ZERO)),
-                },
+                // means an immediate retry. When it sets no deadline (that hint, or
+                // disabled cooldowns) a zero-length entry still records the failure for
+                // the retry wait, keeps the level and keeps a live quota block.
+                429 if transient_rate_limit => Some(match retry_after {
+                    Some(d) if d.is_zero() => Duration::ZERO,
+                    _ => transient(policy, codex_hint(hint), disabled).unwrap_or_default(),
+                }),
                 429 => {
                     quota = true;
                     if credential_quota && prev.is_none_or(|s| !s.quota) {
@@ -1537,7 +1545,7 @@ impl Scheduler {
                     }
                     if disabled {
                         None
-                    } else if let Some(hint) = error.retry_after {
+                    } else if let Some(hint) = retry_after {
                         // A present hint, even zero, gets the 10s floor (Go
                         // minQuotaCooldownFloor); only an absent one backs off.
                         let stated = hint.max(Duration::from_secs(10));
@@ -1597,6 +1605,27 @@ impl Scheduler {
                         }
                         if credential_quota {
                             self.extend_siblings(c, deadline, None, now);
+                        }
+                        return;
+                    } else if let Some((end, kind)) = prev
+                        .filter(|s| !s.quota)
+                        .and_then(|s| s.quota_under)
+                        .filter(|(end, _)| *end > now)
+                    {
+                        // The same reuse for a quota that a transient rate limit or a 401
+                        // answered: Go keeps `ModelState.Quota` under them, level and all.
+                        let since = SystemTime::now();
+                        if let Some(slot) = self.cooldowns.get_mut(&key) {
+                            slot.deadline = slot.deadline.max(end);
+                            slot.status = error.status;
+                            slot.quota = true;
+                            slot.quota_kind = Some(kind);
+                            slot.quota_under = None;
+                            slot.error = text;
+                            slot.since = since;
+                        }
+                        if credential_quota {
+                            self.extend_siblings(c, end, None, now);
                         }
                         return;
                     } else {
@@ -1797,17 +1826,26 @@ impl Scheduler {
                     model: model.clone(),
                     status: "cooling".into(),
                     next_retry_after: Some(at),
-                    quota: if state.quota {
-                        Quota {
+                    quota: match (state.quota, state.quota_under) {
+                        (true, _) => Quota {
                             exceeded: true,
                             reason: reason.clone(),
                             next_recover_at: Some(recover),
                             backoff_level: state.level,
                             observed_at: None,
                             trust_windows: Some(state.trust.window.map_or(0, |w| w.saturating_add(1))),
-                        }
-                    } else {
-                        Quota::default()
+                        },
+                        // A Codex transient rate limit keeps Go's `ModelState.Quota` under
+                        // it, so a restart keeps the quota deadline and level.
+                        (false, Some((end, kind))) if state.status == 429 && end > now => Quota {
+                            exceeded: true,
+                            reason: kind.reason.to_owned(),
+                            next_recover_at: Some(wall + (end - now)),
+                            backoff_level: state.level,
+                            observed_at: None,
+                            trust_windows: Some(state.trust.window.map_or(0, |w| w.saturating_add(1))),
+                        },
+                        _ => Quota::default(),
                     },
                     reason,
                     last_error: Some(LastError {
@@ -2562,6 +2600,119 @@ mod tests {
         s.record(&c, "m", &hinted(FailureScope::Model, secs(20 * MIN)), &off, now);
         s.record(&c, "m", &turn(5), &off, now);
         assert_eq!(s.wait(&c, "m", now), Some(secs(20 * MIN)));
+    }
+
+    /// Go keeps `ModelState.Quota` under a turn limit (conductor_issue7017_review_r1_test.go
+    /// `TestIssue7017TransientZeroHintKeepsQuotaDeadline`): the next unhinted quota 429 and
+    /// a restart reuse its deadline and level. Disabled transient cooldowns still record
+    /// the turn limit, and a forced-cooldown rule takes it off the transient path.
+    #[test]
+    fn codex_turn_limits_keep_the_quota_they_answer() {
+        let mut c = cred("a", serde_json::json!({}));
+        c.provider = "codex".into();
+        let p = Policy::default();
+        let now = Instant::now();
+        let wall = SystemTime::now();
+        let turn = |hint: Option<u64>| {
+            let mut e = ExecError::local(
+                429,
+                FailureScope::Model,
+                r#"{"error":{"code":"turn_rate_limit_exceeded"}}"#,
+            );
+            e.retry_after = hint.map(secs);
+            Outcome::Failure(e)
+        };
+        // Two quota 429s reach level 2; a zero-hint turn limit answers the live quota.
+        let mut s = Scheduler::default();
+        let mut at = now;
+        s.record(&c, "m", &unhinted(FailureScope::Model), &p, at);
+        at += s.wait(&c, "m", at).unwrap();
+        s.record(&c, "m", &unhinted(FailureScope::Model), &p, at);
+        let quota_wait = s.wait(&c, "m", at).unwrap();
+        assert_eq!(entry(&s, &c, "m").level, 2);
+        s.record(&c, "m", &turn(Some(0)), &p, at);
+        assert_eq!(s.wait(&c, "m", at), Some(quota_wait));
+        // A restart keeps the quota deadline and level.
+        let saved = s.records(&c, at, wall);
+        assert_eq!(saved.len(), 1);
+        assert!(saved[0].quota.exceeded, "{saved:?}");
+        assert_eq!(saved[0].quota.next_recover_at, Some(wall + quota_wait));
+        assert_eq!(saved[0].quota.backoff_level, 2);
+        let mut restored = Scheduler::default();
+        assert!(restored.restore(&c, &saved[0], true, p.max_trusted_cooldown, at, wall));
+        assert_eq!(restored.wait(&c, "m", at), Some(quota_wait));
+        assert_eq!(entry(&restored, &c, "m").level, 2);
+        // The next unhinted quota 429 reuses the live deadline at the same level.
+        s.record(&c, "m", &unhinted(FailureScope::Model), &p, at);
+        assert_eq!(s.wait(&c, "m", at), Some(quota_wait));
+        assert!(entry(&s, &c, "m").quota);
+        assert_eq!(entry(&s, &c, "m").level, 2);
+
+        // With transient cooldowns off and no live quota, the turn limit is still
+        // recorded: the retry skips the quota floor and the backoff level stays.
+        let off = Policy {
+            transient_error_cooldown_seconds: -1,
+            ..Policy::default()
+        };
+        let mut s = Scheduler::default();
+        s.record(&c, "m", &unhinted(FailureScope::Model), &off, now);
+        let at = now + s.wait(&c, "m", now).unwrap();
+        s.record(&c, "m", &turn(None), &off, at);
+        assert_eq!(s.wait(&c, "m", at), None);
+        assert!(s.transient_wait(&c, "m", at));
+        s.record(&c, "m", &unhinted(FailureScope::Model), &off, at);
+        assert_eq!(entry(&s, &c, "m").level, 2, "backoff continues from level 1");
+
+        // A forced-cooldown rule replaces the transient code: the quota path, with the
+        // 10 s floor under the zero hint.
+        let mut forced = cred(
+            "f",
+            serde_json::json!({"request_scoped_errors":[{"status":429,"match":["turn_rate_limit_exceeded"],"action":"continue-and-cooldown"}]}),
+        );
+        forced.provider = "codex".into();
+        let mut s = Scheduler::default();
+        s.record(&forced, "m", &turn(Some(0)), &p, now);
+        assert_eq!(s.wait(&forced, "m", now), Some(secs(10)));
+        assert!(entry(&s, &forced, "m").quota);
+    }
+
+    /// The new Codex and xAI hints stay within max-trusted-cooldown wherever they set a
+    /// non-quota deadline, and a wait no Go duration holds is no hint.
+    #[test]
+    fn new_codex_and_xai_hints_are_capped_and_representable() {
+        let p = Policy::default();
+        let now = Instant::now();
+        let failure = |status: u16, body: &str, hint: Duration| {
+            let mut e = ExecError::local(status, FailureScope::Model, body);
+            e.retry_after = Some(hint);
+            Outcome::Failure(e)
+        };
+        for (provider, status, body) in [
+            (
+                "codex",
+                502,
+                r#"{"error":{"code":"model_not_found","message":"no such model"}}"#,
+            ),
+            ("codex", 404, r#"{"error":{"message":"gone"}}"#),
+            ("xai", 503, r#"{"error":{"message":"overloaded"}}"#),
+        ] {
+            let mut c = cred(provider, serde_json::json!({}));
+            c.provider = provider.into();
+            let mut s = Scheduler::default();
+            s.record(&c, "m", &failure(status, body, secs(2 * H)), &p, now);
+            assert_eq!(
+                s.wait(&c, "m", now),
+                Some(p.max_trusted_cooldown),
+                "{provider} {status}"
+            );
+        }
+        let mut c = cred("huge", serde_json::json!({}));
+        c.provider = "codex".into();
+        let mut s = Scheduler::default();
+        let huge = Duration::from_secs(10_000_000_000_000);
+        s.record(&c, "m", &failure(429, "slow down", huge), &p, now);
+        assert!(s.wait(&c, "m", now).unwrap() < secs(MIN));
+        serde_json::to_string(&s.records(&c, now, SystemTime::now())).unwrap();
     }
 
     /// A stated reset six days away is trusted for one hour, then for doubling windows

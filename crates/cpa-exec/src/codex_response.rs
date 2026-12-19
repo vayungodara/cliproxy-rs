@@ -114,17 +114,26 @@ pub(crate) fn header_hint(status: u16, headers: &HeaderMap) -> Option<Duration> 
 
 /// `parseCodexWebsocketErrorHeaders` (v8.0.76 deacbf21): the headers of an error frame or
 /// event, outer objects first; a name seen once, even with an unusable value, shadows
-/// nested copies.
+/// nested copies. For status inference and the retry hint only; the client sees only the
+/// top-level `headers` ([`headers_at`]).
 pub(crate) fn event_headers(payload: &str) -> HeaderMap {
+    headers_at(
+        payload,
+        &[
+            "headers",
+            "body.headers",
+            "error.headers",
+            "body.error.headers",
+            "response.error.headers",
+        ],
+    )
+}
+
+/// The headers objects at `paths` of an error frame or event, the first path first.
+pub(crate) fn headers_at(payload: &str, paths: &[&str]) -> HeaderMap {
     let mut headers = HeaderMap::new();
     let mut seen = std::collections::HashSet::new();
-    for path in [
-        "headers",
-        "body.headers",
-        "error.headers",
-        "body.error.headers",
-        "response.error.headers",
-    ] {
+    for path in paths {
         let node = gjson::get(payload, path);
         if node.kind() != Kind::Object {
             continue;
@@ -367,7 +376,7 @@ pub(crate) fn request_scoped(status: u16, message: &str) -> ExecError {
 
 fn error_body(event: &str, path: &str) -> Option<String> {
     let found = gjson::get(event, path);
-    if !found.exists() {
+    if !found.exists() || found.kind() == Kind::Null {
         return None;
     }
     let mut body = String::from(r#"{"error":{}}"#);
@@ -421,16 +430,28 @@ pub(crate) fn top_level_error_body(event: &str) -> Option<String> {
     Some(body)
 }
 
-/// `codexTerminalFailureBody`: the error object of an `error` or `response.failed` event.
+/// `codexTerminalFailureBody`: the error object of an `error` or `response.failed` event,
+/// with the event's HTTP status (v8.1.31 20df0c25, 80e8350c).
 pub(crate) fn terminal_failure_body(event: &str) -> Option<String> {
-    let body = match gjson::get(event, "type").str() {
-        "error" => error_body(event, "error").or_else(|| top_level_error_body(event)),
-        "response.failed" => error_body(event, "response.error").or_else(|| error_body(event, "error")),
+    let (paths, top_level) = match gjson::get(event, "type").str() {
+        "error" => (["error", "body.error", "response.error"], true),
+        "response.failed" => (["response.error", "error", "body.error"], false),
         _ => return None,
     };
+    let body = paths
+        .iter()
+        .find_map(|path| error_body(event, path))
+        .or_else(|| top_level.then(|| top_level_error_body(event)).flatten());
     let mut body = body
         .filter(|b| !b.is_empty())
         .unwrap_or_else(|| r#"{"error":{"message":"upstream stream failed without error details"}}"#.into());
+    if let Some(status) = ["status_code", "status", "body.status_code", "body.status"]
+        .iter()
+        .map(|p| gjson::get(event, p).i64())
+        .find(|s| (400..=599).contains(s))
+    {
+        body = set_raw(&body, "status", &status.to_string());
+    }
     let seq = gjson::get(event, "sequence_number");
     if seq.exists() {
         body = set_raw(&body, "sequence_number", &seq.i64().to_string());
@@ -450,7 +471,7 @@ pub(crate) fn context_length(body: &str) -> bool {
 
 /// `codexTerminalFailureStatus`.
 pub(crate) fn terminal_status(body: &str) -> u16 {
-    for path in ["error.status_code", "error.status"] {
+    for path in ["error.status_code", "error.status", "status_code", "status"] {
         let status = gjson::get(body, path).i64();
         if (400..=599).contains(&status) {
             return status as u16;

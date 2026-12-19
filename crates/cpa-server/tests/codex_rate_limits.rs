@@ -271,6 +271,26 @@ async fn request_scoped_rule_matches_the_turn_limit() {
     }
 }
 
+/// Go reads a stream `error` event's `body.error` and its status (v8.1.31 20df0c25,
+/// 80e8350c), so a 429 rule still matches it and stops the request.
+#[tokio::test]
+async fn request_scoped_rule_matches_a_nested_stream_error() {
+    let event = r#"{"type":"error","status":429,"body":{"error":{"type":"server_error","message":"slow down now"}}}"#;
+    let rules = "      - status: 429\n        match: [slow down now]\n        action: stop\n";
+    for stream in [false, true] {
+        let script = [("sk-a", vec![Reply::in_stream(event)])];
+        let extra = format!("{NO_RETRY}codex:\n  stream-bootstrap-buffering: true\n");
+        let fixture = Fixture::new(&format!("nested-rule-{stream}"), &script, &extra, rules).await;
+        let (status, _, body) = fixture.request(stream).await;
+        assert_eq!(status, 429, "stream={stream}: {body}");
+        assert_eq!(
+            fixture.seen(),
+            ["sk-a"],
+            "stream={stream}: the rule stops before failover"
+        );
+    }
+}
+
 /// A retry round after a turn limit waits for the hint, not the 10 s quota floor.
 #[tokio::test]
 async fn retry_round_waits_for_the_turn_limit_hint_only() {

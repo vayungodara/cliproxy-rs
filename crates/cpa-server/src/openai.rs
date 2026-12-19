@@ -506,29 +506,7 @@ pub async fn responses(
         call(req, Format::OpenAIResponse, model, body, stream, None),
         move |result| async move {
             match result {
-                Err(failure) if stream => {
-                    let mut failure = failure;
-                    // Go's sanitized error unwraps to the original, whose safe
-                    // Retry-After still reaches the client.
-                    let retry_after = failure.retry_after();
-                    // Go sanitizes initial streaming errors unless they are direct responses.
-                    if failure.direct().is_none() {
-                        let status = failure.status();
-                        let text = sanitize_error_text(status, &failure.text());
-                        failure = dispatch::Failure::Exec(ExecError::local(
-                            status,
-                            cpa_core::exec::FailureScope::Request,
-                            text,
-                        ));
-                    }
-                    let mut response = errors::openai(&failure);
-                    if let Some(seconds) = retry_after {
-                        response
-                            .headers_mut()
-                            .insert(axum::http::header::RETRY_AFTER, seconds.into());
-                    }
-                    response
-                }
+                Err(failure) if stream => responses_stream_error(&failure),
                 Err(failure) => errors::openai(&failure),
                 Ok(Done::Buffered { body, .. }) => respond::json(200, "application/json", body),
                 Ok(Done::Stream { first, mut rest, .. }) => {
@@ -597,6 +575,25 @@ fn codex_client(headers: &HeaderMap) -> bool {
         || ["codex desktop/", "codex-tui/", "codex_cli_rs/"]
             .iter()
             .any(|p| originator.starts_with(p))
+}
+
+/// An initial streaming `/v1/responses` failure. Go sanitizes it unless it is a direct
+/// response, which goes out as it is; the sanitized error unwraps to the original, whose
+/// safe Retry-After still reaches the client.
+fn responses_stream_error(failure: &dispatch::Failure) -> axum::response::Response {
+    if failure.direct().is_some() {
+        return errors::openai(failure);
+    }
+    let status = failure.status();
+    let text = sanitize_error_text(status, &failure.text());
+    let sanitized = dispatch::Failure::Exec(ExecError::local(status, cpa_core::exec::FailureScope::Request, text));
+    let mut response = errors::openai(&sanitized);
+    if let Some(seconds) = failure.retry_after() {
+        response
+            .headers_mut()
+            .insert(axum::http::header::RETRY_AFTER, seconds.into());
+    }
+    response
 }
 
 /// Go `responsesStreamErrorText`: sensitive values redacted, long text truncated, JSON
@@ -1110,6 +1107,29 @@ pub async fn compact(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A direct failure under a Home round marker goes out unchanged on a stream, without
+    /// the marker's Retry-After; a sanitized one keeps it.
+    #[test]
+    fn streaming_responses_errors_keep_direct_answers_unchanged() {
+        let mut raw = ExecError::local(429, cpa_core::exec::FailureScope::Credential, "raw fast-mode body");
+        raw.direct = true;
+        raw.headers
+            .insert(axum::http::header::CONTENT_TYPE, "text/plain".parse().unwrap());
+        let direct = dispatch::Failure::Remote {
+            error: raw.clone(),
+            retry_after: Some(2),
+        };
+        let response = responses_stream_error(&direct);
+        assert_eq!(response.headers()["content-type"], "text/plain");
+        assert!(response.headers().get("retry-after").is_none());
+        raw.direct = false;
+        let sanitized = dispatch::Failure::Remote {
+            error: raw,
+            retry_after: Some(2),
+        };
+        assert_eq!(responses_stream_error(&sanitized).headers()["retry-after"], "2");
+    }
 
     #[test]
     fn completions_request_conversion_matches_go() {

@@ -848,16 +848,7 @@ pub(crate) fn error_payload(status: u16, message: &str, addon: Option<&axum::htt
     let mut payload = set_str("{}", "type", "error");
     payload = set_raw(&payload, "status", &status.to_string());
     if let Some(addon) = addon.filter(|h| !h.is_empty()) {
-        let mut headers = String::from("{}");
-        for name in addon.keys() {
-            let Some(value) = addon.get(name) else { continue };
-            // Go's escaping, verbatim (its `\\.` splits a dotted name).
-            let key = cpa_exec::proxy::canonical_header(name.as_str())
-                .replace(r"\\", r"\\\\")
-                .replace('.', r"\\.");
-            headers = set_str(&headers, &key, &String::from_utf8_lossy(value.as_bytes()));
-        }
-        payload = set_raw(&payload, "headers", &headers);
+        payload = set_raw(&payload, "headers", &addon_headers(addon));
     }
     if gjson::valid(&body) {
         let error = gjson::get(&body, "error");
@@ -872,6 +863,45 @@ pub(crate) fn error_payload(status: u16, message: &str, addon: Option<&axum::htt
         payload = set_str(&payload, "error.message", &text);
     }
     payload
+}
+
+/// The `headers` object of [`error_payload`]: the first value of each header, built once.
+/// Go sets each canonical name as a path with `\` doubled and `.` as `\\.`, which splits a
+/// dotted name after a trailing backslash: `A.B` becomes `{"A\\":{"B":v}}`. Header names
+/// hold no backslash, so a branch never meets a leaf.
+fn addon_headers(addon: &axum::http::HeaderMap) -> String {
+    #[derive(Default)]
+    struct Node(BTreeMap<String, Node>, Option<Vec<u8>>);
+    fn write(node: &Node, out: &mut Vec<u8>) {
+        out.push(b'{');
+        for (i, (key, child)) in node.0.iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            out.extend(gj::stringify(key.as_bytes()));
+            out.push(b':');
+            match &child.1 {
+                Some(value) => out.extend(value),
+                None => write(child, out),
+            }
+        }
+        out.push(b'}');
+    }
+    let mut root = Node::default();
+    for name in addon.keys() {
+        let Some(value) = addon.get(name) else { continue };
+        let key = cpa_exec::proxy::canonical_header(name.as_str());
+        let mut parts: Vec<&str> = key.split('.').collect();
+        let leaf = parts.pop().unwrap_or_default();
+        let node = parts
+            .into_iter()
+            .fold(&mut root, |node, part| node.0.entry(format!(r"{part}\")).or_default());
+        let value = String::from_utf8_lossy(value.as_bytes());
+        node.0.entry(leaf.to_owned()).or_default().1 = Some(gj::stringify(value.as_bytes()));
+    }
+    let mut out = Vec::new();
+    write(&root, &mut out);
+    String::from_utf8(out).unwrap_or_default()
 }
 
 /// `truncateWebsocketCloseReason`: at most `max` bytes, cut on a character boundary.
