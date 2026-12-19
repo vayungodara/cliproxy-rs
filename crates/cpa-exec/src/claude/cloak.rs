@@ -162,6 +162,9 @@ pub(crate) fn is_identity(text: &str) -> bool {
     matches!(text.trim(), CLI_IDENTITY | SDK_CLI_IDENTITY | AGENT_SDK_IDENTITY)
 }
 
+/// More top-level members than a Messages request has parameters.
+const MAX_MOVED_MEMBERS: usize = 32;
+
 /// `ensureClaudeSDKCLIEmptyToolsDoc` (4264d35a): a cloaked `sdk-cli` request without
 /// `tools` gets `"tools": []`, as native non-interactive Claude Code sends it: right
 /// after `system`, with a `metadata` that came before `system` moved after it. Without
@@ -169,7 +172,11 @@ pub(crate) fn is_identity(text: &str) -> bool {
 /// member name, `tools` goes last.
 ///
 /// Per request: one walk over the top-level members, then a delete and an append for
-/// each member that moves, a handful in a Claude request.
+/// each member that moves, a handful in a Claude request. Each costs a pass over the
+/// body, so more than [`MAX_MOVED_MEMBERS`] members put `tools` last instead.
+// ponytail: Go reorders any number of members, quadratic in a body of many small ones.
+// Past the bound the Messages API refuses the body for its unknown fields anyway; a
+// single-pass rebuild that copies sjson's delete whitespace would lift the bound.
 pub(crate) fn ensure_sdk_cli_empty_tools(body: String) -> Result<String, String> {
     if rawjson::get(&body, "tools").exists() {
         return Ok(body);
@@ -199,8 +206,9 @@ pub(crate) fn ensure_sdk_cli_empty_tools(body: String) -> Result<String, String>
         cpa_common::json::try_set_raw(json, "tools", "[]")
             .map_err(|e| format!("inject empty tools for sdk-cli cloak: {e}"))
     };
+    let moved_count = |i: usize| members.len() - i - 1 + usize::from(metadata.is_some_and(|m| m < i));
     let system = match system {
-        Some(i) if reorder && (i + 1 < members.len() || metadata.is_some()) => i,
+        Some(i) if reorder && (i + 1 < members.len() || metadata.is_some()) && moved_count(i) <= MAX_MOVED_MEMBERS => i,
         _ => return set_tools(body.as_bytes()).map(utf8),
     };
     let moved: Vec<&(String, String)> = metadata
@@ -1290,6 +1298,23 @@ impl SensitiveWords {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Go's reorder runs up to `MAX_MOVED_MEMBERS` moved members; past that, a body the
+    /// Messages API would refuse anyway gets `tools` last in one pass.
+    #[test]
+    fn sdk_cli_empty_tools_bounds_the_reorder() {
+        let body = |n: usize| {
+            let rest: String = (0..n).map(|i| format!(r#","k{i}":{i}"#)).collect();
+            format!(r#"{{"model":"m","system":"s"{rest}}}"#)
+        };
+        let reordered = ensure_sdk_cli_empty_tools(body(MAX_MOVED_MEMBERS)).unwrap();
+        assert!(
+            reordered.starts_with(r#"{"model":"m","system":"s","tools":[],"k0":0,"#),
+            "{reordered}"
+        );
+        let last = ensure_sdk_cli_empty_tools(body(MAX_MOVED_MEMBERS + 1)).unwrap();
+        assert_eq!(last, body(MAX_MOVED_MEMBERS + 1).replace("}", r#","tools":[]}"#));
+    }
 
     #[test]
     fn billing_header_matches_go_capture() {
