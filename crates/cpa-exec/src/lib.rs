@@ -57,7 +57,7 @@ mod devin_payload;
 mod devin_request;
 mod devin_wire;
 pub mod gemini;
-mod gemini_errors;
+pub mod gemini_errors;
 mod gemini_payload;
 mod gemini_stream;
 mod home_replay;

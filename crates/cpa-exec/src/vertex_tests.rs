@@ -217,8 +217,8 @@ fn recorded_iat(s: &Value) -> Option<i64> {
 
 /// v8.1 ba06ec58 (DIFFERENCES-FROM-GO.md): a credential without a location reaches the
 /// global endpoint where the v8.0.35 recordings show the us-central1 default, in the
-/// requests and in errors that quote the URL. Requests to a configured base (`UPSTREAM`)
-/// keep the location their base names.
+/// requests and in errors that quote the URL, and a regional Google host becomes the
+/// global one. Requests to a configured relay (`UPSTREAM`) keep their location.
 fn v81_global_default(cred: &Credential, s: &Value) -> Value {
     let mut s = s.clone();
     if cred.str("location").is_some_and(|l| !l.trim().is_empty()) {
@@ -228,11 +228,16 @@ fn v81_global_default(cred: &Credential, s: &Value) -> Value {
         let Some(t) = text.as_str().filter(|t| !t.contains("\r\nHost: UPSTREAM\r\n")) else {
             return;
         };
-        *text = Value::String(t.replacen("/locations/us-central1/", "/locations/global/", 1).replacen(
-            "\r\nHost: us-central1-aiplatform.googleapis.com\r\n",
-            "\r\nHost: aiplatform.googleapis.com\r\n",
-            1,
-        ));
+        // A regional Google host, configured or the old default, follows the location
+        // (v8.1 `rewriteVertexOpenAPILocation`).
+        static HOST: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(\r\nHost: |https://)[a-z0-9-]+-aiplatform\.googleapis\.com").unwrap()
+        });
+        if !t.contains("/locations/us-central1/") {
+            return;
+        }
+        let t = t.replacen("/locations/us-central1/", "/locations/global/", 1);
+        *text = Value::String(HOST.replace(&t, "${1}aiplatform.googleapis.com").into_owned());
     };
     s["requests"].as_array_mut().into_iter().flatten().for_each(rewrite);
     if s["error"]["message"].is_string() {

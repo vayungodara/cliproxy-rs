@@ -240,10 +240,26 @@ pub(crate) fn service_account_base_url(base: &str, version: &str, project: &str,
     if !has_version_segment(&base) {
         base = format!("{base}/{}", or_v1(version));
     }
-    format!(
+    let built = format!(
         "{base}/projects/{}/locations/{location}/endpoints/openapi",
         project.trim()
-    )
+    );
+    // v8.1 `rewriteVertexOpenAPILocation`: a Google host takes the host of the location
+    // the path names, so a configured us-central1 host follows the global default.
+    if !is_google_host(&built) {
+        return built;
+    }
+    match path_start(&built) {
+        Some(at) => format!("{}{}", host_base_url(location), &built[at..]),
+        None => built,
+    }
+}
+
+/// Where the path of a URL starts: the first `/` after `://`, before any query.
+fn path_start(url: &str) -> Option<usize> {
+    let from = url.find("://").map_or(0, |i| i + 3);
+    let end = url[from..].find(['?', '#']).map_or(url.len(), |i| from + i);
+    url[from..end].find('/').map(|i| from + i)
 }
 
 /// `VertexAPIKeyOpenAPIBaseURL`: a third-party Vertex-compatible relay.
@@ -389,6 +405,29 @@ mod tests {
             "https://example.com/api/v1/projects/p/locations/global/endpoints/openapi"
         );
         assert_eq!(api_key_base_url(" ", "v1", "p", "x"), "");
+        // A configured Google host follows the location the path names; relays and
+        // located paths stay as configured.
+        assert_eq!(
+            service_account_base_url("https://us-central1-aiplatform.googleapis.com", "v1", "p", "global"),
+            "https://aiplatform.googleapis.com/v1/projects/p/locations/global/endpoints/openapi"
+        );
+        assert_eq!(
+            service_account_base_url("https://aiplatform.googleapis.com/v1beta1", "", "p", "europe-west4"),
+            "https://europe-west4-aiplatform.googleapis.com/v1beta1/projects/p/locations/europe-west4/endpoints/openapi"
+        );
+        assert_eq!(
+            service_account_base_url("https://relay.example/v1", "v1", "p", "global"),
+            "https://relay.example/v1/projects/p/locations/global/endpoints/openapi"
+        );
+        assert_eq!(
+            service_account_base_url(
+                "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1",
+                "v1",
+                "p",
+                "global"
+            ),
+            "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/endpoints/openapi"
+        );
         assert!(is_google_host(""));
         assert!(is_google_host("https://aiplatform.googleapis.com/v1"));
         assert!(is_google_host("https://us-central1-aiplatform.googleapis.com"));

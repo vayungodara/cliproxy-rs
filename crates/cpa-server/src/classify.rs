@@ -39,9 +39,10 @@ fn explicit_request_scoped(e: &ExecError) -> bool {
     e.scope == FailureScope::Request && e.headers.is_empty()
 }
 
-/// The Go status of an error: transport faults have none.
+/// The Go status of an error: transport faults have none, except the Gemini zero-output
+/// failure, which Go keeps at 502 beside its transient-transport code (v8.1 cf07c78a).
 pub fn go_status(e: &ExecError) -> u16 {
-    if e.scope == FailureScope::Transport {
+    if e.scope == FailureScope::Transport && !cpa_exec::gemini_errors::is_zero_output(e) {
         0
     } else {
         e.status

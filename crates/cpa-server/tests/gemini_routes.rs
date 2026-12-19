@@ -819,3 +819,38 @@ async fn retry_info_sets_the_cooldown_within_the_trusted_bound() {
         }
     }
 }
+
+/// Go v8.1 cf07c78a keeps the zero-output failure at 502 beside its transient code, so a
+/// key's `request-scoped-errors` rule for 502 matches it: `stop` ends the request after
+/// one attempt and the client gets the 502.
+#[tokio::test]
+async fn zero_output_answer_matches_a_502_stop_rule() {
+    let empty = r#"{"candidates":[{"content":{"role":"model","parts":[]},"finishReason":"MALFORMED_FUNCTION_CALL","index":0}],"usageMetadata":{"promptTokenCount":4,"totalTokenCount":4}}"#;
+    let (up, seen) = keyed((200, empty.to_owned())).await;
+    let config = Config::parse(&format!(
+        "{}access:\n  api-keys: [client-key]\napi-keys:\n  vertex:\n    - base-url: {up}/api\n      models:\n        - name: gemini-2.5-flash\n      keys:\n        - api-key: key-first\n          priority: 10\n          request-scoped-errors: [{{status: 502, match: [MALFORMED_FUNCTION_CALL], action: stop}}]\n        - api-key: key-second\n",
+        auth_dir_line()
+    ))
+    .unwrap();
+    let credentials = cpa_core::config::credentials::from_config(&config);
+    let executors = Executors {
+        claude: ClaudeExecutor::new("http://127.0.0.1:1").unwrap(),
+        codex: Default::default(),
+        devices: Default::default(),
+        openai: Default::default(),
+        google: Default::default(),
+    };
+    let url = serve(router(Arc::new(cpa_server::testing::runtime(
+        config,
+        credentials,
+        executors,
+    ))))
+    .await;
+    let (status, _, text) = post(&url, "/v1beta/models/gemini-2.5-flash:generateContent", HI).await;
+    assert_eq!(status, 502, "{text}");
+    assert!(
+        text.contains("zero output with finishReason MALFORMED_FUNCTION_CALL"),
+        "{text}"
+    );
+    assert_eq!(*seen.lock().unwrap(), ["key-first"]);
+}
