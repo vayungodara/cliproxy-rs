@@ -741,7 +741,19 @@ fn infer_status(payload: &str) -> u16 {
     if connection_limit(payload) {
         return 429;
     }
-    let Some(body) = response::terminal_failure_body(payload) else {
+    // Go v8.1.31 `codexTerminalFailureBody` reads `error`, `body.error`, then
+    // `response.error`, before the top-level fields.
+    let nested = ["body.error", "response.error"]
+        .iter()
+        .map(|p| gjson::get(payload, p))
+        .find(|e| e.exists() && e.kind() != Kind::Null);
+    let body = match nested {
+        Some(error) if !gjson::get(payload, "error").exists() => {
+            response::terminal_failure_body(&set_raw(r#"{"type":"error"}"#, "error", error.json()))
+        }
+        _ => response::terminal_failure_body(payload),
+    };
+    let Some(body) = body else {
         return 0;
     };
     if response::is_usage_limit(&body) || response::is_transient_capacity(&body) {
@@ -772,7 +784,8 @@ fn ws_error_body(payload: &str) -> Option<(u16, String, HeaderMap)> {
         status = gjson::get(payload, "status_code").i64();
     }
     let headers = response::event_headers(payload);
-    if status <= 0 && !headers.is_empty() {
+    let inferred = status <= 0 && !headers.is_empty();
+    if inferred {
         status = i64::from(infer_status(payload));
     }
     // Go accepts any positive status; larger than u16 cannot be represented here.
@@ -792,6 +805,15 @@ fn ws_error_body(payload: &str) -> Option<(u16, String, HeaderMap)> {
         out = set_raw(&out, "error", body.get("error").json());
     } else if error.exists() {
         out = set_raw(&out, "error", error.json());
+    } else if let Some(nested) =
+        Some(gjson::get(payload, "response.error")).filter(|e| inferred && e.exists() && e.kind() != Kind::Null)
+    {
+        // An inferred status (7dd360d9) was read from `response.error` or the top-level
+        // fields, as Go v8.1.31's `buildCodexWebsocketErrorPayload` reads them; keep that
+        // error. Frames with an explicit status keep v8.0.35's body.
+        out = set_raw(&out, "error", nested.json());
+    } else if let Some(top) = response::top_level_error_body(payload).filter(|_| inferred) {
+        out = set_raw(&out, "error", gjson::get(&top, "error").json());
     } else {
         out = set_str(&out, "error.type", "server_error");
         out = set_str(&out, "error.message", response::go_status_text(status));

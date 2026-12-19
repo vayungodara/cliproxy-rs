@@ -1581,6 +1581,16 @@ fn websocket_error_hints_follow_go() {
             503,
             Some(secs(9)),
         ),
+        (
+            r#"{"type":"error","body":{"error":{"code":"turn_rate_limit_exceeded","headers":{"retry-after":"7"}}}}"#,
+            429,
+            Some(secs(7)),
+        ),
+        (
+            r#"{"type":"error","code":"turn_rate_limit_exceeded","message":"busy","headers":{"retry-after":"4"}}"#,
+            429,
+            Some(secs(4)),
+        ),
     ] {
         let error = ws_error(payload, false).unwrap_or_else(|| panic!("{payload}: not classified"));
         assert_eq!((error.status, error.retry_after), (status, hint), "{payload}");
@@ -1591,6 +1601,14 @@ fn websocket_error_hints_follow_go() {
     )
     .unwrap();
     assert!(crate::is_transient_rate_limit(&transient));
+    for frame in [
+        r#"{"type":"error","code":"turn_rate_limit_exceeded","message":"busy","headers":{"retry-after":"4"}}"#,
+        r#"{"type":"error","body":{"error":{"code":"turn_rate_limit_exceeded"}},"headers":{"retry-after":"4"}}"#,
+        r#"{"type":"error","response":{"error":{"code":"turn_rate_limit_exceeded"}},"headers":{"retry-after":"4"}}"#,
+    ] {
+        let error = ws_error(frame, false).unwrap();
+        assert!(crate::is_transient_rate_limit(&error), "{frame}");
+    }
     // Without headers, a frame with no status is still not a status error.
     assert!(ws_error(r#"{"type":"error","error":{"code":"server_is_overloaded"}}"#, false).is_none());
 }

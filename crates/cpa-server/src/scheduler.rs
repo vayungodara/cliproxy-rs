@@ -1482,7 +1482,12 @@ impl Scheduler {
         let prev_trust = prev.map(|s| s.trust).unwrap_or_default();
         // A live quota block this failure answers, if it is not a quota failure itself.
         let quota_under = prev.and_then(|p| p.quota_block(now));
-        let mut level = prev.filter(|s| s.quota).map(|s| s.level).unwrap_or(0);
+        // A Codex transient rate limit (the only non-quota 429 entry) carries the quota
+        // level it replaced: Go's transient branch leaves `Quota.BackoffLevel` alone.
+        let mut level = prev
+            .filter(|s| s.quota || s.status == 429)
+            .map(|s| s.level)
+            .unwrap_or(0);
         // Causes other than a cut reset keep the trust count: nothing recovered.
         let mut trust = Trust {
             window: prev_trust.window,
@@ -1522,7 +1527,8 @@ impl Scheduler {
                 // for the retry wait and keeps a live quota block (`quota_under`).
                 429 if transient_rate_limit => match error.retry_after {
                     Some(d) if d.is_zero() => Some(Duration::ZERO),
-                    _ => transient(policy, codex_hint(hint), disabled),
+                    // Disabled transient cooldowns still keep a live quota block, as Go does.
+                    _ => transient(policy, codex_hint(hint), disabled).or(quota_under.map(|_| Duration::ZERO)),
                 },
                 429 => {
                     quota = true;
@@ -2525,6 +2531,36 @@ mod tests {
         assert_eq!(s.wait(&c, "m", now), Some(secs(20 * MIN)), "the quota deadline stays");
         assert!(!s.transient_wait(&c, "m", now), "a live quota keeps the retry floor");
         s.record(&c, "m", &turn(5), &p, now);
+        assert_eq!(s.wait(&c, "m", now), Some(secs(20 * MIN)));
+
+        // Turn limits between quota 429s leave the quota backoff where it was.
+        let mut s = Scheduler::default();
+        let mut at = now;
+        for _ in 0..3 {
+            s.record(&c, "m", &unhinted(FailureScope::Model), &p, at);
+            at += s.wait(&c, "m", at).unwrap();
+        }
+        let level = entry(&s, &c, "m").level;
+        assert_eq!(level, 3);
+        s.record(&c, "m", &turn(1), &p, at);
+        s.record(&c, "m", &turn(1), &p, at);
+        at += secs(2);
+        s.record(&c, "m", &unhinted(FailureScope::Model), &p, at);
+        assert_eq!(
+            entry(&s, &c, "m").level,
+            level + 1,
+            "backoff continues from level {level}"
+        );
+        assert_eq!(s.wait(&c, "m", at), Some(secs(8)));
+
+        // With transient cooldowns off, a turn limit still leaves a live quota alone.
+        let off = Policy {
+            transient_error_cooldown_seconds: -1,
+            ..Policy::default()
+        };
+        let mut s = Scheduler::default();
+        s.record(&c, "m", &hinted(FailureScope::Model, secs(20 * MIN)), &off, now);
+        s.record(&c, "m", &turn(5), &off, now);
         assert_eq!(s.wait(&c, "m", now), Some(secs(20 * MIN)));
     }
 

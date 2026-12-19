@@ -144,7 +144,8 @@ pub(crate) fn event_headers(payload: &str) -> HeaderMap {
             if let Ok(value) = http::HeaderValue::from_str(&value)
                 && !value.is_empty()
             {
-                headers.insert(name, value);
+                // A frame may hold more names than a HeaderMap can; the rest are dropped.
+                let _ = headers.try_insert(name, value);
             }
             true
         });
@@ -393,7 +394,7 @@ fn error_body(event: &str, path: &str) -> Option<String> {
     Some(body)
 }
 
-fn top_level_error_body(event: &str) -> Option<String> {
+pub(crate) fn top_level_error_body(event: &str) -> Option<String> {
     let get = |p: &str| text(event, p).trim().to_owned();
     let (message, code, kind, param) = (get("message"), get("code"), get("error_type"), get("param"));
     if message.is_empty() && code.is_empty() && kind.is_empty() && param.is_empty() {
