@@ -1605,9 +1605,11 @@ async fn shut_down<S: std::future::Future<Output = io::Result<()>>>(
         && !server_done
     {
         tracing::debug!("draining HTTP connections for up to {}s", drain.timeout.as_secs());
+        // Capped before adding: a huge timeout must not overflow the Instant.
+        let now = tokio::time::Instant::now();
         let _ = drain
             .stop
-            .send((tokio::time::Instant::now() + drain.timeout).min(drain.by));
+            .send(now + drain.timeout.min(drain.by.saturating_duration_since(now)));
         // Returns once every HTTP connection is closed, at the deadline at the latest.
         let _ = server.await;
     }
@@ -1649,7 +1651,12 @@ mod tests {
     /// closed (the server future returns only then).
     #[tokio::test]
     async fn shut_down_drains_to_the_earlier_deadline_then_refreshes() {
-        for (timeout_ms, by_ms, want_ms) in [(300, 900, 300), (900, 150, 150)] {
+        let huge = Duration::from_secs(i64::MAX as u64);
+        for (timeout, by_ms, want_ms) in [
+            (Duration::from_millis(300), 900, 300),
+            (Duration::from_millis(900), 150, 150),
+            (huge, 150, 150),
+        ] {
             let now = tokio::time::Instant::now();
             let (stop, stopped) = tokio::sync::oneshot::channel();
             let order = std::sync::Mutex::new(Vec::new());
@@ -1663,7 +1670,7 @@ mod tests {
             let refreshes = async { order.lock().unwrap().push("refreshes") };
             let drain = Drain {
                 stop,
-                timeout: Duration::from_millis(timeout_ms),
+                timeout,
                 by: now + Duration::from_millis(by_ms),
             };
             shut_down(server.as_mut(), false, async {}, refreshes, Some(drain)).await;
@@ -1671,7 +1678,7 @@ mod tests {
             let took = now.elapsed().as_millis() as u64;
             assert!(
                 (want_ms..want_ms + 100).contains(&took),
-                "{timeout_ms} {by_ms}: {took} ms"
+                "{timeout:?} {by_ms}: {took} ms"
             );
         }
     }
