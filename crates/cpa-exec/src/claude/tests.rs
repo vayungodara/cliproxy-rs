@@ -155,6 +155,7 @@ async fn pipeline_reproduces_go_upstream_captures() {
     let executor = ClaudeExecutor::with_client(wreq::Client::new(), DEFAULT_BASE_URL);
     let credential = harness_credential();
     let cfg = go_config("");
+    let cch_re = regex::Regex::new(r"cch=[0-9a-f]{5};").unwrap();
     for case in captures["cases"].as_array().unwrap() {
         let name = case["name"].as_str().unwrap();
         let req = enrich(request(case));
@@ -189,12 +190,7 @@ async fn pipeline_reproduces_go_upstream_captures() {
         };
         let go_body = case["upstream_body"].as_str().unwrap();
         // The masked CCH: the v8.1 billing tags change the signed bytes.
-        let cch = |b: &str| {
-            regex::Regex::new(r"cch=[0-9a-f]{5};")
-                .unwrap()
-                .replace_all(b, "cch=<cch>;")
-                .into_owned()
-        };
+        let cch = |b: &str| cch_re.replace_all(b, "cch=<cch>;").into_owned();
         assert_eq!(
             cch(&v8_1::billing(&prepared.body, go_body)),
             cch(go_body),
@@ -936,11 +932,13 @@ pub(super) mod v8_1 {
             let re = regex::Regex::new(r#","diagnostics":\{"previous_message_id":"[^"]*"\}"#).unwrap();
             out = re.replace_all(&out, "").into_owned();
         }
-        for tag in BILLING_TAGS {
-            if !go_body.contains(&format!(" {tag}=")) {
-                let re = regex::Regex::new(&format!(r#" {tag}=[^;"]*;"#)).unwrap();
-                out = re.replace_all(&out, "").into_owned();
-            }
+        let absent: Vec<&str> = BILLING_TAGS
+            .into_iter()
+            .filter(|tag| !go_body.contains(&format!(" {tag}=")))
+            .collect();
+        if !absent.is_empty() {
+            let re = regex::Regex::new(&format!(r#" (?:{})=[^;"]*;"#, absent.join("|"))).unwrap();
+            out = re.replace_all(&out, "").into_owned();
         }
         out
     }
