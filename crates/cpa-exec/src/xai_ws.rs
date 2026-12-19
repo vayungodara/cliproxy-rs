@@ -667,6 +667,11 @@ fn handshake_headers(credential: &Credential, token: &str, session_id: &str, req
     if !session_id.is_empty() {
         set("x-grok-conv-id", session_id);
     }
+    // Go v8.1 `ensureXAIUserAgent` (5026f365); v8.0.35 left the dialer's default.
+    set(
+        "user-agent",
+        &cpa_common::headers::client_user_agent(&req.headers, &crate::xai::default_user_agent()),
+    );
     let session = cpa_common::session::cpa_session_id(req.session.as_deref());
     for (name, value) in cpa_common::headers::custom_headers(&credential.attributes, &req.headers, session.as_deref()) {
         set(&name, &value);

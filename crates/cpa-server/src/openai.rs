@@ -822,7 +822,9 @@ impl ResponsesSse {
             || if self.codex {
                 name == "codex.rate_limits"
             } else {
-                name.starts_with("codex.")
+                // Go v8.1 (86d951cd) also drops the Codex backend's moderation event,
+                // which is not a public Responses event.
+                name.starts_with("codex.") || name == "response.metadata"
             }
     }
 
@@ -1141,6 +1143,21 @@ mod tests {
             chat_chunk_to_completions(&delta).unwrap(),
             r#"{"id":"c","object":"text_completion","created":1,"model":"m","choices":[{"finish_reason":"","index":0,"text":"x"}]}"#
         );
+    }
+
+    /// Go v8.1 (86d951cd), a listed addition: the Codex backend's `response.metadata`
+    /// reaches official Codex clients only, by event name or payload type.
+    #[test]
+    fn responses_framer_drops_response_metadata_for_other_clients() {
+        let named =
+            b"event: response.metadata\ndata: {\"type\":\"response.metadata\",\"metadata\":{\"flagged\":false}}\n\n";
+        let typed = b"data: {\"type\":\"response.metadata\",\"metadata\":{}}\n\n";
+        let mut other = ResponsesSse::new(false);
+        assert!(other.chunk(Bytes::from_static(named)).is_empty());
+        assert!(other.chunk(Bytes::from_static(typed)).is_empty());
+        let mut codex = ResponsesSse::new(true);
+        assert_eq!(codex.chunk(Bytes::from_static(named)), [Bytes::from_static(named)]);
+        assert_eq!(codex.chunk(Bytes::from_static(typed)), [Bytes::from_static(typed)]);
     }
 
     #[test]

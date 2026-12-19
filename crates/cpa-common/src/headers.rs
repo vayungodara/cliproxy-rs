@@ -74,6 +74,17 @@ pub fn custom_headers(
     out
 }
 
+/// Go v8.1 `misc.EnsureHeader(req, clientHeaders, "User-Agent", fallback)` (5026f365)
+/// on a request that has no User-Agent yet: the client's first User-Agent, trimmed, or
+/// `fallback` when it sent none or only spaces.
+pub fn client_user_agent(client: &HeaderMap, fallback: &str) -> String {
+    client
+        .get(http::header::USER_AGENT)
+        .map(|v| String::from_utf8_lossy(v.as_bytes()).trim().to_owned())
+        .filter(|ua| !ua.is_empty())
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
 /// Go `replaceCPASessionID`: every case-insensitive `$CPA-SESSION-ID` becomes `session`.
 fn replace_session(value: &str, session: &str) -> String {
     let bytes = value.as_bytes();

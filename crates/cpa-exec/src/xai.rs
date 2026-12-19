@@ -291,27 +291,36 @@ fn apply_custom(h: &mut GoHeaders, credential: &Credential, req: &ExecRequest) {
     }
 }
 
-/// `applyXAIHeaders`.
+/// Go v8.1 `xaiDefaultUserAgent` (5026f365).
+pub(crate) fn default_user_agent() -> String {
+    format!("xai-grok-workspace/{CLIENT_VERSION}")
+}
+
+/// `applyXAIHeaders`. Go v8.1 (5026f365) forwards the client's User-Agent, with the Grok
+/// workspace one as the fallback, where v8.0.35 sent Go's default; a `header:User-Agent`
+/// attribute still wins.
 fn plain_headers(c: &Credential, token: &str, stream: bool, session: &str, req: &ExecRequest) -> GoHeaders {
     let mut h = default_headers(token, stream, session);
+    h.set(
+        "User-Agent",
+        cpa_common::headers::client_user_agent(&req.headers, &default_user_agent()),
+    );
     apply_custom(&mut h, c, req);
     h
 }
 
 /// `applyXAIChatHeaders`: the Grok CLI identity when an OAuth credential talks to the
-/// chat proxy.
+/// chat proxy. Any other chat base URL gets `applyXAIHeaders`, as in Go v8.1 (5026f365).
 fn chat_headers(c: &Credential, token: &str, stream: bool, session: &str, req: &ExecRequest) -> GoHeaders {
-    if using_api(c) {
+    if using_api(c) || !is_cli_chat_proxy(&chat_base_url(c)) {
         return plain_headers(c, token, stream, session, req);
     }
     let mut h = default_headers(token, stream, session);
-    if is_cli_chat_proxy(&chat_base_url(c)) {
-        h.set("X-XAI-Token-Auth", "xai-grok-cli");
-        h.set("x-grok-client-version", CLIENT_VERSION);
-        h.set("User-Agent", format!("xai-grok-workspace/{CLIENT_VERSION}"));
-        h.set("x-grok-client-identifier", "grok-shell");
-        h.set("x-authenticateresponse", "authenticate-response");
-    }
+    h.set("X-XAI-Token-Auth", "xai-grok-cli");
+    h.set("x-grok-client-version", CLIENT_VERSION);
+    h.set("User-Agent", default_user_agent());
+    h.set("x-grok-client-identifier", "grok-shell");
+    h.set("x-authenticateresponse", "authenticate-response");
     apply_custom(&mut h, c, req);
     h
 }

@@ -241,13 +241,19 @@ fn apply_thinking(
     })
 }
 
-fn base_headers(api_key: &str, content_type: &str) -> GoHeaders {
+/// Go v8.1 (5026f365) forwards the client's User-Agent, with [`USER_AGENT`] as the
+/// fallback; v8.0.35 always sent [`USER_AGENT`]. A `header:User-Agent` attribute still
+/// wins (`apply_custom` runs after).
+fn base_headers(api_key: &str, content_type: &str, req: &ExecRequest) -> GoHeaders {
     let mut headers = GoHeaders::new();
     headers.set("Content-Type", content_type);
     if !api_key.is_empty() {
         headers.set("Authorization", format!("Bearer {api_key}"));
     }
-    headers.set("User-Agent", USER_AGENT);
+    headers.set(
+        "User-Agent",
+        cpa_common::headers::client_user_agent(&req.headers, USER_AGENT),
+    );
     headers
 }
 
@@ -333,7 +339,7 @@ impl OpenAICompatExecutor {
         if req.usage.enabled() {
             req.usage.request(Format::OpenAI, &body);
         }
-        let mut headers = base_headers(&api_key, &content_type);
+        let mut headers = base_headers(&api_key, &content_type, &req);
         if req.stream {
             headers.set("Accept", "text/event-stream");
             headers.set("Cache-Control", "no-cache");
@@ -482,7 +488,7 @@ async fn chat_request(
     }
     // The payload rules are the last change to the body (868e137).
     body = apply_payload_rules(cfg, &req, &base_model, target, &original, body);
-    let mut headers = base_headers(api_key, "application/json");
+    let mut headers = base_headers(api_key, "application/json", &req);
     apply_custom(&mut headers, credential, &req);
     if req.stream {
         headers.set("Accept", "text/event-stream");

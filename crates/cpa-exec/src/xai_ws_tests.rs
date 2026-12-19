@@ -1371,3 +1371,32 @@ payload:
     assert_eq!(gj::get(&first, "input.#").int(), 1, "{text}");
     assert_eq!(gj::get(&first, "type").str(), "response.create", "{text}");
 }
+
+/// Go v8.1 `applyXAIWebsocketHeaders` (5026f365), a listed addition: the handshake
+/// forwards the client's User-Agent, falls back to the Grok workspace one, and a
+/// `header:User-Agent` attribute wins.
+#[test]
+fn v8_1_handshake_user_agent_follows_the_client() {
+    let ua = |attrs: Value, client: Option<&str>| {
+        let c = credential("xai-1", &attrs, "");
+        let mut req = request(&serde_json::json!({"payload": "{}"}), "sess-1", sinks().2);
+        if let Some(client) = client {
+            req.headers.insert(http::header::USER_AGENT, client.parse().unwrap());
+        }
+        let headers = handshake_headers(&c, "token", "sess-1", &req);
+        headers
+            .get(http::header::USER_AGENT)
+            .map(|v| v.to_str().unwrap().to_owned())
+    };
+    let none = serde_json::json!({});
+    assert_eq!(ua(none.clone(), None).as_deref(), Some("xai-grok-workspace/1.0.44"));
+    assert_eq!(
+        ua(none, Some("ws-downstream-client/1.0")).as_deref(),
+        Some("ws-downstream-client/1.0")
+    );
+    let custom = serde_json::json!({"header:User-Agent": "ws-custom-ua/2.0"});
+    assert_eq!(
+        ua(custom, Some("ws-downstream-client/1.0")).as_deref(),
+        Some("ws-custom-ua/2.0")
+    );
+}
