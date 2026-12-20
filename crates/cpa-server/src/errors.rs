@@ -78,6 +78,8 @@ fn claude_type(status: u16) -> &'static str {
         402 => "billing_error",
         403 => "permission_error",
         404 => "not_found_error",
+        // v8.0.35 (4f2e5270) adds 409.
+        409 => "conflict_error",
         413 => "request_too_large",
         429 => "rate_limit_error",
         // v8.0.27 (42d484f) adds 408.
