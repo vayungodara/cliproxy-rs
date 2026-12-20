@@ -752,6 +752,9 @@ fn ws_error_body(payload: &str) -> Option<(u16, String)> {
         out = set_str(&out, "error.type", "server_error");
         out = set_str(&out, "error.message", response::go_status_text(status));
     }
+    if let Some(stripped) = response::strip_error_headers(&out) {
+        out = stripped;
+    }
     Some((status, out))
 }
 

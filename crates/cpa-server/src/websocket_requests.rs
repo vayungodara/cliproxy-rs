@@ -836,9 +836,13 @@ fn error_body(status: u16, text: &str) -> String {
 
 /// `buildResponsesWebsocketErrorPayload`: `{"type":"error","status":S,"error":{...}}`,
 /// with the first value of each `addon` header under `headers` (Go sets them in map
-/// order, so only a single header has a fixed position).
+/// order, so only a single header has a fixed position). Callers pass `addon` only under
+/// `requests.passthrough-headers`; credentials never go, and header objects inside the
+/// error text are dropped (docs/DIFFERENCES-FROM-GO.md).
 pub(crate) fn error_payload(status: u16, message: &str, addon: Option<&axum::http::HeaderMap>) -> String {
     let status = if status == 0 { 500 } else { status };
+    let stripped = cpa_exec::filter_error_headers(message, None);
+    let message = stripped.as_deref().unwrap_or(message);
     let text = if message.trim().is_empty() {
         status_text(status).to_owned()
     } else {
@@ -847,16 +851,16 @@ pub(crate) fn error_payload(status: u16, message: &str, addon: Option<&axum::htt
     let body = error_body(status, &text);
     let mut payload = set_str("{}", "type", "error");
     payload = set_raw(&payload, "status", &status.to_string());
-    if let Some(addon) = addon.filter(|h| !h.is_empty()) {
-        let mut headers = String::from("{}");
-        for name in addon.keys() {
-            let Some(value) = addon.get(name) else { continue };
-            // Go's escaping, verbatim (its `\\.` splits a dotted name).
-            let key = cpa_exec::proxy::canonical_header(name.as_str())
-                .replace(r"\\", r"\\\\")
-                .replace('.', r"\\.");
-            headers = set_str(&headers, &key, &String::from_utf8_lossy(value.as_bytes()));
-        }
+    let headers = addon.into_iter().flat_map(|addon| {
+        addon.keys().filter_map(|name| {
+            let value = addon.get(name)?;
+            Some((
+                cpa_exec::proxy::canonical_header(name.as_str()),
+                gj::stringify(String::from_utf8_lossy(value.as_bytes()).as_bytes()),
+            ))
+        })
+    });
+    if let Some(headers) = headers_object(headers) {
         payload = set_raw(&payload, "headers", &headers);
     }
     if gjson::valid(&body) {
@@ -872,6 +876,46 @@ pub(crate) fn error_payload(status: u16, message: &str, addon: Option<&axum::htt
         payload = set_str(&payload, "error.message", &text);
     }
     payload
+}
+
+/// A `headers` object of literal names (Go splits a dotted name into nested objects;
+/// literal names keep the object flat) and raw JSON values, without credentials, built
+/// once. `None` when nothing is left.
+fn headers_object(entries: impl Iterator<Item = (String, Vec<u8>)>) -> Option<String> {
+    let mut out = vec![b'{'];
+    for (name, value) in entries {
+        if crate::respond::credential_header(&name) {
+            continue;
+        }
+        if out.len() > 1 {
+            out.push(b',');
+        }
+        out.extend(gj::stringify(name.as_bytes()));
+        out.push(b':');
+        out.extend(value);
+    }
+    out.push(b'}');
+    (out.len() > 2).then(|| String::from_utf8_lossy(&out).into_owned())
+}
+
+/// An upstream `error` frame as the client gets it: header objects inside its error go,
+/// and its top-level `headers` stay only under passthrough, without credentials. A frame
+/// without header objects is returned as it is.
+pub(crate) fn client_error_frame(payload: &str, passthrough: bool) -> String {
+    let top = gjson::get(payload, "headers");
+    let kept = (passthrough && top.kind() == Kind::Object)
+        .then(|| {
+            let mut entries = Vec::new();
+            top.each(|key, value| {
+                if matches!(value.kind(), Kind::String | Kind::Number | Kind::True | Kind::False) {
+                    entries.push((key.str().to_string(), value.json().as_bytes().to_vec()));
+                }
+                true
+            });
+            headers_object(entries.into_iter())
+        })
+        .flatten();
+    cpa_exec::filter_error_headers(payload, kept.as_deref()).unwrap_or_else(|| payload.to_owned())
 }
 
 /// `truncateWebsocketCloseReason`: at most `max` bytes, cut on a character boundary.

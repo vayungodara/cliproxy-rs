@@ -208,3 +208,51 @@ fn close_reason_truncation_matches_go() {
         assert_eq!(truncate_reason(s(v, "raw"), max), s(v, "out"));
     }
 }
+
+/// A raw upstream error frame forwarded to the client loses the header objects inside
+/// its error and body, and keeps its top-level headers only under passthrough, without
+/// credentials. A frame without header objects goes out byte for byte.
+#[test]
+fn forwarded_error_frames_keep_credentials_upstream() {
+    let frame = r#"{"type":"error","status":400,"error":{"message":"bad","headers":{"x-api-key":"sk-nested"}},"body":{"error":{"headers":{"cookie":"c"}}},"headers":{"X-Request-Id":"r1","Authorization":"Bearer sk-top","x-api-key":"sk-top","Cookie":"c"}}"#;
+    let off = client_error_frame(frame, false);
+    assert_eq!(
+        off,
+        r#"{"type":"error","status":400,"error":{"message":"bad"},"body":{"error":{}}}"#
+    );
+    let on = client_error_frame(frame, true);
+    assert_eq!(
+        on,
+        r#"{"type":"error","status":400,"error":{"message":"bad"},"body":{"error":{}},"headers":{"X-Request-Id":"r1"}}"#
+    );
+    let plain = r#"{"type":"error", "status":400,"error":{"message":"bad"}}"#;
+    assert_eq!(client_error_frame(plain, false), plain);
+}
+
+/// The error event's `headers` drop credentials and keep dotted names literal, and the
+/// error text loses its header objects.
+#[test]
+fn error_payload_headers_hold_no_credentials() {
+    let mut addon = axum::http::HeaderMap::new();
+    addon.insert("authorization", "Bearer sk".parse().unwrap());
+    addon.insert("set-cookie", "s=1".parse().unwrap());
+    addon.insert("x-goog-api-key", "k".parse().unwrap());
+    let deep = format!("x{}", ".a".repeat(4000));
+    addon.insert(
+        axum::http::HeaderName::from_bytes(deep.as_bytes()).unwrap(),
+        "v".parse().unwrap(),
+    );
+    let text = r#"{"error":{"message":"bad","headers":{"cookie":"c"}}}"#;
+    let payload = error_payload(400, text, Some(&addon));
+    let headers = gjson::get(&payload, "headers");
+    let names: Vec<String> = {
+        let mut names = Vec::new();
+        headers.each(|k, _| {
+            names.push(k.str().to_string());
+            true
+        });
+        names
+    };
+    assert_eq!(names, [cpa_exec::proxy::canonical_header(&deep)]);
+    assert!(!payload.contains("cookie") && !payload.contains("sk"), "{payload}");
+}

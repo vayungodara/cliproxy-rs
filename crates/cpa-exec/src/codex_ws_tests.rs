@@ -1442,3 +1442,28 @@ fn ws_url_follows_go() {
         }
     }
 }
+
+/// Header objects inside an HTTP error body never reach the client body: every duplicate
+/// of a `headers` key goes, also from a body without a message to classify.
+#[test]
+fn http_error_bodies_drop_every_header_object() {
+    let duplicated = r#"{"error":{"headers":{"x-a":"1"},"message":"m","headers":{"set-cookie":"s=1"}}}"#;
+    let stripped = response::strip_error_headers(duplicated).unwrap();
+    assert!(!stripped.contains("headers"), "{stripped}");
+    assert!(stripped.contains(r#""message":"m""#), "{stripped}");
+    for body in [
+        duplicated,
+        r#"{"error":{"message":"m"},"error":{"heade\u0072s":{"set-cookie":"s=1"}}}"#,
+        r#"{"error":{"code":"server_is_overloaded","headers":{"set-cookie":"s=1"}}}"#,
+        r#"{"body":{"headers":{"authorization":"Bearer sk-x"}},"error":{"type":"server_error"}}"#,
+    ] {
+        for status in [429, 500, 503] {
+            let error = response::status_error(status, body.as_bytes(), HeaderMap::new(), false);
+            let sent = String::from_utf8_lossy(&error.body);
+            assert!(
+                !sent.contains("s=1") && !sent.contains("sk-x") && !sent.contains("x-a"),
+                "{status} {body}: {sent}"
+            );
+        }
+    }
+}
