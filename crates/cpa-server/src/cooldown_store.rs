@@ -22,7 +22,7 @@ pub struct Record {
     pub status: String,
     #[serde(default, with = "go_time")]
     pub next_retry_after: Option<SystemTime>,
-    /// Local turn deadline, after applying policy. A local default isn't an upstream
+    /// Local non-auth retry, after applying policy. A local default isn't an upstream
     /// hint, and `next_retry_after` may instead be a longer quota deadline.
     #[serde(default, with = "go_time", skip_serializing_if = "Option::is_none")]
     pub turn_until: Option<SystemTime>,
@@ -32,9 +32,18 @@ pub struct Record {
     /// Go's marker for a credential quota over an independent model wait.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub credential_quota_propagated: bool,
-    /// Go v8.1 records the independent wait that survives a token refresh.
+    /// Go v8.1 saves retries both with and without the auth wait. A credential
+    /// quota can wrap a newer independent model state with its own pair.
+    #[serde(default, with = "go_time", skip_serializing_if = "Option::is_none")]
+    pub non_quota_cooldown_until: Option<SystemTime>,
     #[serde(default, with = "go_time", skip_serializing_if = "Option::is_none")]
     pub non_auth_non_quota_cooldown_until: Option<SystemTime>,
+    #[serde(default, with = "go_time", skip_serializing_if = "Option::is_none")]
+    pub independent_non_quota_cooldown_until: Option<SystemTime>,
+    #[serde(default, with = "go_time", skip_serializing_if = "Option::is_none")]
+    pub independent_non_auth_non_quota_cooldown_until: Option<SystemTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_quota_failure: Option<NonQuotaFailure>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reason: String,
     #[serde(default)]
@@ -46,6 +55,14 @@ pub struct Record {
     /// The credential file (Go `AuthFile`, `json:"-"`): decides the `.cds` path.
     #[serde(skip)]
     pub auth_file: Option<PathBuf>,
+}
+
+/// Go keeps this observation when a quota replaces the latest error.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NonQuotaFailure {
+    #[serde(default, with = "go_time")]
+    pub at: Option<SystemTime>,
+    pub error: Option<LastError>,
 }
 
 /// Go `QuotaState` cooldown fields (`cooldownFieldsOf`).
