@@ -453,6 +453,18 @@ pub(crate) fn top_level_error_body(event: &str) -> Option<String> {
     Some(body)
 }
 
+/// Go's codexTerminalTopLevelErrorBody copies resets too. Keep them on the
+/// classification copy, off the v8.0.35 wire body.
+pub(crate) fn with_top_level_resets(event: &str, mut body: String) -> String {
+    for field in ["resets_at", "resets_in_seconds"] {
+        let value = gjson::get(event, field);
+        if value.kind() != Kind::Null {
+            body = set_raw(&body, &format!("error.{field}"), value.json());
+        }
+    }
+    body
+}
+
 /// `codexTerminalFailureBody`: the error object of an `error` or `response.failed` event,
 /// with the event's HTTP status (v8.1.31 20df0c25, 80e8350c).
 pub(crate) fn terminal_failure_body(event: &str) -> Option<String> {
@@ -527,6 +539,17 @@ pub(crate) fn terminal_failure(event: &str, model_level_cooling: bool) -> Option
         || classification(400, &body).is_some_and(|(code, _)| code == "thinking_signature_invalid");
     let status = if stream_handled { 400 } else { terminal_status(&body) };
     let mut error = status_error(status, body.as_bytes(), HeaderMap::new(), model_level_cooling);
+    // Only the top-level fallback inherits the event's resets. A signature
+    // rewrite has already removed the usage error in that case.
+    if error.status == 429
+        && is_usage_limit(&String::from_utf8_lossy(&error.body))
+        && gjson::get(event, "type").str() == "error"
+        && ["error", "body.error", "response.error"]
+            .iter()
+            .all(|path| gjson::get(event, path).kind() == Kind::Null)
+    {
+        error.retry_after = usage_retry_after(429, &with_top_level_resets(event, body.clone()), SystemTime::now());
+    }
     // v8.0.76 7dd360d9: the event's own headers supply the hint. They stay off the error,
     // as Go's plain statusErr carries none.
     if error.retry_after.is_none() {

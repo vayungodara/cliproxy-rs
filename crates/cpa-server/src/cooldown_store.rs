@@ -29,6 +29,9 @@ pub struct Record {
     /// A Codex 401 can outlive a later turn without becoming part of its wait.
     #[serde(default, with = "go_time", skip_serializing_if = "Option::is_none")]
     pub auth_until: Option<SystemTime>,
+    /// Go's marker for a credential quota over an independent model wait.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub credential_quota_propagated: bool,
     /// Go v8.1 records the independent wait that survives a token refresh.
     #[serde(default, with = "go_time", skip_serializing_if = "Option::is_none")]
     pub non_auth_non_quota_cooldown_until: Option<SystemTime>,

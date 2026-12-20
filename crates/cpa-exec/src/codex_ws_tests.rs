@@ -1641,6 +1641,34 @@ fn usage_resets_beat_the_header_without_changing_the_client_body() {
     assert_eq!([ws.retry_after, http.retry_after], [Some(Duration::from_secs(3600)); 2]);
 }
 
+#[test]
+fn stream_resets_follow_the_selected_error_after_rewrites() {
+    let reset = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    for (fields, expected) in [
+        (format!(r#", "resets_at":{reset}, "resets_in_seconds":10"#), 3598..=3600),
+        (String::new(), 1..=1),
+        (
+            r#", "message":"Invalid signature in thinking block", "resets_in_seconds":3600"#.into(),
+            1..=1,
+        ),
+        (
+            r#", "error":{"type":"usage_limit_reached"}, "resets_in_seconds":3600"#.into(),
+            1..=1,
+        ),
+    ] {
+        let event =
+            format!(r#"{{"type":"error","error_type":"usage_limit_reached","headers":{{"retry-after":"1"}}{fields}}}"#);
+        let (error, body) = response::terminal_failure(&event, false).unwrap();
+        assert_eq!(error.scope, FailureScope::Credential);
+        assert!(expected.contains(&error.retry_after.unwrap().as_secs()), "{event}");
+        assert!(!body.contains("resets_") && !String::from_utf8_lossy(&error.body).contains("resets_"));
+    }
+}
+
 /// v8.1.31 5a373ede: an explicit nested status wins over the inferred one, so a 429 rule
 /// still sees the 429 of an overloaded body.
 #[test]

@@ -109,8 +109,11 @@ impl Fixture {
             yaml.push_str(&format!(
                 "  - api-key: {key}\n    priority: {priority}\n    base-url: {upstream_url}\n    models:\n      - name: gpt-fixture\n"
             ));
-            if key == "sk-a" && !rules.is_empty() {
-                yaml.push_str(&format!("    request-scoped-errors:\n{rules}"));
+            if key == "sk-a" {
+                yaml.push_str("      - name: gpt-solo\n");
+                if !rules.is_empty() {
+                    yaml.push_str(&format!("    request-scoped-errors:\n{rules}"));
+                }
             }
         }
         let cfg = Config::parse(&yaml).unwrap();
@@ -132,11 +135,15 @@ impl Fixture {
     }
 
     async fn request(&self, stream: bool) -> (u16, Option<u64>, String) {
+        self.request_model("gpt-fixture", stream).await
+    }
+
+    async fn request_model(&self, model: &str, stream: bool) -> (u16, Option<u64>, String) {
         let response = wreq::Client::new()
             .post(format!("{}/v1/responses", self.url))
             .header("authorization", "Bearer client-key")
             .header("content-type", "application/json")
-            .body(format!(r#"{{"model":"gpt-fixture","input":"hi","stream":{stream}}}"#))
+            .body(format!(r#"{{"model":"{model}","input":"hi","stream":{stream}}}"#))
             .send()
             .await
             .unwrap();
@@ -164,6 +171,52 @@ impl Fixture {
 }
 
 const NO_RETRY: &str = "request-retry: 0\n";
+
+#[tokio::test]
+async fn turn_visibility_tracks_the_last_serving_key() {
+    let script = [("sk-a", vec![Reply::limited(429, Some("2"), TURN_LIMIT)])];
+    let f = Fixture::new("visibility", &script, NO_RETRY, "").await;
+    let listed = || async {
+        let reply = wreq::Client::new()
+            .get(format!("{}/v1/models", f.url))
+            .header("authorization", "Bearer client-key")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), 200);
+        let body = reply.text().await.unwrap();
+        ["gpt-solo", "gpt-fixture"].map(|model| body.contains(model))
+    };
+    assert_eq!(listed().await, [true, true]);
+    assert_eq!(f.request_model("gpt-solo", false).await.0, 429);
+    assert_eq!(f.request(false).await.0, 200);
+    assert_eq!(f.seen(), ["sk-a", "sk-a", "sk-b"]);
+    assert_eq!(listed().await, [false, true]);
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    assert_eq!(listed().await, [true, true]);
+}
+
+#[tokio::test]
+async fn sse_top_level_reset_beats_retry_after() {
+    let event =
+        r#"{"type":"error","error_type":"usage_limit_reached","resets_in_seconds":3600,"headers":{"retry-after":"1"}}"#;
+    let script = [("sk-a", vec![Reply::in_stream(event)])];
+    for stream in [false, true] {
+        let extra = format!("{NO_RETRY}codex:\n  stream-bootstrap-buffering: true\n");
+        let f = Fixture::new(&format!("reset-{stream}"), &script, &extra, "").await;
+        let (status, hint, body) = f.request_model("gpt-solo", stream).await;
+        assert_eq!((status, hint), (429, Some(3600)), "{stream}: {body}");
+        // The Responses stream sanitizer sorts keys. Neither path adds resets.
+        let expected = if stream {
+            r#"{"error":{"message":"usage_limit_reached","type":"usage_limit_reached"}}"#
+        } else {
+            r#"{"error":{"type":"usage_limit_reached","message":"usage_limit_reached"}}"#
+        };
+        assert_eq!(body, expected);
+        let (_, quota, wait) = f.cooling()[0];
+        assert!(quota && wait.as_secs() >= 3598 && wait <= Duration::from_secs(3600));
+    }
+}
 
 /// A `turn_rate_limit_exceeded` 429 cools only its model until the upstream's
 /// Retry-After, without quota state, and the request fails over.

@@ -595,6 +595,7 @@ struct Rotation {
 
 const TRANSIENT_CODE: &str = "transient_rate_limit";
 const AUTH_WAIT: Duration = Duration::from_secs(1800);
+const MISSING_MODEL_WAIT: Duration = Duration::from_secs(12 * 3600);
 
 pub(crate) struct Cooldown {
     pub deadline: Instant,
@@ -603,7 +604,7 @@ pub(crate) struct Cooldown {
     /// the latest error even if it has the longer wait.
     turn_until: Option<Instant>,
     /// A Codex 401 is clearable without moving the quota or turn deadline.
-    pub auth_until: Option<Instant>,
+    auth_until: Option<Instant>,
     last_turn: bool,
     pub level: u32,
     pub status: u16,
@@ -1632,7 +1633,7 @@ impl Scheduler {
         let mut quota = false;
         let mut cloudflare = false;
         let duration = if crate::classify::is_model_support(status, &text) {
-            (!disabled).then(|| codex_hint(hint).unwrap_or(Duration::from_secs(43200)))
+            (!disabled).then(|| codex_hint(hint).unwrap_or(MISSING_MODEL_WAIT))
         } else if crate::classify::is_cloudflare(status, &text) {
             quota = true;
             cloudflare = true;
@@ -1646,7 +1647,7 @@ impl Scheduler {
         } else {
             match status {
                 401..=403 => (!disabled).then_some(AUTH_WAIT),
-                404 => (!disabled).then(|| codex_hint(hint).unwrap_or(Duration::from_secs(43200))),
+                404 => (!disabled).then(|| codex_hint(hint).unwrap_or(MISSING_MODEL_WAIT)),
                 429 => {
                     quota = true;
                     if credential_quota && prev.is_none_or(|s| !s.quota) {
@@ -1686,7 +1687,7 @@ impl Scheduler {
                                         state.trust.window = state.trust.window.max(window_trust.window);
                                     }
                                 }
-                                self.extend_siblings(c, deadline, None, picked, now);
+                                self.renew_credential_quota(c, model, deadline, picked, now);
                             }
                             return;
                         }
@@ -1713,7 +1714,7 @@ impl Scheduler {
                             slot.error = text;
                         }
                         if credential_quota {
-                            self.extend_siblings(c, deadline, None, picked, now);
+                            self.renew_credential_quota(c, model, deadline, picked, now);
                         }
                         return;
                     } else {
@@ -1818,14 +1819,15 @@ impl Scheduler {
                 // `extend_siblings` above already took a live own key to the credential's
                 // deadline, unless it is longer, the model's own bounded window, or the
                 // credential's window is bounded: then the own deadline stands.
-                let own_deadline = self
-                    .cooldowns
-                    .get(&own)
-                    .filter(|s| s.deadline > now)
-                    .map_or(deadline, |s| s.deadline);
-                let own_trust = self.cooldowns.get(&own).map(|s| s.trust).unwrap_or_default();
+                let previous = self.cooldowns.get(&own);
+                let own_deadline = previous.filter(|s| s.deadline > now).map_or(deadline, |s| s.deadline);
+                let own_trust = previous.map(|s| s.trust).unwrap_or_default();
                 let own_window = own_trust.window;
                 let mut own_state = state(own_deadline, own_reason);
+                if let Some(previous) = previous {
+                    own_state.merge_retry(previous, false);
+                    own_state.credential = own_state.auth_until.is_some();
+                }
                 if own_deadline != deadline {
                     // The model's own window (longer, or bounded) wins: its provenance
                     // goes with it.
@@ -1838,6 +1840,27 @@ impl Scheduler {
                 }
                 own_state.trust.window = own_state.trust.window.max(own_window);
                 self.cooldowns.insert(own, own_state);
+            }
+        }
+    }
+
+    /// Reusing a credential window still records the reporting model's new
+    /// error. Only its siblings keep their previous classification.
+    fn renew_credential_quota(&mut self, c: &Credential, model: &str, deadline: Instant, picked: u32, now: Instant) {
+        self.extend_siblings(c, deadline, None, picked, now);
+        if c.provider != "codex" || model.is_empty() {
+            return;
+        }
+        let [account, own] = self
+            .cooldowns
+            .get_disjoint_mut([&(c.id.clone(), String::new()), &(c.id.clone(), model.to_owned())]);
+        if let (Some(account), Some(own)) = (account, own)
+            && !own.protected_probe(picked, now)
+        {
+            own.merge_retry(account, true);
+            own.credential = own.auth_until.is_some();
+            if let Some(kind) = &mut own.quota_kind {
+                kind.reason = "quota";
             }
         }
     }
@@ -1867,21 +1890,12 @@ impl Scheduler {
             if *id != c.id || model.is_empty() || state.protected_probe(picked, now) {
                 continue;
             }
-            // The credential quota supersedes the sibling's transient classification.
-            if state.last_turn || state.auth_until.is_some() {
-                state.status = status;
-                state.since = SystemTime::now();
-            }
-            state.last_turn = false;
-            if let Some(turn) = state.turn_until.take().max(state.auth_until.take())
-                && turn > state.deadline
-            {
-                state.deadline = turn;
-            }
+            // Go extends the sibling's quota, not its last error. A longer turn or
+            // 401 still blocks picks but must not extend quota recovery.
             let copy = state.trust.bounded && (state.deadline == deadline || Some(state.deadline) == renews);
-            if state.deadline > now || copy {
+            if state.retry_at() > now || copy {
                 let window = state.trust.window.max(trust.window);
-                if copy || !(state.trust.bounded || trust.bounded) {
+                if copy || (!state.trust.bounded && (!trust.bounded || state.deadline <= now)) {
                     if deadline >= state.deadline {
                         state.trust = Trust { probe: None, ..trust };
                     }
@@ -1950,6 +1964,7 @@ impl Scheduler {
                     next_retry_after: Some(wall + (state.retry_at() - now)),
                     turn_until: state.turn_until.map(to_wall),
                     auth_until: state.auth_until.map(to_wall),
+                    credential_quota_propagated: state.credential && state.auth_until.is_some(),
                     non_auth_non_quota_cooldown_until: state.turn_until.map(to_wall),
                     quota: if state.quota {
                         Quota {
@@ -2038,7 +2053,20 @@ impl Scheduler {
                     .non_auth_non_quota_cooldown_until
                     .or(last_turn.then_some(retry))?;
                 let wait = since(at.min(retry));
-                Some(now + if cap.is_zero() { wait } else { wait.min(cap) })
+                // Go doesn't mark hint provenance. Its Codex executor ignores
+                // Retry-After on 404, so recognize only the exact policy interval.
+                let missing_model = error.http_status == 404
+                    && at <= retry
+                    && record
+                        .updated_at
+                        .is_some_and(|t| at.duration_since(t).ok() == Some(MISSING_MODEL_WAIT));
+                Some(
+                    now + if cap.is_zero() || missing_model {
+                        wait
+                    } else {
+                        wait.min(cap)
+                    },
+                )
             })
             .filter(|_| codex_model);
         let layered =
@@ -2116,7 +2144,9 @@ impl Scheduler {
         let mut quota = (
             record.quota.exceeded,
             status,
-            !model.is_empty() && record.quota.reason == "credential_quota",
+            !model.is_empty()
+                && (record.quota.reason == "credential_quota"
+                    || (auth_until.is_some() && record.credential_quota_propagated)),
         );
         let reason = match record.quota.reason.as_str() {
             "credential_quota" => "credential_quota",
@@ -2289,15 +2319,29 @@ impl Scheduler {
                 || error.contains("status 401")
                 || error.contains("401 unauthorized")
                 || (!model.is_empty() && error.contains("unauthorized"));
-            if cid != id || !unauthorized {
+            // A credential quota can mask the reporting model's 401. Go
+            // clears that underlying failure but keeps the live quota error.
+            let wrapped_auth = c.credential && c.auth_until.is_some() && c.quota && !c.last_turn;
+            if cid != id || !(unauthorized || wrapped_auth) {
                 return true;
             }
             changed = true;
             if c.auth_until.take().is_some() {
-                c.status = 0;
-                c.error = c.quota_kind.map_or("", |k| k.reason).into();
-                c.since = SystemTime::now();
-                return c.retry_at() > now || c.quota_block(now).is_some();
+                let live_quota = c.quota_block(now).is_some();
+                if wrapped_auth && !live_quota {
+                    c.credential = false;
+                    c.quota = false;
+                    c.quota_kind = None;
+                    c.level = 0;
+                }
+                if unauthorized || !live_quota {
+                    c.status = 0;
+                    c.error = c.quota_kind.map_or("", |k| k.reason).into();
+                    c.since = SystemTime::now();
+                } else {
+                    c.credential = false;
+                }
+                return c.retry_at() > now || live_quota;
             }
             let Some(mut block) = c.quota_block(now) else {
                 return false;
@@ -3026,27 +3070,33 @@ mod tests {
         );
     }
 
-    /// A credential-wide quota is each model's latest failure: a sibling's turn limit no
-    /// longer skips the retry floor or saves the transient code. Only a Codex record
-    /// restores as a turn.
+    /// Go propagates the credential quota without changing the sibling's last error.
     #[test]
-    fn credential_quotas_supersede_turn_limits() {
+    fn credential_quotas_expire_independently_of_sibling_turns() {
         let c = codex("a");
         let p = Policy::default();
         let now = Instant::now();
         let wall = SystemTime::now();
         let mut s = Scheduler::default();
-        s.record(&c, "sibling", &turn(Some(30 * MIN)), &p, now);
-        s.record(&c, "m", &hinted(FailureScope::Credential, secs(10 * MIN)), &p, now);
+        s.record(&c, "sibling", &turn(Some(60)), &p, now);
+        s.record(&c, "m", &hinted(FailureScope::Credential, secs(10)), &p, now);
         assert!(!s.transient_wait(&c, "sibling", now));
         let saved = s.records(&c, now, wall);
         let sibling = saved.iter().find(|r| r.model == "sibling").unwrap();
-        assert_ne!(sibling.last_error.as_ref().unwrap().code, TRANSIENT_CODE);
+        assert_eq!(sibling.quota.next_recover_at, Some(wall + secs(10)));
+        assert_eq!(sibling.last_error.as_ref().unwrap().code, TRANSIENT_CODE);
         assert_eq!(sibling.quota.reason, "credential_quota");
         let mut restored = Scheduler::default();
         assert!(restored.restore(&c, sibling, true, p.max_trusted_cooldown, now, wall));
         assert!(entry(&restored, &c, "sibling").quota);
-        assert!(!restored.transient_wait(&c, "sibling", now + secs(31 * MIN)));
+        for s in [&mut s, &mut restored] {
+            s.record(&c, "sibling", &turn(Some(0)), &p, now + secs(5));
+            let at = now + secs(15);
+            assert_eq!(s.wait(&c, "sibling", at), Some(secs(45)));
+            assert!(s.transient_wait(&c, "sibling", at));
+            s.record(&c, "sibling", &turn(Some(0)), &p, at);
+            assert_eq!(s.wait(&c, "sibling", at), None);
+        }
 
         let mut record = sibling.clone();
         record.last_error.as_mut().unwrap().code = TRANSIENT_CODE.into();
@@ -3058,6 +3108,119 @@ mod tests {
             !restored.transient_wait(&other, "sibling", now),
             "not a Codex credential"
         );
+    }
+
+    #[test]
+    fn credential_quota_keeps_the_reporting_models_longer_retry() {
+        let c = codex("a");
+        let p = Policy::default();
+        let now = Instant::now();
+        let wall = SystemTime::now();
+        let mut s = Scheduler::default();
+        s.record(&c, "m", &turn(Some(60)), &p, now);
+        s.record(&c, "m", &hinted(FailureScope::Credential, secs(10)), &p, now);
+        let saved = s.records(&c, now, wall);
+        let own = saved.iter().find(|r| r.model == "m").unwrap();
+        assert_eq!(own.next_retry_after, Some(wall + secs(60)));
+        assert_eq!(own.quota.next_recover_at, Some(wall + secs(10)));
+        assert_eq!(own.quota.reason, "quota");
+        assert_ne!(own.last_error.as_ref().unwrap().code, TRANSIENT_CODE);
+        s.record(&c, "m", &turn(Some(0)), &p, now + secs(15));
+        assert_eq!(s.wait(&c, "m", now + secs(15)), None);
+    }
+
+    #[test]
+    fn reused_credential_quota_replaces_only_the_reporters_turn_error() {
+        let c = codex("a");
+        let p = Policy::default();
+        let now = Instant::now();
+        let wall = SystemTime::now();
+        for wait in [10, 2 * H] {
+            let mut s = Scheduler::default();
+            s.record(&c, "a", &turn(Some(60)), &p, now);
+            s.record(&c, "b", &hinted(FailureScope::Credential, secs(wait)), &p, now);
+            let repeat = if wait == 10 {
+                unhinted(FailureScope::Credential)
+            } else {
+                hinted(FailureScope::Credential, secs(wait))
+            };
+            s.record(&c, "a", &repeat, &p, now + secs(1));
+            let saved = s.records(&c, now, wall);
+            let own = saved.iter().find(|r| r.model == "a").unwrap();
+            assert_eq!(own.quota.reason, "quota");
+            assert_eq!(own.next_retry_after, Some(wall + secs(wait.clamp(60, H))));
+            assert_ne!(own.last_error.as_ref().unwrap().code, TRANSIENT_CODE);
+            assert!(!s.transient_wait(&c, "a", now + secs(wait + 2)));
+        }
+    }
+
+    #[test]
+    fn credential_quota_does_not_absorb_a_401() {
+        let c = codex("a");
+        let p = Policy::default();
+        let now = Instant::now();
+        let wall = SystemTime::now();
+        let auth = Outcome::Failure(ExecError::local(401, FailureScope::Model, "unauthorized"));
+        for (reporter, turn_wait) in [("a", 0), ("a", 60), ("b", 0), ("b", 60)] {
+            for elapsed in [5, 15] {
+                let mut s = Scheduler::default();
+                s.record(&c, "a", &turn(Some(turn_wait)), &p, now);
+                s.record(&c, "a", &auth, &p, now);
+                s.record(&c, reporter, &hinted(FailureScope::Credential, secs(10)), &p, now);
+                let mut restored = Scheduler::default();
+                for record in s.records(&c, now, wall) {
+                    assert!(restored.restore(&c, &record, true, p.max_trusted_cooldown, now, wall));
+                }
+                let at = now + secs(elapsed);
+                for s in [&mut s, &mut restored] {
+                    assert_eq!(s.wait(&c, "a", at), Some(AUTH_WAIT - secs(elapsed)));
+                    assert!(s.clear_unauthorized(&c.id, at));
+                    assert_eq!(s.wait(&c, "a", at), turn_wait.max(10).checked_sub(elapsed).map(secs));
+                    if elapsed == 5 {
+                        assert_eq!(entry(s, &c, "a").status, if reporter == "a" { 429 } else { 0 });
+                    } else if turn_wait > 0 {
+                        let saved = s.records(&c, at, wall + secs(elapsed));
+                        assert_eq!(saved.len(), 1);
+                        assert_eq!(saved[0].quota, Default::default());
+                        assert!(saved[0].last_error.is_none());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn go_404_policy_wait_survives_restore_but_hints_stay_bounded() {
+        let c = codex("a");
+        let now = Instant::now();
+        // Relevant fields from Go v8.1.31 FileCooldownStateStore.Save.
+        let mut record: crate::cooldown_store::Record = serde_json::from_str(
+            r#"{
+            "model":"m", "last_error":{"http_status":404,"message":"missing"},
+            "updated_at":"2026-12-20T00:00:00Z", "next_retry_after":"2026-12-20T12:00:00Z",
+            "non_auth_non_quota_cooldown_until":"2026-12-20T12:00:00Z"
+        }"#,
+        )
+        .unwrap();
+        let wall = record.updated_at.unwrap() + secs(MIN);
+        let mut s = Scheduler::default();
+        assert!(s.restore(&c, &record, true, secs(H), now, wall));
+        assert_eq!(s.wait(&c, "m", now), Some(secs(12 * H - MIN)));
+        record.quota.exceeded = true;
+        record.quota.next_recover_at = Some(wall + secs(2 * H));
+        let mut s = Scheduler::default();
+        assert!(s.restore(&c, &record, true, secs(H), now, wall));
+        assert_eq!(s.wait(&c, "m", now), Some(secs(12 * H - MIN)));
+        assert_eq!(entry(&s, &c, "m").deadline, now + secs(H));
+        record.quota = Default::default();
+        for (status, hours) in [(404, 2), (503, 12)] {
+            record.last_error.as_mut().unwrap().http_status = status;
+            record.next_retry_after = Some(record.updated_at.unwrap() + secs(hours * H));
+            record.non_auth_non_quota_cooldown_until = record.next_retry_after;
+            let mut s = Scheduler::default();
+            assert!(s.restore(&c, &record, true, secs(H), now, wall));
+            assert_eq!(s.wait(&c, "m", now), Some(secs(H)));
+        }
     }
 
     /// When a turn outlives a bounded window, a stale quota answer must not roll
