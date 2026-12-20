@@ -160,7 +160,7 @@ pub(crate) async fn status_error(upstream: crate::proxy::Upstream) -> ExecError 
         retry_after: None,
         direct: false,
         addon: None,
-        transient_rate_limit: false,
+        transient_rate_limit: None,
     }
 }
 

@@ -1654,10 +1654,13 @@ fn websocket_error_addon_keeps_only_top_level_headers() {
     let error = ws_error(frame, false).unwrap();
     assert_eq!(error.retry_after, Some(Duration::from_secs(9)));
     let addon = error.addon.expect("top-level headers");
+    assert_eq!(error.headers, addon, "usage sees only the top-level headers");
     let names: Vec<_> = addon.keys().map(|k| k.as_str()).collect();
     assert_eq!(names, ["x-request-id"]);
     let nested_only = r#"{"type":"error","status":503,"error":{"code":"server_is_overloaded","headers":{"retry-after":"9","set-cookie":"session=s2"}}}"#;
-    assert!(ws_error(nested_only, false).unwrap().addon.is_none());
+    let error = ws_error(nested_only, false).unwrap();
+    assert!(error.addon.is_none() && error.headers.is_empty());
+    assert_eq!(error.retry_after, Some(Duration::from_secs(9)));
 }
 
 /// Go v8.1.31 `codexTerminalFailureBody`: `error` events read `error`, `body.error`, then
@@ -1714,12 +1717,36 @@ fn turn_limit_flag_survives_the_body_rewrite() {
     let raw = r#"{"error":{"type":"rate_limit_error","code":"turn_rate_limit_exceeded","message":"Turn limit (invalid_encrypted_content)"}}"#;
     let error = response::status_error(429, raw.as_bytes(), HeaderMap::new(), false);
     assert!(String::from_utf8_lossy(&error.body).contains("thinking_signature_invalid"));
-    assert!(error.transient_rate_limit);
+    assert_eq!(error.transient_rate_limit, Some(true));
     assert!(crate::is_transient_rate_limit(&error));
     assert!(error.headers.is_empty(), "{:?}", error.headers);
     let plain = r#"{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"slow"}}"#;
     let error = response::status_error(429, plain.as_bytes(), HeaderMap::new(), false);
     assert!(!crate::is_transient_rate_limit(&error));
+
+    // The explicit code is absent from the v8.0.35 wire body. Its message alone
+    // would select the transient path and bypass the quota floor.
+    let frame = r#"{"type":"error","status":429,"code":"rate_limit_exceeded","body":{"message":"model is at capacity"},"headers":{"retry-after":"1"}}"#;
+    let error = ws_error(frame, false).unwrap();
+    assert_eq!(error.retry_after, Some(Duration::from_secs(1)));
+    assert!(!crate::is_transient_rate_limit(&error));
+}
+
+#[test]
+fn quota_scope_precedes_the_signature_rewrite_but_reset_parsing_follows_it() {
+    for (message, seconds) in [("limit reached", 3600), ("invalid_encrypted_content", 5)] {
+        let raw =
+            format!(r#"{{"error":{{"type":"usage_limit_reached","message":"{message}","resets_in_seconds":3600}}}}"#);
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", "5".parse().unwrap());
+        let error = response::status_error(429, raw.as_bytes(), headers, false);
+        assert_eq!(error.scope, FailureScope::Credential);
+        assert_eq!(error.retry_after, Some(Duration::from_secs(seconds)));
+        assert_eq!(
+            String::from_utf8_lossy(&error.body).contains("thinking_signature_invalid"),
+            seconds == 5
+        );
+    }
 }
 
 /// An earlier `error: null` is skipped when the body is built, as the status reader skips

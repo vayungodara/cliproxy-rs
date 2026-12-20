@@ -874,9 +874,7 @@ pub(crate) fn ws_error(payload: &str, model_level_cooling: bool) -> Option<ExecE
     // Go `statusErrWithHeaders`: the frame's headers reach the client. Only the top-level
     // `headers`, as in v8.0.35: nested copies inside the error body only classify and
     // hint (docs/DIFFERENCES-FROM-GO.md).
-    let addon = Some(response::headers_at(payload, &["headers"]))
-        .filter(|h| !h.is_empty())
-        .map(Box::new);
+    let top = response::headers_at(payload, &["headers"]);
     // For explicit 429s v8.0.35's wire body omits `response.error` and top-level
     // codes. Read those fallbacks in v8.1.31 order without changing the client body.
     let fallback = (status == 429
@@ -886,17 +884,18 @@ pub(crate) fn ws_error(payload: &str, model_level_cooling: bool) -> Option<ExecE
     .then(|| response::terminal_failure_body(payload))
     .flatten();
     let classified = fallback.as_deref().unwrap_or(&out);
-    let mut error = response::status_error_raw(status, classified, headers, model_level_cooling);
-    error.transient_rate_limit = status == 429 && response::transient_capacity(classified);
+    // Usage records also copy ExecError.headers. Nested headers stay local to parsing.
+    let mut error = response::status_error_raw(status, classified, top, model_level_cooling);
+    error.transient_rate_limit = Some(status == 429 && response::transient_capacity(classified));
     error.body = out.into();
-    error.addon = addon;
+    error.addon = (!error.headers.is_empty()).then(|| error.headers.clone());
     // Hint order: the quota body reset, the connection limit's immediate retry, then the
     // frame's Retry-After header (v8.0.45 9a35fa12, v8.0.76 deacbf21).
     if error.retry_after.is_none() {
         error.retry_after = if connection_limit(payload) {
             Some(Duration::ZERO)
         } else {
-            response::header_hint(status, &error.headers)
+            response::header_hint(status, &headers)
         };
     }
     Some(error)

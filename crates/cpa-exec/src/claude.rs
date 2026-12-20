@@ -838,7 +838,7 @@ fn upstream_error(
             body,
             direct: true,
             addon: None,
-            transient_rate_limit: false,
+            transient_rate_limit: None,
         };
     }
     let error = ExecError {
@@ -853,7 +853,7 @@ fn upstream_error(
         },
         direct: false,
         addon: None,
-        transient_rate_limit: false,
+        transient_rate_limit: None,
     };
     quota::classify(error, model_level_cooling)
 }

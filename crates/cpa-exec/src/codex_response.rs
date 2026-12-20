@@ -102,11 +102,8 @@ pub fn is_transient_rate_limit(e: &ExecError) -> bool {
     if e.status != 429 || e.scope != FailureScope::Model {
         return false;
     }
-    if e.transient_rate_limit {
-        return true;
-    }
-    let body = String::from_utf8_lossy(&e.body);
-    !is_usage_limit(&body) && is_transient_capacity(&body)
+    e.transient_rate_limit
+        .unwrap_or_else(|| transient_capacity(&String::from_utf8_lossy(&e.body)))
 }
 
 /// Go's `codexQuotaErrorScope` transient capacity: `raw` as the upstream sent it.
@@ -345,17 +342,17 @@ pub(crate) fn request_fault(status: u16, body: &str) -> bool {
 pub(crate) fn status_error(status: u16, body: &[u8], headers: HeaderMap, model_level_cooling: bool) -> ExecError {
     let raw = String::from_utf8_lossy(body);
     let usage = is_usage_limit(&raw);
-    let code = if usage || is_transient_capacity(&raw) {
-        429
-    } else {
-        status
-    };
-    // Classification and hints read the upstream's body; the client's body is built from
-    // a copy without the header objects it may carry.
+    let transient = !usage && is_transient_capacity(&raw);
+    let code = if usage || transient { 429 } else { status };
+    // Go computes quota scope before the client rewrite but parses the reset after it.
+    // A signature rewrite can drop the reset without changing which models cool.
     let sanitized = strip_error_headers(&raw);
     let classified = classify(code, sanitized.as_deref().unwrap_or(&raw));
     let mut error = status_error_raw(code, &classified, headers, model_level_cooling);
-    error.transient_rate_limit = code == 429 && transient_capacity(&raw);
+    if usage && !model_level_cooling {
+        error.scope = FailureScope::Credential;
+    }
+    error.transient_rate_limit = Some(transient);
     // v8.0.45 9a35fa12 / v8.0.76 deacbf21: a body quota reset wins; otherwise the
     // upstream's Retry-After header is the hint.
     if error.retry_after.is_none() {
@@ -390,7 +387,7 @@ pub(crate) fn status_error_raw(code: u16, message: &str, headers: HeaderMap, mod
         retry_after,
         direct: false,
         addon: None,
-        transient_rate_limit: false,
+        transient_rate_limit: None,
     }
 }
 

@@ -715,8 +715,9 @@ pub struct ExecError {
     /// classification copy and is never sent, except as a `direct` response's headers.
     pub addon: Option<Box<HeaderMap>>,
     /// Go `statusErr.transientRateLimit`: a Codex turn limit or capacity 429, classified
-    /// from the upstream body before it was rewritten for the client.
-    pub transient_rate_limit: bool,
+    /// from the upstream body before it was rewritten for the client. Only `None`
+    /// allows classification from the remaining body (e.g. a Home error).
+    pub transient_rate_limit: Option<bool>,
 }
 
 impl ExecError {
@@ -729,7 +730,7 @@ impl ExecError {
             retry_after: None,
             direct: false,
             addon: None,
-            transient_rate_limit: false,
+            transient_rate_limit: None,
         }
     }
 }

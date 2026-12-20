@@ -22,6 +22,10 @@ pub struct Record {
     pub status: String,
     #[serde(default, with = "go_time")]
     pub next_retry_after: Option<SystemTime>,
+    /// Local turn deadline, after applying policy. A local default isn't an upstream
+    /// hint, and `next_retry_after` may instead be a longer quota deadline.
+    #[serde(default, with = "go_time", skip_serializing_if = "Option::is_none")]
+    pub turn_until: Option<SystemTime>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reason: String,
     #[serde(default)]
