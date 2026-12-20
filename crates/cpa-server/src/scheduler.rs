@@ -12,6 +12,7 @@ use cpa_core::exec::FailureScope;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::cooldown_store::LastError;
 use crate::runtime::{Outcome, Selection};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -593,8 +594,23 @@ struct Rotation {
     current: HashMap<String, i64>,
 }
 
+const TRANSIENT_CODE: &str = "transient_rate_limit";
+const AUTH_WAIT: Duration = Duration::from_secs(1800);
+const MISSING_MODEL_WAIT: Duration = Duration::from_secs(12 * 3600);
+
 pub(crate) struct Cooldown {
     pub deadline: Instant,
+    /// Codex non-auth, non-quota retry (including turn limits). Only
+    /// `retry_at` combines this with a 401 or the quota probe deadline.
+    turn_until: Option<Instant>,
+    /// A Codex 401 is clearable without moving the quota or turn deadline.
+    auth_until: Option<Instant>,
+    /// A rule can keep the model retry active even after a zero turn.
+    force_until: Option<Instant>,
+    /// Model state that survives releasing the account quota. A zero turn
+    /// can clear this while the outer cooldown still blocks routing.
+    covered: Option<Box<Independent>>,
+    last_turn: bool,
     pub level: u32,
     pub status: u16,
     /// Quota-style cooldown (429 or Cloudflare): reported as a model cooldown.
@@ -611,11 +627,11 @@ pub(crate) struct Cooldown {
     /// What the quota is when `quota` is set: the status that set it and its reason as
     /// `records` names it (a Cloudflare challenge can answer 429).
     pub quota_kind: Option<QuotaKind>,
-    /// A live quota block (its end and kind) that this non-quota failure answered: Go
+    /// A live quota block that this non-quota failure answered: Go
     /// keeps `ModelState.Quota` when it records a 401, and a recovery that clears the 401
     /// keeps the block. Not saved: a record saved meanwhile is the failure's alone, and
     /// a restore keeps a live block from the entry it merges with.
-    pub quota_under: Option<(Instant, QuotaKind)>,
+    quota_under: Option<QuotaBlock>,
     /// The dispatch watermark when a failure last recorded this entry (Go
     /// `cooldownRecordedSeq`): a success from a dispatch at or before it predates the
     /// failure and leaves a live cooldown alone. Zero after a restart, as in Go.
@@ -628,15 +644,120 @@ pub(crate) struct QuotaKind {
     pub reason: &'static str,
 }
 
+#[derive(Clone, Copy)]
+struct QuotaBlock {
+    deadline: Instant,
+    kind: QuotaKind,
+    trust: Trust,
+    level: u32,
+}
+
+#[derive(Clone)]
+struct Independent {
+    error: Option<LastError>,
+    at: SystemTime,
+    quota: Option<QuotaBlock>,
+    turn_until: Option<Instant>,
+    auth_until: Option<Instant>,
+}
+
 impl Cooldown {
+    fn last_error(&self) -> LastError {
+        LastError {
+            code: if self.last_turn {
+                TRANSIENT_CODE.into()
+            } else {
+                String::new()
+            },
+            message: self.error.clone(),
+            http_status: self.status.into(),
+            ..LastError::default()
+        }
+    }
+
+    fn independent(&self, quota: Option<QuotaBlock>) -> Box<Independent> {
+        Box::new(Independent {
+            at: self.since,
+            error: (self.status != 0).then(|| self.last_error()),
+            quota,
+            turn_until: self.turn_until,
+            auth_until: self.auth_until,
+        })
+    }
+
+    /// Go applies in-flight results to the model before combining them with
+    /// the account block. Verification later restores just this model layer.
+    fn update_independent(&mut self, retry: Option<Instant>, now: Instant) {
+        if !self.credential {
+            return;
+        }
+        let prior = self.covered.as_deref();
+        let quota = prior.and_then(|s| s.quota).filter(|q| q.deadline > now);
+        let mut own = self.independent(quota);
+        own.turn_until = prior.and_then(|s| s.turn_until).max(retry);
+        if self.last_turn {
+            own.auth_until = prior.and_then(|s| s.auth_until);
+            if retry.is_none_or(|t| t <= now) && quota.is_none() && self.force_until.is_none_or(|t| t <= now) {
+                self.covered = None;
+                return;
+            }
+        }
+        self.covered = Some(own);
+    }
+
     /// The live quota block this entry is or carries.
-    fn quota_block(&self, now: Instant) -> Option<(Instant, QuotaKind)> {
+    fn quota_block(&self, now: Instant) -> Option<QuotaBlock> {
         let block = if self.quota {
-            self.quota_kind.map(|k| (self.deadline, k))
+            self.quota_kind.map(|kind| QuotaBlock {
+                deadline: self.deadline,
+                kind,
+                trust: self.trust,
+                level: self.level,
+            })
         } else {
             self.quota_under
         };
-        block.filter(|(end, _)| *end > now || self.trust.stated.is_some_and(|r| r > now))
+        block.filter(|q| q.deadline > now || q.trust.stated.is_some_and(|r| r > now))
+    }
+
+    fn promote_quota(&mut self, block: QuotaBlock) {
+        self.quota = true;
+        self.quota_kind = Some(block.kind);
+        self.quota_under = None;
+        self.deadline = block.deadline;
+        self.trust = block.trust;
+        self.level = block.level;
+    }
+
+    /// Keep the quota slot free even if the ordinary retry arrived first.
+    fn separate_retry(&mut self, now: Instant) {
+        if self.quota {
+            return;
+        }
+        if self.deadline > now {
+            self.turn_until = self.turn_until.max(Some(self.deadline));
+        }
+        if let Some(block) = self.quota_block(now) {
+            self.promote_quota(block);
+        } else {
+            self.deadline = now;
+            self.quota_under = None;
+        }
+    }
+
+    /// Go mergeModelState chooses the latest observation independently of
+    /// the longest retry. Quota recovery is merged by the trust policy.
+    fn merge_retry(&mut self, other: &Self, other_newer: bool) {
+        self.auth_until = self.auth_until.max(other.auth_until);
+        self.turn_until = self.turn_until.max(other.turn_until);
+        self.force_until = self.force_until.max(other.force_until);
+        if other_newer {
+            self.covered.clone_from(&other.covered);
+            self.last_turn = other.last_turn;
+            self.status = other.status;
+            self.error.clone_from(&other.error);
+            self.since = other.since;
+        }
     }
 }
 
@@ -681,9 +802,16 @@ const PROBE_HOLD: Duration = Duration::from_secs(30);
 const MAX_TRUST_WINDOW: u32 = 20;
 
 impl Cooldown {
+    pub fn retry_at(&self) -> Instant {
+        self.turn_until
+            .max(self.auth_until)
+            .map_or(self.deadline, |t| t.max(self.deadline))
+    }
+
     /// When this entry stops blocking picks: its deadline, or an unanswered probe.
     fn until(&self, now: Instant) -> Option<Instant> {
-        let live = (self.deadline > now).then_some(self.deadline);
+        let retry = self.retry_at();
+        let live = (retry > now).then_some(retry);
         live.max(self.trust.probe.filter(|p| *p > now))
     }
 
@@ -694,6 +822,10 @@ impl Cooldown {
         // Serial-number order, so the wrapping counter compares right while a lease is
         // fewer than 2^31 generations old.
         (self.trust.bounded || self.trust.accepted) && (self.trust.generation.wrapping_sub(picked) as i32) > 0
+    }
+
+    fn protected_probe(&self, picked: u32, now: Instant) -> bool {
+        self.deadline <= now && self.newer_than(picked)
     }
 }
 
@@ -846,8 +978,21 @@ impl Scheduler {
         [model, ""].into_iter().any(|m| {
             self.cooldowns
                 .get(&(c.id.clone(), m.to_owned()))
-                .is_some_and(|s| s.quota && s.until(now).is_some())
+                .is_some_and(|s| s.quota && (s.deadline > now || s.trust.probe.is_some_and(|p| p > now)))
         })
+    }
+
+    /// Go `hasTransientZeroWaitEligibility`: only a turn limit without a live
+    /// quota bypasses the retry round's 10 s floor.
+    pub fn transient_wait(&self, c: &Credential, model: &str, now: Instant) -> bool {
+        let model = canonical_model(model);
+        self.cooldowns
+            .get(&(c.id.clone(), model.to_owned()))
+            .is_some_and(|s| s.last_turn && s.quota_block(now).is_none())
+            && self
+                .cooldowns
+                .get(&(c.id.clone(), String::new()))
+                .is_none_or(|s| s.quota_block(now).is_none())
     }
 
     pub fn wait(&self, c: &Credential, model: &str, now: Instant) -> Option<Duration> {
@@ -869,7 +1014,7 @@ impl Scheduler {
         [model, ""].into_iter().any(|m| {
             self.cooldowns
                 .get(&(c.id.clone(), m.to_owned()))
-                .is_some_and(|s| s.deadline > now)
+                .is_some_and(|s| s.retry_at() > now)
         })
     }
 
@@ -889,7 +1034,7 @@ impl Scheduler {
         [model, ""].into_iter().all(|model| {
             self.cooldowns.get(&(c.id.clone(), model.to_owned())).is_none_or(|s| {
                 let probing = s.trust.probe.is_some_and(|p| p > now);
-                !probing && (s.deadline <= now || (retry_status(s.status) && !s.trust.bounded))
+                !probing && (s.retry_at() <= now || (retry_status(s.status) && !s.trust.bounded))
             })
         })
     }
@@ -1406,7 +1551,7 @@ impl Scheduler {
                     && self
                         .cooldowns
                         .get(&key)
-                        .is_some_and(|s| s.deadline > now && s.recorded >= seq)
+                        .is_some_and(|s| s.retry_at() > now && s.recorded >= seq)
                 {
                     return;
                 }
@@ -1445,23 +1590,135 @@ impl Scheduler {
         if !action.cooldown {
             return;
         }
+        // Codex hints, and xAI's from the same frame parser, are trusted (v8.0.45
+        // 9a35fa12, v8.0.76 deacbf21) up to the max-trusted-cooldown bound for every
+        // non-quota deadline, where Go waits the whole stated time.
+        let cap = policy.max_trusted_cooldown;
+        let codex_hint = |hint: Option<Duration>| match hint {
+            Some(h) if matches!(c.provider.as_str(), "codex" | "xai") && !cap.is_zero() => Some(h.min(cap)),
+            h => h,
+        };
+        let hint = error.retry_after.filter(|d| !d.is_zero());
+        // A forced cooldown applies the normal policy even when cooling is disabled.
+        let disabled = policy.cooling_disabled(c) && !action.force_cooldown;
         let credential_quota = crate::classify::credential_scoped(error);
         let key = if credential_quota {
             (c.id.clone(), String::new())
         } else {
             key
         };
-        // A forced cooldown applies the normal policy even when cooling is disabled.
-        let disabled = policy.cooling_disabled(c) && !action.force_cooldown;
         let status = crate::classify::go_status(error);
         let text = crate::classify::error_text(error);
-        let prev = self.cooldowns.get(&key);
+        let codex_model = c.provider == "codex" && !model.is_empty() && !credential_quota;
+        let account = if codex_model {
+            self.cooldowns
+                .get(&(c.id.clone(), String::new()))
+                .and_then(|s| s.quota_block(now))
+                .filter(|q| q.kind.reason == "credential_quota")
+        } else {
+            None
+        };
+        let mut prev = self.cooldowns.get_mut(&key);
         // An ended bounded window that a newer probe took over, or that opened after this
         // attempt was picked, waits for its own probe: this older answer neither renews
         // nor replaces it. Inside a live window the handling below applies.
-        if prev.is_some_and(|s| s.deadline <= now && s.newer_than(picked)) {
+        if prev.as_ref().is_some_and(|s| s.protected_probe(picked, now)) {
             return;
         }
+        // Go releaseModelWrap runs on the next failure, not when routing reads
+        // the wait. A zero turn under quota may have cleared the model layer.
+        if codex_model
+            && account.is_none()
+            && let Some(s) = prev.as_deref_mut()
+            && s.credential
+            && s.quota_block(now).is_none()
+        {
+            let own = s.covered.take();
+            s.turn_until = own.as_ref().and_then(|m| m.turn_until);
+            s.auth_until = own.as_ref().and_then(|m| m.auth_until);
+            s.credential = false;
+            s.quota = false;
+            s.quota_kind = None;
+            s.level = 0;
+        }
+        // A refresh clears a Codex model's 401 independently of its other waits.
+        let auth_failure = codex_model && status == 401 && !disabled;
+        if c.provider == "codex"
+            && (auth_failure || (!action.force_cooldown && cpa_exec::is_transient_rate_limit(error)))
+            && !crate::classify::is_model_support(status, &text)
+            && !crate::classify::is_cloudflare(status, &text)
+            && !crate::classify::is_invalid_grant(status, &text)
+        {
+            let state = self.cooldowns.entry(key).or_insert_with(|| Cooldown {
+                deadline: now,
+                turn_until: None,
+                auth_until: None,
+                force_until: None,
+                covered: None,
+                last_turn: false,
+                level: 0,
+                status: 429,
+                quota: false,
+                error: String::new(),
+                since: SystemTime::now(),
+                credential: false,
+                trust: Trust::default(),
+                quota_kind: None,
+                quota_under: None,
+                recorded: 0,
+            });
+            // Model-less errors share the ordinary credential retry slot.
+            if model.is_empty() {
+                state.separate_retry(now);
+            } else if let Some(block) = account
+                && !state.credential
+                && state.retry_at() <= now
+                && block.deadline > now
+            {
+                // The model had no live entry when extend_siblings ran.
+                state.promote_quota(block);
+                state.credential = true;
+            }
+            let retry = if auth_failure {
+                state.auth_until = Some(now + AUTH_WAIT);
+                if action.force_cooldown {
+                    state.turn_until = state.turn_until.max(state.auth_until);
+                    state.force_until = state.force_until.max(state.auth_until);
+                }
+                action.force_cooldown.then_some(now + AUTH_WAIT)
+            } else {
+                let wait = match error.retry_after {
+                    Some(d) if d.is_zero() => Duration::ZERO,
+                    _ => transient(policy, codex_hint(hint), disabled).unwrap_or_default(),
+                };
+                // Go reapplies quota and forced deadlines before deciding
+                // whether the result has an effective zero wait.
+                if wait.is_zero() && state.quota_block(now).is_none() && state.force_until.is_none_or(|t| t <= now) {
+                    state.auth_until = None;
+                    state.turn_until = None;
+                } else {
+                    state.turn_until = state.turn_until.max(now.checked_add(wait));
+                }
+                now.checked_add(wait)
+            };
+            state.last_turn = !auth_failure;
+            state.status = status;
+            state.error = text;
+            state.since = SystemTime::now();
+            state.update_independent(retry, now);
+            return;
+        }
+        let prev = prev.map(|s| {
+            if codex_model {
+                s.status = error.status;
+            }
+            s.last_turn = false;
+            s.since = SystemTime::now();
+            &*s
+        });
+        let turn_until = prev.and_then(|s| s.turn_until).filter(|t| *t > now);
+        let auth_until = prev.and_then(|s| s.auth_until).filter(|t| *t > now);
+        let force_until = prev.and_then(|s| s.force_until).filter(|t| *t > now);
         let prev_deadline = prev.map(|s| s.deadline);
         let prev_live = prev.filter(|s| s.deadline > now).map(|s| s.deadline);
         let prev_trust = prev.map(|s| s.trust).unwrap_or_default();
@@ -1473,11 +1730,10 @@ impl Scheduler {
             window: prev_trust.window,
             ..Trust::default()
         };
-        let hint = error.retry_after.filter(|d| !d.is_zero());
         let mut quota = false;
         let mut cloudflare = false;
         let duration = if crate::classify::is_model_support(status, &text) {
-            (!disabled).then(|| hint.unwrap_or(Duration::from_secs(43200)))
+            (!disabled).then(|| codex_hint(hint).unwrap_or(MISSING_MODEL_WAIT))
         } else if crate::classify::is_cloudflare(status, &text) {
             quota = true;
             cloudflare = true;
@@ -1490,8 +1746,8 @@ impl Scheduler {
             (!disabled).then_some(Duration::from_secs(1800))
         } else {
             match status {
-                401..=403 => (!disabled).then_some(Duration::from_secs(1800)),
-                404 => (!disabled).then(|| hint.unwrap_or(Duration::from_secs(43200))),
+                401..=403 => (!disabled).then_some(AUTH_WAIT),
+                404 => (!disabled).then(|| codex_hint(hint).unwrap_or(MISSING_MODEL_WAIT)),
                 429 => {
                     quota = true;
                     if credential_quota && prev.is_none_or(|s| !s.quota) {
@@ -1531,7 +1787,7 @@ impl Scheduler {
                                         state.trust.window = state.trust.window.max(window_trust.window);
                                     }
                                 }
-                                self.extend_siblings(c, deadline, None, now);
+                                self.renew_credential_quota(c, model, deadline, picked, now);
                             }
                             return;
                         }
@@ -1558,7 +1814,7 @@ impl Scheduler {
                             slot.error = text;
                         }
                         if credential_quota {
-                            self.extend_siblings(c, deadline, None, now);
+                            self.renew_credential_quota(c, model, deadline, picked, now);
                         }
                         return;
                     } else {
@@ -1567,7 +1823,7 @@ impl Scheduler {
                         Some(d)
                     }
                 }
-                408 | 500 | 502..=504 | 520..=526 => transient(policy, hint, disabled),
+                408 | 500 | 502..=504 | 520..=526 => transient(policy, codex_hint(hint), disabled),
                 _ => transient(policy, None, disabled),
             }
         };
@@ -1581,6 +1837,17 @@ impl Scheduler {
             self.cooldowns.remove(&key);
             return;
         };
+        let force_until = force_until.max((codex_model && !quota && action.force_cooldown).then_some(next));
+        if !quota
+            && codex_model
+            && let Some(slot) = self.cooldowns.get_mut(&key)
+        {
+            slot.turn_until = slot.turn_until.max(Some(next));
+            slot.force_until = force_until;
+            slot.error = text;
+            slot.update_independent(Some(next), now);
+            return;
+        }
         let deadline = prev_live.map_or(next, |p| p.max(next));
         // An answer from a request already in flight (a 503, a 401) inside a live bounded
         // quota window that outlasts it: the window stands as it is, quota and all, so
@@ -1620,6 +1887,11 @@ impl Scheduler {
         let own_reason = if cloudflare { "cloudflare challenge" } else { "quota" };
         let state = |deadline, reason| Cooldown {
             deadline,
+            turn_until,
+            auth_until,
+            force_until,
+            covered: None,
+            last_turn: false,
             level,
             status: error.status,
             quota,
@@ -1636,23 +1908,36 @@ impl Scheduler {
         } else {
             own_reason
         };
-        self.cooldowns.insert(key, state(deadline, reason));
+        let mut next_state = state(deadline, reason);
+        if codex_model {
+            next_state.separate_retry(now);
+        }
+        self.cooldowns.insert(key, next_state);
         if credential_quota {
-            self.extend_siblings(c, deadline, prev_deadline, now);
+            self.extend_siblings(c, deadline, prev_deadline, picked, now);
             // Go also records the failing model's own quota state (reason `quota`).
             if !model.is_empty() {
                 let own = (c.id.clone(), model.to_owned());
+                // The account cooldown stands, but this lease can't answer a later
+                // model probe, even if the account had no previous quota.
+                if self.cooldowns.get(&own).is_some_and(|s| s.protected_probe(picked, now)) {
+                    return;
+                }
                 // `extend_siblings` above already took a live own key to the credential's
                 // deadline, unless it is longer, the model's own bounded window, or the
                 // credential's window is bounded: then the own deadline stands.
-                let own_deadline = self
-                    .cooldowns
-                    .get(&own)
-                    .filter(|s| s.deadline > now)
-                    .map_or(deadline, |s| s.deadline);
-                let own_trust = self.cooldowns.get(&own).map(|s| s.trust).unwrap_or_default();
+                let previous = self.cooldowns.get(&own);
+                let own_deadline = previous.filter(|s| s.deadline > now).map_or(deadline, |s| s.deadline);
+                let own_trust = previous.map(|s| s.trust).unwrap_or_default();
                 let own_window = own_trust.window;
                 let mut own_state = state(own_deadline, own_reason);
+                // The reporter's reason is `quota`, but verification must
+                // release its account quota just like the siblings' copies.
+                own_state.credential = c.provider == "codex";
+                if let Some(previous) = previous {
+                    own_state.merge_retry(previous, false);
+                    own_state.covered.clone_from(&previous.covered);
+                }
                 if own_deadline != deadline {
                     // The model's own window (longer, or bounded) wins: its provenance
                     // goes with it.
@@ -1669,6 +1954,29 @@ impl Scheduler {
         }
     }
 
+    /// Reusing a credential window still records the reporting model's new
+    /// error. Only its siblings keep their previous classification.
+    fn renew_credential_quota(&mut self, c: &Credential, model: &str, deadline: Instant, picked: u32, now: Instant) {
+        self.extend_siblings(c, deadline, None, picked, now);
+        if c.provider != "codex" || model.is_empty() {
+            return;
+        }
+        let [account, own] = self
+            .cooldowns
+            .get_disjoint_mut([&(c.id.clone(), String::new()), &(c.id.clone(), model.to_owned())]);
+        if let (Some(account), Some(own)) = (account, own)
+            && !own.protected_probe(picked, now)
+        {
+            let covered = own.covered.take();
+            own.merge_retry(account, true);
+            own.credential = true;
+            own.covered = covered;
+            if let Some(kind) = &mut own.quota_kind {
+                kind.reason = "quota";
+            }
+        }
+    }
+
     /// Go's credential-scoped 429: live sibling model states become quota cooldowns
     /// (`credential_quota`) lasting at least as long as the credential. Under a bounded
     /// credential window, and for a model's own bounded window under any, a model's own
@@ -1678,19 +1986,31 @@ impl Scheduler {
     /// shortens one). Only copies take the credential's deadline: the copies of the
     /// window this one `renews` (the credential's previous deadline) move onto it even
     /// when they ended, so no copy outlives the account's recovery.
-    fn extend_siblings(&mut self, c: &Credential, deadline: Instant, renews: Option<Instant>, now: Instant) {
+    fn extend_siblings(
+        &mut self,
+        c: &Credential,
+        deadline: Instant,
+        renews: Option<Instant>,
+        picked: u32,
+        now: Instant,
+    ) {
         let (level, trust, status) = self
             .cooldowns
             .get(&(c.id.clone(), String::new()))
             .map_or((0, Trust::default(), 429), |s| (s.level, s.trust, s.status));
         for ((id, model), state) in &mut self.cooldowns {
-            if *id != c.id || model.is_empty() {
+            if *id != c.id || model.is_empty() || state.protected_probe(picked, now) {
                 continue;
             }
+            // Go extends the sibling's quota, not its last error. A longer turn or
+            // 401 still blocks picks but must not extend quota recovery.
             let copy = state.trust.bounded && (state.deadline == deadline || Some(state.deadline) == renews);
-            if state.deadline > now || copy {
+            if state.retry_at() > now || copy {
+                if c.provider == "codex" && !state.credential && state.retry_at() > now {
+                    state.covered = Some(state.independent(state.quota_block(now)));
+                }
                 let window = state.trust.window.max(trust.window);
-                if copy || !(state.trust.bounded || trust.bounded) {
+                if copy || (!state.trust.bounded && (!trust.bounded || state.deadline <= now)) {
                     if deadline >= state.deadline {
                         state.trust = Trust { probe: None, ..trust };
                     }
@@ -1729,49 +2049,97 @@ impl Scheduler {
     /// Go `cooldownStateRecordsForAuthLocked`: one record per live cooldown of `c`, by
     /// model (the credential-wide quota is the model-less record).
     pub fn records(&self, c: &Credential, now: Instant, wall: SystemTime) -> Vec<crate::cooldown_store::Record> {
-        use crate::cooldown_store::{LastError, Quota, Record};
+        use crate::cooldown_store::{IndependentState, Quota, Record};
         let mut out: Vec<Record> = self
             .cooldowns
             .iter()
-            .filter(|((id, _), state)| *id == c.id && state.deadline > now)
+            .filter(|((id, _), state)| *id == c.id && state.retry_at() > now)
             .map(|((_, model), state)| {
-                let at = wall + (state.deadline - now);
+                let cleared = state.status == 0 && c.provider == "codex" && !model.is_empty();
+                let layered = state.turn_until.is_some() || state.auth_until.is_some() || cleared;
+                let to_wall = |t: Instant| wall + t.saturating_duration_since(now);
+                let at = to_wall(state.deadline);
                 // Go's recovery time is the stated reset; the probe time is the retry.
                 let recover = state
                     .trust
                     .stated
-                    .filter(|r| state.trust.bounded && *r > state.deadline)
+                    .filter(|r| state.trust.bounded && *r > state.deadline && *r > now)
                     .map_or(at, |r| wall + (r - now));
-                let reason = match (model.is_empty() || state.credential, state.quota, state.status) {
+                let reason = match (model.is_empty(), state.quota, state.status) {
                     (true, true, _) => "credential_quota".to_owned(),
+                    (_, true, _) if state.credential => {
+                        state.quota_kind.map_or("credential_quota", |k| k.reason).to_owned()
+                    }
                     (false, true, 429) => "quota".to_owned(),
                     (false, true, _) => "cloudflare challenge".to_owned(),
                     (_, false, _) => state.error.clone(),
                 };
+                let retry = state.turn_until.max(state.auth_until).map(to_wall);
+                let ordinary = state.turn_until.map(to_wall);
+                let force = state.force_until.filter(|t| *t > now).map(to_wall);
+                let own = state.covered.as_deref();
+                let own_turn = own.and_then(|s| s.turn_until).filter(|t| *t > now).map(to_wall);
+                let own_retry = own_turn.max(own.and_then(|s| s.auth_until).filter(|t| *t > now).map(to_wall));
+                let independent_state = own.and_then(|s| {
+                    let quota = s
+                        .quota
+                        .filter(|q| q.deadline > now)
+                        .map_or_else(Quota::default, |q| Quota {
+                            exceeded: true,
+                            reason: q.kind.reason.into(),
+                            next_recover_at: Some(to_wall(q.deadline)),
+                            backoff_level: q.level,
+                            ..Quota::default()
+                        });
+                    let end = own_retry.max(quota.next_recover_at)?;
+                    Some(IndependentState {
+                        status: "error".into(),
+                        unavailable: true,
+                        next_retry_after: Some(end),
+                        quota,
+                        last_error: s.error.clone(),
+                        updated_at: Some(s.at),
+                        non_quota_failure: None,
+                    })
+                });
                 Record {
                     provider: c.provider.trim().to_owned(),
                     auth_id: c.id.clone(),
                     model: model.clone(),
                     status: "cooling".into(),
-                    next_retry_after: Some(at),
+                    next_retry_after: Some(wall + (state.retry_at() - now)),
+                    turn_until: ordinary,
+                    auth_until: state.auth_until.map(to_wall),
+                    credential_quota_propagated: c.provider == "codex" && state.credential,
+                    independent_state,
+                    force_cooldown_evaluated: force.is_some(),
+                    force_cooldown_until: force.filter(|_| !state.credential),
+                    independent_force_cooldown_until: force.filter(|_| state.credential),
+                    non_quota_cooldown_until: retry,
+                    non_auth_non_quota_cooldown_until: ordinary,
+                    independent_non_quota_cooldown_until: own_retry,
+                    independent_non_auth_non_quota_cooldown_until: own_turn,
+                    non_quota_failure: None,
                     quota: if state.quota {
                         Quota {
                             exceeded: true,
-                            reason: reason.clone(),
+                            reason: if layered {
+                                state.quota_kind.map_or("quota", |k| k.reason).into()
+                            } else {
+                                reason.clone()
+                            },
                             next_recover_at: Some(recover),
                             backoff_level: state.level,
                             observed_at: None,
                             trust_windows: Some(state.trust.window.map_or(0, |w| w.saturating_add(1))),
+                            trust_bound_at: layered.then_some(at),
+                            quota_status: state.quota_kind.filter(|_| layered).map(|k| k.status),
                         }
                     } else {
                         Quota::default()
                     },
-                    reason,
-                    last_error: Some(LastError {
-                        message: state.error.clone(),
-                        http_status: u32::from(state.status),
-                        ..LastError::default()
-                    }),
+                    reason: if layered { state.error.clone() } else { reason },
+                    last_error: (!cleared).then(|| state.last_error()),
                     updated_at: Some(state.since),
                     auth_file: match &c.source {
                         cpa_core::credential::Source::File(path) => Some(path.clone()),
@@ -1809,6 +2177,129 @@ impl Scheduler {
             return false;
         }
         let since = |at: SystemTime| at.duration_since(wall).unwrap_or_default();
+        // A turn can outlive its quota or its probe. Restore the quota through the
+        // ordinary trust path, including generation stamping and cap-zero recovery.
+        let error = record.last_error.clone().unwrap_or_default();
+        let codex_model = c.provider == "codex" && !model.is_empty();
+        let last_turn = codex_model && error.code == TRANSIENT_CODE;
+        let updated_at = record.updated_at.unwrap_or(wall);
+        // Compare Go's raw non-quota deadlines before capping any hints. Only
+        // the excess over the non-auth wait can be a hidden 401. The aggregate
+        // next_retry_after may instead be a much longer quota reset.
+        let retries = [
+            (
+                record.non_quota_cooldown_until,
+                record.non_auth_non_quota_cooldown_until,
+            ),
+            (
+                record.independent_non_quota_cooldown_until,
+                record.independent_non_auth_non_quota_cooldown_until,
+            ),
+        ];
+        let mut auth = None;
+        let legacy_turn = last_turn && !record.quota.exceeded && retries == [(None, None); 2];
+        let mut non_auth = legacy_turn.then(|| {
+            if cap.is_zero() {
+                since(retry)
+            } else {
+                since(retry).min(cap)
+            }
+        });
+        for (all, ordinary) in retries {
+            if all > ordinary && all <= Some(updated_at + AUTH_WAIT) {
+                auth = auth.max(all);
+            }
+            // Cap each hint before comparing it with a fixed policy wait
+            // in the other layer. Go stores no separate hint provenance.
+            let Some(at) = ordinary else { continue };
+            let fixed = |e: &LastError, start: SystemTime| {
+                (matches!(e.http_status, 402 | 403) && start + AUTH_WAIT == at)
+                    || (start + MISSING_MODEL_WAIT == at
+                        && (e.http_status == 404
+                            || crate::classify::model_not_found_identifier(&e.code)
+                            || crate::classify::is_model_support(
+                                u16::try_from(e.http_status).unwrap_or_default(),
+                                &e.message,
+                            )))
+            };
+            let policy = record.updated_at.is_some_and(|t| fixed(&error, t))
+                || record
+                    .non_quota_failure
+                    .iter()
+                    .chain(
+                        record
+                            .independent_state
+                            .iter()
+                            .filter_map(|s| s.non_quota_failure.as_ref()),
+                    )
+                    .any(|f| f.error.as_ref().zip(f.at).is_some_and(|(e, t)| fixed(e, t)));
+            let wait = since(at.min(retry));
+            let wait = if cap.is_zero() || (policy && at <= retry) {
+                wait
+            } else {
+                wait.min(cap)
+            };
+            non_auth = non_auth.max(Some(wait));
+        }
+        let auth_until = record
+            .auth_until
+            .or(auth)
+            .or_else(|| (error.http_status == 401).then(|| updated_at + AUTH_WAIT))
+            .filter(|_| codex_model)
+            .map(|at| now + since(at.min(retry)));
+        let turn_until = record
+            .turn_until
+            .map(|t| since(t.min(retry)))
+            .or(non_auth)
+            .filter(|_| codex_model)
+            .map(|wait| now + wait);
+        let force_until = record
+            .force_cooldown_until
+            .max(record.independent_force_cooldown_until)
+            .zip(turn_until)
+            .map(|(force, end)| (now + since(force)).min(end));
+        let covered = record.independent_state.as_ref().filter(|_| codex_model).map(|s| {
+            let (all, ordinary) = retries[1];
+            let quota = s.quota.next_recover_at.filter(|_| s.quota.exceeded).map(|at| {
+                let wait = since(at.min(retry));
+                QuotaBlock {
+                    deadline: now + if cap.is_zero() { wait } else { wait.min(cap) },
+                    level: s.quota.backoff_level,
+                    kind: if s.quota.reason == "cloudflare challenge" {
+                        QuotaKind {
+                            status: 403,
+                            reason: "cloudflare challenge",
+                        }
+                    } else {
+                        QuotaKind {
+                            status: 429,
+                            reason: "quota",
+                        }
+                    },
+                    trust: Trust::default(),
+                }
+            });
+            Box::new(Independent {
+                at: s.updated_at.unwrap_or(updated_at),
+                error: s.last_error.clone(),
+                quota,
+                turn_until: ordinary.zip(turn_until).map(|(at, end)| (now + since(at)).min(end)),
+                auth_until: auth_until.filter(|_| all > ordinary),
+            })
+        });
+        let layered =
+            turn_until.is_some() || auth_until.is_some() || (codex_model && record.quota.quota_status.is_some());
+        let key = (c.id.clone(), canonical_model(model).to_owned());
+        let message = if error.message.is_empty() {
+            record.reason.clone()
+        } else {
+            error.message
+        };
+        let retry = if layered {
+            record.quota.trust_bound_at.or(recover).unwrap_or(wall)
+        } else {
+            retry
+        };
         let (remaining, trust) = match (record.quota.exceeded && !cap.is_zero(), saved) {
             // Written by cliproxy-rs: the saved retry is the deadline, as it is, whatever
             // set it (a bounded window, a trusted reset, or a longer cooldown from another
@@ -1847,31 +2338,45 @@ impl Scheduler {
             }
             (false, _) => (since(recover.map_or(retry, |r| retry.max(r))), Trust::default()),
         };
-        if remaining.is_zero() {
+        if remaining.is_zero() && !layered {
             return false;
         }
         let deadline = now + remaining;
-        let error = record.last_error.clone().unwrap_or_default();
         let status = match error.http_status {
-            0 if record.quota.exceeded => 429,
+            0 if record.quota.exceeded && !layered => 429,
             s => u16::try_from(s).unwrap_or(0),
         };
-        let key = (c.id.clone(), canonical_model(model).to_owned());
-        let recorded = self.cooldowns.get(&key).map_or(0, |prev| prev.recorded);
-        let prev = self.cooldowns.get(&key).filter(|prev| prev.deadline > now);
+        let live = self.cooldowns.get_mut(&key);
+        let merging = codex_model
+            && (!record.quota.exceeded
+                || layered
+                || live
+                    .as_ref()
+                    .is_some_and(|s| s.turn_until.is_some() || s.auth_until.is_some()));
+        let current = live.as_deref();
+        let recorded = current.map_or(0, |prev| prev.recorded);
+        let prev = current.filter(|prev| prev.deadline > now && (!merging || record.quota.exceeded));
         let prev_wins = prev.is_some_and(|p| p.deadline > deadline);
         let deadline = prev.map_or(deadline, |prev| prev.deadline.max(deadline));
         let mut quota = (
             record.quota.exceeded,
             status,
-            !model.is_empty() && record.quota.reason == "credential_quota",
+            !model.is_empty()
+                && (record.quota.reason == "credential_quota" || (codex_model && record.credential_quota_propagated)),
         );
         let reason = match record.quota.reason.as_str() {
             "credential_quota" => "credential_quota",
             "cloudflare challenge" => "cloudflare challenge",
             _ => "quota",
         };
-        let mut quota_kind = record.quota.exceeded.then_some(QuotaKind { status, reason });
+        let mut quota_kind = record.quota.exceeded.then_some(QuotaKind {
+            status: if layered {
+                record.quota.quota_status.unwrap_or(429)
+            } else {
+                status
+            },
+            reason,
+        });
         // A live quota block under the entry this merges with stays: a record saved while
         // a 401 answered a quota is the 401's alone.
         let quota_under = prev.and_then(|p| p.quota_block(now));
@@ -1886,7 +2391,7 @@ impl Scheduler {
                     probe: None,
                     ..prev.trust
                 };
-                quota = (prev.quota, prev.status, prev.credential);
+                quota = (prev.quota, if merging { status } else { prev.status }, prev.credential);
                 quota_kind = prev.quota_kind;
             }
             trust.window = window;
@@ -1899,27 +2404,38 @@ impl Scheduler {
             trust.generation = self.generation;
         }
         let (quota, status, credential) = quota;
-        self.cooldowns.insert(
-            key,
-            Cooldown {
-                deadline,
-                level: record.quota.backoff_level,
-                status,
-                quota,
-                error: if error.message.is_empty() {
-                    record.reason.clone()
-                } else {
-                    error.message
-                },
-                since: record.updated_at.unwrap_or(wall),
-                credential,
-                trust,
-                quota_kind: quota_kind.filter(|_| quota),
-                quota_under: quota_under.filter(|_| !quota),
-                // Go `mergeModelState` keeps the live state's watermark.
-                recorded,
-            },
-        );
+        let mut state = Cooldown {
+            deadline,
+            turn_until,
+            auth_until,
+            force_until,
+            covered,
+            last_turn,
+            level: record.quota.backoff_level,
+            status,
+            quota,
+            error: message,
+            since: updated_at,
+            credential,
+            trust,
+            quota_kind: quota_kind.filter(|_| quota),
+            quota_under: quota_under.filter(|_| !quota),
+            // Go `mergeModelState` keeps the live state's watermark.
+            recorded,
+        };
+        if codex_model {
+            state.separate_retry(now);
+        }
+        // A pure retry has no quota to merge. Leave the active window, probe
+        // reservation and generation on the live entry intact.
+        if merging && let Some(live) = live {
+            if !record.quota.exceeded {
+                live.merge_retry(&state, updated_at > live.since);
+                return true;
+            }
+            state.merge_retry(live, live.since >= updated_at);
+        }
+        self.cooldowns.insert(key, state);
         true
     }
 
@@ -1976,14 +2492,14 @@ impl Scheduler {
         let mut out: Vec<CooldownState> = self
             .cooldowns
             .iter()
-            .filter(|((cid, _), s)| cid == id && (s.deadline > now || recover_after(s, now).is_some()))
+            .filter(|((cid, _), s)| cid == id && (s.retry_at() > now || recover_after(s, now).is_some()))
             .map(|((_, model), s)| CooldownState {
                 model: model.clone(),
-                remaining: s.deadline.saturating_duration_since(now),
+                remaining: s.retry_at().saturating_duration_since(now),
                 recover_in: recover_after(s, now),
                 level: s.level,
                 status: s.status,
-                quota: s.quota,
+                quota: s.quota && s.quota_block(now).is_some(),
             })
             .collect();
         out.sort_by(|a, b| a.model.cmp(&b.model));
@@ -2023,22 +2539,51 @@ impl Scheduler {
                 || error.contains("status 401")
                 || error.contains("401 unauthorized")
                 || (!model.is_empty() && error.contains("unauthorized"));
-            if cid != id || !unauthorized {
+            // A credential quota can mask the reporting model's 401. Go
+            // clears that underlying failure but keeps the live quota error.
+            let wrapped_auth = c.credential
+                && c.auth_until.is_some()
+                && c.quota
+                && c.covered.as_ref().map_or(unauthorized, |failure| {
+                    failure.error.as_ref().is_some_and(|e| {
+                        e.http_status == 401
+                            || e.code.go_eq_fold("unauthorized")
+                            || e.message.go_lower().contains("unauthorized")
+                    })
+                });
+            if cid != id || !(unauthorized || wrapped_auth) {
                 return true;
             }
             changed = true;
-            let Some((end, kind)) = c.quota_block(now) else {
+            if c.auth_until.take().is_some() {
+                if let Some(own) = &mut c.covered {
+                    own.auth_until = None;
+                    own.error = None;
+                }
+                let live_quota = c.quota_block(now).is_some();
+                if wrapped_auth && !live_quota {
+                    c.credential = false;
+                    c.quota = false;
+                    c.quota_kind = None;
+                    c.level = 0;
+                }
+                if unauthorized || !live_quota {
+                    c.status = 0;
+                    c.error = c.quota_kind.map_or("", |k| k.reason).into();
+                    c.since = SystemTime::now();
+                }
+                return c.retry_at() > now || live_quota;
+            }
+            let Some(mut block) = c.quota_block(now) else {
                 return false;
             };
-            c.quota = true;
-            c.quota_kind = Some(kind);
-            c.quota_under = None;
-            c.deadline = c.deadline.max(end);
-            c.status = kind.status;
+            block.deadline = c.deadline.max(block.deadline);
+            c.promote_quota(block);
+            c.status = block.kind.status;
             // Go clears `LastError` and puts the quota reason in a status message that
             // names the failure.
             if error.contains("unauthorized") {
-                c.error = kind.reason.into();
+                c.error = block.kind.reason.into();
             }
             true
         });
@@ -2121,6 +2666,11 @@ mod tests {
         let now = Instant::now();
         let cooldown = |status: u16, error: &str| Cooldown {
             deadline: now + Duration::from_secs(600),
+            turn_until: None,
+            auth_until: None,
+            force_until: None,
+            covered: None,
+            last_turn: false,
             level: 0,
             status,
             quota: false,
@@ -2453,6 +3003,1074 @@ mod tests {
 
     fn entry<'a>(s: &'a Scheduler, c: &Credential, model: &str) -> &'a Cooldown {
         &s.cooldowns[&(c.id.clone(), model.to_owned())]
+    }
+
+    fn codex(id: &str) -> Credential {
+        let mut c = cred(id, serde_json::json!({}));
+        c.provider = "codex".into();
+        c
+    }
+
+    /// A Codex turn limit (`turn_rate_limit_exceeded`) with `hint` as its Retry-After.
+    fn turn(hint: Option<u64>) -> Outcome {
+        let mut e = ExecError::local(
+            429,
+            FailureScope::Model,
+            r#"{"error":{"code":"turn_rate_limit_exceeded"}}"#,
+        );
+        e.retry_after = hint.map(secs);
+        Outcome::Failure(e)
+    }
+
+    /// Go v8.1.31 `applyCredentialResult`: only a zero retry clears a live wait.
+    #[test]
+    fn codex_turn_limits_keep_live_deadlines_and_quota() {
+        let c = codex("a");
+        let p = Policy::default();
+        let now = Instant::now();
+        let mut s = Scheduler::default();
+        s.record(&c, "m", &turn(Some(30)), &p, now);
+        assert_eq!(s.wait(&c, "m", now), Some(secs(30)));
+        assert!(!entry(&s, &c, "m").quota, "no quota state");
+        assert!(s.transient_wait(&c, "m", now));
+        s.record(&c, "m", &turn(Some(0)), &p, now);
+        assert_eq!(s.wait(&c, "m", now), None, "a zero hint clears the turn's deadline");
+        assert!(s.transient_wait(&c, "m", now), "the failure is still recorded");
+
+        let unavailable = Outcome::Failure(ExecError::local(503, FailureScope::Model, "unavailable"));
+        for first in [turn(Some(60)), unavailable] {
+            let mut s = Scheduler::default();
+            s.record(&c, "m", &first, &p, now);
+            let at = now + secs(1);
+            s.record(&c, "m", &turn(Some(1)), &p, at);
+            assert_eq!(s.wait(&c, "m", at), Some(secs(59)));
+            s.record(&c, "m", &turn(Some(0)), &p, at);
+            assert_eq!(s.wait(&c, "m", at), None);
+        }
+
+        let mut s = Scheduler::default();
+        s.record(&c, "m", &hinted(FailureScope::Model, secs(20 * MIN)), &p, now);
+        s.record(&c, "m", &turn(Some(0)), &p, now);
+        assert_eq!(s.wait(&c, "m", now), Some(secs(20 * MIN)), "the quota deadline stays");
+        assert!(!s.transient_wait(&c, "m", now), "a live quota keeps the retry floor");
+        s.record(&c, "m", &turn(Some(5)), &p, now);
+        assert_eq!(s.wait(&c, "m", now), Some(secs(20 * MIN)));
+
+        // Turn limits between quota 429s leave the quota backoff where it was.
+        let mut s = Scheduler::default();
+        let mut at = now;
+        for _ in 0..3 {
+            s.record(&c, "m", &unhinted(FailureScope::Model), &p, at);
+            at += s.wait(&c, "m", at).unwrap();
+        }
+        assert_eq!(entry(&s, &c, "m").level, 3);
+        s.record(&c, "m", &turn(Some(1)), &p, at);
+        s.record(&c, "m", &turn(Some(1)), &p, at);
+        at += secs(2);
+        s.record(&c, "m", &unhinted(FailureScope::Model), &p, at);
+        assert_eq!(entry(&s, &c, "m").level, 4, "backoff continues from level 3");
+        assert_eq!(s.wait(&c, "m", at), Some(secs(8)));
+
+        // With transient cooldowns off, a turn limit still leaves a live quota alone.
+        let off = Policy {
+            transient_error_cooldown_seconds: -1,
+            ..Policy::default()
+        };
+        let mut s = Scheduler::default();
+        s.record(&c, "m", &hinted(FailureScope::Model, secs(20 * MIN)), &off, now);
+        s.record(&c, "m", &turn(Some(5)), &off, now);
+        assert_eq!(s.wait(&c, "m", now), Some(secs(20 * MIN)));
+    }
+
+    #[test]
+    fn zero_turn_respects_a_forced_retry_until_it_expires() {
+        let mut c = cred(
+            "a",
+            serde_json::json!({"request_scoped_errors":[
+                {"status":503,"match":["forced"],"action":"continue-and-cooldown"}
+            ]}),
+        );
+        c.provider = "codex".into();
+        let p = Policy::default();
+        let (now, wall) = (Instant::now(), SystemTime::now());
+        let mut error = ExecError::local(503, FailureScope::Model, "forced");
+        error.retry_after = Some(secs(300));
+        let mut live = Scheduler::default();
+        live.record(&c, "m", &Outcome::Failure(error), &p, now);
+        let mut restored = Scheduler::default();
+        let saved = &live.records(&c, now, wall)[0];
+        assert!(saved.force_cooldown_evaluated);
+        assert!(restored.restore(&c, saved, true, p.max_trusted_cooldown, now, wall));
+        for s in [&mut live, &mut restored] {
+            s.record(&c, "m", &turn(Some(0)), &p, now + secs(1));
+            assert_eq!(s.wait(&c, "m", now + secs(1)), Some(secs(299)));
+            s.record(&c, "m", &turn(Some(60)), &p, now + secs(290));
+            s.record(&c, "m", &turn(Some(0)), &p, now + secs(301));
+            assert_eq!(s.wait(&c, "m", now + secs(301)), None);
+        }
+    }
+
+    #[test]
+    fn codex_503_and_quota_keep_separate_deadlines_in_either_order() {
+        let c = codex("a");
+        let p = Policy::default();
+        let (now, wall) = (Instant::now(), SystemTime::now());
+        let mut busy = ExecError::local(503, FailureScope::Model, "busy");
+        busy.retry_after = Some(secs(300));
+        let busy = Outcome::Failure(busy);
+        let quota = hinted(FailureScope::Model, secs(10));
+        for (first, second, retry, recover) in [(&busy, &quota, 300, 11), (&quota, &busy, 301, 10)] {
+            let mut s = Scheduler::default();
+            s.record(&c, "m", first, &p, now);
+            s.record(&c, "m", second, &p, now + secs(1));
+            let record = &s.records(&c, now + secs(1), wall + secs(1))[0];
+            assert_eq!(record.next_retry_after, Some(wall + secs(retry)));
+            assert_eq!(record.quota.next_recover_at, Some(wall + secs(recover)));
+            let mut restored = Scheduler::default();
+            assert!(restored.restore(&c, record, true, p.max_trusted_cooldown, now, wall));
+            for s in [&mut s, &mut restored] {
+                let at = now + secs(15);
+                assert_eq!(s.wait(&c, "m", at), Some(secs(retry - 15)));
+                s.record(&c, "m", &turn(Some(0)), &p, at);
+                assert_eq!(s.wait(&c, "m", at), None);
+            }
+        }
+        let mut s = Scheduler::default();
+        s.record(&c, "", &busy, &p, now);
+        assert_eq!(s.wait(&c, "m", now), Some(secs(300)));
+        s.record(&c, "", &turn(Some(0)), &p, now + secs(1));
+        assert_eq!(s.wait(&c, "m", now + secs(1)), None);
+    }
+
+    /// Go keeps `ModelState.Quota` under a turn limit (conductor_issue7017_review_r1_test.go
+    /// `TestIssue7017TransientZeroHintKeepsQuotaDeadline`): the next unhinted quota 429 and
+    /// a restart reuse its deadline and level. Disabled transient cooldowns still record
+    /// the turn limit, and a forced-cooldown rule takes it off the transient path.
+    #[test]
+    fn codex_turn_limits_keep_the_quota_they_answer() {
+        let c = codex("a");
+        let p = Policy::default();
+        let now = Instant::now();
+        let wall = SystemTime::now();
+        let mut s = Scheduler::default();
+        let mut at = now;
+        s.record(&c, "m", &unhinted(FailureScope::Model), &p, at);
+        at += s.wait(&c, "m", at).unwrap();
+        s.record(&c, "m", &unhinted(FailureScope::Model), &p, at);
+        let quota_wait = s.wait(&c, "m", at).unwrap();
+        assert_eq!(entry(&s, &c, "m").level, 2);
+        s.record(&c, "m", &turn(Some(0)), &p, at);
+        assert_eq!(s.wait(&c, "m", at), Some(quota_wait));
+        let saved = s.records(&c, at, wall);
+        assert_eq!(saved.len(), 1);
+        assert!(saved[0].quota.exceeded, "{saved:?}");
+        assert_eq!(saved[0].quota.next_recover_at, Some(wall + quota_wait));
+        assert_eq!(saved[0].quota.backoff_level, 2);
+        let mut restored = Scheduler::default();
+        assert!(restored.restore(&c, &saved[0], true, p.max_trusted_cooldown, at, wall));
+        assert_eq!(restored.wait(&c, "m", at), Some(quota_wait));
+        assert_eq!(entry(&restored, &c, "m").level, 2);
+        s.record(&c, "m", &unhinted(FailureScope::Model), &p, at);
+        assert_eq!(s.wait(&c, "m", at), Some(quota_wait));
+        assert!(entry(&s, &c, "m").quota);
+        assert_eq!(entry(&s, &c, "m").level, 2);
+
+        let off = Policy {
+            transient_error_cooldown_seconds: -1,
+            ..Policy::default()
+        };
+        let mut s = Scheduler::default();
+        s.record(&c, "m", &unhinted(FailureScope::Model), &off, now);
+        let at = now + s.wait(&c, "m", now).unwrap();
+        s.record(&c, "m", &turn(None), &off, at);
+        assert_eq!(s.wait(&c, "m", at), None);
+        assert!(s.transient_wait(&c, "m", at));
+        s.record(&c, "m", &unhinted(FailureScope::Model), &off, at);
+        assert_eq!(entry(&s, &c, "m").level, 2, "backoff continues from level 1");
+
+        // A forced-cooldown rule replaces the transient code: the quota path, with the
+        // 10 s floor under the zero hint.
+        let mut forced = cred(
+            "f",
+            serde_json::json!({"request_scoped_errors":[{"status":429,"match":["turn_rate_limit_exceeded"],"action":"continue-and-cooldown"}]}),
+        );
+        forced.provider = "codex".into();
+        let mut s = Scheduler::default();
+        s.record(&forced, "m", &turn(Some(0)), &p, now);
+        assert_eq!(s.wait(&forced, "m", now), Some(secs(10)));
+        assert!(entry(&s, &forced, "m").quota);
+        assert!(!s.transient_wait(&forced, "m", now));
+    }
+
+    /// The new Codex and xAI hints stay within max-trusted-cooldown wherever they set a
+    /// non-quota deadline.
+    #[test]
+    fn new_codex_and_xai_hints_are_capped() {
+        let p = Policy::default();
+        let now = Instant::now();
+        let failure = |status: u16, body: &str| {
+            let mut e = ExecError::local(status, FailureScope::Model, body);
+            e.retry_after = Some(secs(2 * H));
+            Outcome::Failure(e)
+        };
+        for (provider, status, body) in [
+            (
+                "codex",
+                502,
+                r#"{"error":{"code":"model_not_found","message":"no such model"}}"#,
+            ),
+            ("codex", 404, r#"{"error":{"message":"gone"}}"#),
+            ("xai", 503, r#"{"error":{"message":"overloaded"}}"#),
+        ] {
+            let mut c = cred(provider, serde_json::json!({}));
+            c.provider = provider.into();
+            let mut s = Scheduler::default();
+            s.record(&c, "m", &failure(status, body), &p, now);
+            assert_eq!(
+                s.wait(&c, "m", now),
+                Some(p.max_trusted_cooldown),
+                "{provider} {status}"
+            );
+        }
+        let mut s = Scheduler::default();
+        s.record(&codex("t"), "m", &turn(Some(2 * H)), &p, now);
+        assert_eq!(s.wait(&codex("t"), "m", now), Some(p.max_trusted_cooldown), "turn");
+    }
+
+    /// A turn limit's deadline never becomes the quota's: a quota 429 or a restart finds
+    /// the quota it kept, deadline, level, stated reset and probe state as they were.
+    /// With the bound off, a restart applies the whole stated reset at once.
+    #[test]
+    fn codex_turn_limits_never_become_the_quota() {
+        let c = codex("a");
+        let p = Policy::default();
+        let now = Instant::now();
+        let wall = SystemTime::now();
+        // A 10 s quota under a 60 s turn: a later quota 429 reuses the quota's
+        // recovery time without shortening the effective retry.
+        let mut s = Scheduler::default();
+        s.record(&c, "m", &hinted(FailureScope::Model, secs(10)), &p, now);
+        s.record(&c, "m", &turn(Some(60)), &p, now);
+        assert_eq!(s.wait(&c, "m", now), Some(secs(60)));
+        let saved = s.records(&c, now, wall);
+        assert_eq!(saved[0].next_retry_after, Some(wall + secs(60)));
+        assert_eq!(saved[0].quota.next_recover_at, Some(wall + secs(10)));
+        assert_eq!(saved[0].last_error.as_ref().unwrap().code, TRANSIENT_CODE);
+        let mut restored = Scheduler::default();
+        assert!(restored.restore(&c, &saved[0], true, p.max_trusted_cooldown, now, wall));
+        assert_eq!(restored.wait(&c, "m", now), Some(secs(60)));
+        assert!(restored.transient_wait(&c, "m", now + secs(11)));
+        let at = now + secs(1);
+        for s in [&mut s, &mut restored] {
+            s.record(&c, "m", &turn(Some(0)), &p, at);
+            assert_eq!(
+                s.wait(&c, "m", at),
+                Some(secs(59)),
+                "a live quota makes the retry nonzero"
+            );
+            s.record(&c, "m", &unhinted(FailureScope::Model), &p, at);
+            assert_eq!(s.wait(&c, "m", at), Some(secs(59)));
+            assert_eq!(
+                s.records(&c, at, wall + secs(1))[0].quota.next_recover_at,
+                Some(wall + secs(10))
+            );
+            assert!(!s.transient_wait(&c, "m", now + secs(11)));
+        }
+
+        // A 6 h stated reset bounded to a 1 h probe; a turn outlives the window only once
+        // it ended.
+        let cap = p.max_trusted_cooldown;
+        let mut s = Scheduler::default();
+        s.record(&c, "m", &hinted(FailureScope::Model, secs(6 * H)), &p, now);
+        let ended = now + cap + secs(1);
+        s.record(&c, "m", &turn(Some(30 * MIN)), &p, ended);
+        assert_eq!(s.wait(&c, "m", ended), Some(secs(30 * MIN)));
+        let saved = s.records(&c, ended, wall);
+        assert_eq!(saved[0].next_retry_after, Some(wall + secs(30 * MIN)));
+        assert_eq!(saved[0].quota.next_recover_at, Some(wall + secs(5 * H) - secs(1)));
+        assert_eq!(saved[0].quota.trust_bound_at, Some(wall));
+        assert_eq!(saved[0].quota.trust_windows, Some(1));
+        let mut restored = Scheduler {
+            generation: 7,
+            ..Scheduler::default()
+        };
+        assert!(restored.restore(&c, &saved[0], true, cap, ended, wall));
+        assert!(
+            entry(&restored, &c, "m").newer_than(7),
+            "newer than every lease in flight"
+        );
+        // The turn's end releases one probe of the ended window, which keeps its reset.
+        let after = ended + secs(30 * MIN + 1);
+        for (s, stated) in [(&s, now + secs(6 * H)), (&restored, ended + secs(5 * H) - secs(1))] {
+            assert_eq!(s.wait(&c, "m", after), None);
+            let state = entry(s, &c, "m");
+            assert!(state.trust.bounded);
+            assert_eq!(state.trust.stated, Some(stated));
+            assert_eq!(state.trust.window, Some(0));
+        }
+        // With the bound off, a fresh pick right after the restart waits for the whole
+        // stated reset, from this record and from Go's (no trust fields).
+        let mut go = saved[0].clone();
+        go.turn_until = None;
+        go.quota.trust_windows = None;
+        go.quota.trust_bound_at = None;
+        for record in [&saved[0], &go] {
+            let mut unbounded = Scheduler::default();
+            assert!(unbounded.restore(&c, record, true, Duration::ZERO, ended, wall));
+            assert_eq!(unbounded.wait(&c, "m", ended), Some(secs(5 * H) - secs(1)));
+        }
+        // Go's record with the bound on gets the first bound.
+        let mut bounded = Scheduler::default();
+        assert!(bounded.restore(&c, &go, true, cap, ended, wall));
+        assert_eq!(bounded.wait(&c, "m", ended), Some(cap));
+    }
+
+    /// A restart keeps what the turn outlived: an ended quota's backoff level, and a
+    /// Cloudflare challenge's kind.
+    #[test]
+    fn codex_turn_limits_keep_the_ended_quota_through_restart() {
+        let c = codex("a");
+        let p = Policy::default();
+        let now = Instant::now();
+        let wall = SystemTime::now();
+        let mut s = Scheduler::default();
+        let mut at = now;
+        for _ in 0..3 {
+            s.record(&c, "m", &unhinted(FailureScope::Model), &p, at);
+            at += s.wait(&c, "m", at).unwrap();
+        }
+        s.record(&c, "m", &turn(Some(30)), &p, at);
+        let saved = s.records(&c, at, wall);
+        assert_eq!(saved[0].quota.backoff_level, 3);
+        let mut restored = Scheduler::default();
+        assert!(restored.restore(&c, &saved[0], true, p.max_trusted_cooldown, at, wall));
+        let later = at + secs(31);
+        restored.record(&c, "m", &unhinted(FailureScope::Model), &p, later);
+        assert_eq!(restored.wait(&c, "m", later), Some(secs(8)), "level 4, not 1");
+
+        let mut s = Scheduler::default();
+        let challenge = Outcome::Failure(ExecError::local(403, FailureScope::Model, "cloudflare challenge"));
+        s.record(&c, "m", &challenge, &p, now);
+        s.record(&c, "m", &turn(Some(5 * MIN)), &p, now);
+        let saved = s.records(&c, now, wall);
+        assert_eq!(saved[0].quota.reason, "cloudflare challenge");
+        let mut restored = Scheduler::default();
+        assert!(restored.restore(&c, &saved[0], true, p.max_trusted_cooldown, now, wall));
+        let state = entry(&restored, &c, "m");
+        assert_eq!(
+            (state.status, state.quota_kind.map(|k| (k.status, k.reason))),
+            (429, Some((403, "cloudflare challenge")))
+        );
+    }
+
+    /// Go propagates the credential quota without changing the sibling's last error.
+    #[test]
+    fn credential_quotas_expire_independently_of_sibling_turns() {
+        let c = codex("a");
+        let p = Policy::default();
+        let now = Instant::now();
+        let wall = SystemTime::now();
+        let mut s = Scheduler::default();
+        s.record(&c, "sibling", &turn(Some(60)), &p, now);
+        s.record(&c, "m", &hinted(FailureScope::Credential, secs(10)), &p, now);
+        assert!(!s.transient_wait(&c, "sibling", now));
+        let saved = s.records(&c, now, wall);
+        let sibling = saved.iter().find(|r| r.model == "sibling").unwrap();
+        assert_eq!(sibling.quota.next_recover_at, Some(wall + secs(10)));
+        assert_eq!(sibling.last_error.as_ref().unwrap().code, TRANSIENT_CODE);
+        assert_eq!(sibling.quota.reason, "credential_quota");
+        // Go's pinned verification releases the reporter, then restores
+        // siblings from independent_state rather than next_retry_after.
+        let reporter = saved.iter().find(|r| r.model == "m").unwrap();
+        assert!(reporter.credential_quota_propagated && reporter.independent_state.is_none());
+        let independent = sibling.independent_state.as_ref().unwrap();
+        assert_eq!(independent.next_retry_after, Some(wall + secs(60)));
+        assert_eq!(independent.last_error, sibling.last_error);
+        assert_eq!(
+            sibling.independent_non_auth_non_quota_cooldown_until,
+            independent.next_retry_after
+        );
+        let mut restored = Scheduler::default();
+        assert!(restored.restore(&c, sibling, true, p.max_trusted_cooldown, now, wall));
+        assert!(entry(&restored, &c, "sibling").quota);
+        for s in [&mut s, &mut restored] {
+            s.record(&c, "sibling", &turn(Some(0)), &p, now + secs(5));
+            let saved = s.records(&c, now + secs(5), wall + secs(5));
+            let sibling = saved.iter().find(|r| r.model == "sibling").unwrap();
+            assert!(sibling.independent_state.is_none());
+            let at = now + secs(15);
+            assert_eq!(s.wait(&c, "sibling", at), Some(secs(45)));
+            assert!(s.transient_wait(&c, "sibling", at));
+            s.record(&c, "sibling", &turn(Some(0)), &p, at);
+            assert_eq!(s.wait(&c, "sibling", at), None);
+        }
+
+        let mut record = sibling.clone();
+        record.last_error.as_mut().unwrap().code = TRANSIENT_CODE.into();
+        record.quota = Default::default();
+        let other = cred("o", serde_json::json!({}));
+        let mut restored = Scheduler::default();
+        assert!(restored.restore(&other, &record, true, p.max_trusted_cooldown, now, wall));
+        assert!(
+            !restored.transient_wait(&other, "sibling", now),
+            "not a Codex credential"
+        );
+    }
+
+    #[test]
+    fn turn_during_credential_quota_keeps_the_outer_wait_until_the_next_failure() {
+        let c = codex("one");
+        let p = Policy::default();
+        let now = Instant::now();
+        let a = ("a", &turn(Some(300)));
+        let b = ("b", &hinted(FailureScope::Credential, secs(10)));
+        for (first, second, end) in [(b, a, 301), (a, b, 300)] {
+            let mut s = Scheduler::default();
+            let picked = s.generation;
+            let dispatched = [s.dispatch(), s.dispatch(), s.dispatch(), s.dispatch()];
+            for (i, (model, result)) in [first, second, ("a", &turn(Some(0)))].into_iter().enumerate() {
+                s.record_dispatched(&c, model, result, &p, picked, dispatched[i], now + secs(i as u64));
+            }
+            let at = now + secs(15);
+            assert_eq!(s.wait(&c, "b", at), None);
+            assert_eq!(s.wait(&c, "a", at), Some(secs(end - 15)));
+            assert_eq!(s.wait(&c, "a", now + secs(end)), None);
+            s.record_dispatched(&c, "a", &turn(Some(1)), &p, picked, dispatched[3], at);
+            assert_eq!(s.wait(&c, "a", at), Some(secs(1)));
+            assert_eq!(s.wait(&c, "a", at + secs(1)), None);
+        }
+    }
+
+    #[test]
+    fn account_verification_restores_the_siblings_own_quota_and_turn() {
+        let c = codex("a");
+        let p = Policy::default();
+        let (now, wall) = (Instant::now(), SystemTime::now());
+        let mut s = Scheduler::default();
+        s.record(&c, "a", &hinted(FailureScope::Model, secs(300)), &p, now);
+        s.record(&c, "a", &turn(Some(60)), &p, now + secs(1));
+        s.record(&c, "b", &hinted(FailureScope::Credential, secs(30)), &p, now + secs(2));
+        let saved = s.records(&c, now, wall);
+        let sibling = saved.iter().find(|r| r.model == "a").unwrap();
+        let independent = sibling.independent_state.as_ref().unwrap();
+        assert_eq!(independent.quota.next_recover_at, Some(wall + secs(300)));
+        assert_eq!(independent.next_retry_after, Some(wall + secs(300)));
+        assert_eq!(
+            sibling.independent_non_auth_non_quota_cooldown_until,
+            Some(wall + secs(61))
+        );
+    }
+
+    #[test]
+    fn credential_quota_keeps_the_reporting_models_longer_retry() {
+        let c = codex("a");
+        let p = Policy::default();
+        let now = Instant::now();
+        let wall = SystemTime::now();
+        let mut s = Scheduler::default();
+        s.record(&c, "m", &turn(Some(60)), &p, now);
+        s.record(&c, "m", &hinted(FailureScope::Credential, secs(10)), &p, now);
+        let saved = s.records(&c, now, wall);
+        let own = saved.iter().find(|r| r.model == "m").unwrap();
+        assert_eq!(own.next_retry_after, Some(wall + secs(60)));
+        assert_eq!(own.quota.next_recover_at, Some(wall + secs(10)));
+        assert_eq!(own.quota.reason, "quota");
+        assert_ne!(own.last_error.as_ref().unwrap().code, TRANSIENT_CODE);
+        s.record(&c, "m", &turn(Some(0)), &p, now + secs(15));
+        assert_eq!(s.wait(&c, "m", now + secs(15)), None);
+    }
+
+    #[test]
+    fn reused_credential_quota_replaces_only_the_reporters_turn_error() {
+        let c = codex("a");
+        let p = Policy::default();
+        let now = Instant::now();
+        let wall = SystemTime::now();
+        for wait in [10, 2 * H] {
+            let mut s = Scheduler::default();
+            s.record(&c, "a", &turn(Some(60)), &p, now);
+            s.record(&c, "b", &hinted(FailureScope::Credential, secs(wait)), &p, now);
+            let repeat = if wait == 10 {
+                unhinted(FailureScope::Credential)
+            } else {
+                hinted(FailureScope::Credential, secs(wait))
+            };
+            s.record(&c, "a", &repeat, &p, now + secs(1));
+            let saved = s.records(&c, now, wall);
+            let own = saved.iter().find(|r| r.model == "a").unwrap();
+            assert_eq!(own.quota.reason, "quota");
+            assert_eq!(own.next_retry_after, Some(wall + secs(wait.clamp(60, H))));
+            assert_ne!(own.last_error.as_ref().unwrap().code, TRANSIENT_CODE);
+            assert!(!s.transient_wait(&c, "a", now + secs(wait + 2)));
+        }
+    }
+
+    #[test]
+    fn refresh_checks_the_error_covered_by_a_credential_quota() {
+        let c = codex("a");
+        let p = Policy::default();
+        let (now, wall) = (Instant::now(), SystemTime::now());
+        let auth = Outcome::Failure(ExecError::local(401, FailureScope::Model, "unauthorized"));
+        let turn = turn(Some(60));
+        for (first, second, end) in [(&auth, &turn, 1800), (&turn, &auth, 60)] {
+            let mut live = Scheduler::default();
+            live.record(&c, "a", first, &p, now);
+            live.record(&c, "a", second, &p, now + secs(1));
+            live.record(&c, "a", &hinted(FailureScope::Credential, secs(10)), &p, now + secs(2));
+            let mut restored = Scheduler::default();
+            for record in live.records(&c, now, wall) {
+                assert!(restored.restore(&c, &record, true, p.max_trusted_cooldown, now, wall));
+            }
+            for s in [&mut live, &mut restored] {
+                s.clear_unauthorized(&c.id, now + secs(5));
+                assert_eq!(s.wait(&c, "a", now + secs(5)), Some(secs(end - 5)));
+            }
+        }
+    }
+
+    #[test]
+    fn credential_quota_does_not_absorb_a_401() {
+        let c = codex("a");
+        let p = Policy::default();
+        let now = Instant::now();
+        let wall = SystemTime::now();
+        let auth = Outcome::Failure(ExecError::local(401, FailureScope::Model, "unauthorized"));
+        for (reporter, turn_wait) in [("a", 0), ("a", 60), ("b", 0), ("b", 60)] {
+            for elapsed in [5, 15] {
+                let mut s = Scheduler::default();
+                s.record(&c, "a", &turn(Some(turn_wait)), &p, now);
+                s.record(&c, "a", &auth, &p, now);
+                s.record(&c, reporter, &hinted(FailureScope::Credential, secs(10)), &p, now);
+                let mut restored = Scheduler::default();
+                for record in s.records(&c, now, wall) {
+                    assert!(restored.restore(&c, &record, true, p.max_trusted_cooldown, now, wall));
+                }
+                let at = now + secs(elapsed);
+                for s in [&mut s, &mut restored] {
+                    assert_eq!(s.wait(&c, "a", at), Some(AUTH_WAIT - secs(elapsed)));
+                    assert!(s.clear_unauthorized(&c.id, at));
+                    assert_eq!(s.wait(&c, "a", at), turn_wait.max(10).checked_sub(elapsed).map(secs));
+                    if elapsed == 5 {
+                        assert_eq!(entry(s, &c, "a").status, if reporter == "a" { 429 } else { 0 });
+                    } else if turn_wait > 0 {
+                        let saved = s.records(&c, at, wall + secs(elapsed));
+                        assert_eq!(saved.len(), 1);
+                        assert_eq!(saved[0].quota, Default::default());
+                        assert!(saved[0].last_error.is_none());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn go_wrapped_turn_survives_the_credential_quota() {
+        let c = codex("a");
+        let now = Instant::now();
+        let record: crate::cooldown_store::Record = serde_json::from_str(
+            r#"{
+            "model":"a", "last_error":{"http_status":429,"code":"transient_rate_limit"},
+            "updated_at":"2026-12-20T00:00:02Z", "next_retry_after":"2026-12-20T00:05:02Z",
+            "quota":{"exceeded":true,"reason":"credential_quota","next_recover_at":"2026-12-20T00:00:11Z"},
+            "non_quota_cooldown_until":"2026-12-20T00:00:30Z",
+            "non_auth_non_quota_cooldown_until":"2026-12-20T00:00:30Z",
+            "independent_non_quota_cooldown_until":"2026-12-20T00:05:02Z",
+            "independent_non_auth_non_quota_cooldown_until":"2026-12-20T00:05:02Z"
+        }"#,
+        )
+        .unwrap();
+        let wall = record.updated_at.unwrap();
+        for (cap, wait) in [(H, 300), (60, 60)] {
+            let mut s = Scheduler::default();
+            assert!(s.restore(&c, &record, true, secs(cap), now, wall));
+            assert_eq!(s.wait(&c, "a", now + secs(30)), Some(secs(wait - 30)));
+            assert!(!s.quota_cooling(&c, "a", now + secs(9)));
+            assert_eq!(s.wait(&c, "a", now + secs(wait)), None);
+        }
+    }
+
+    #[test]
+    fn go_turn_after_a_401_keeps_only_the_non_quota_auth_wait() {
+        let c = codex("a");
+        let now = Instant::now();
+        let mut record: crate::cooldown_store::Record = serde_json::from_str(
+            r#"{
+            "model":"m", "last_error":{"http_status":429,"code":"transient_rate_limit"},
+            "updated_at":"2026-12-20T00:00:01Z", "next_retry_after":"2026-12-20T00:30:00Z",
+            "non_quota_cooldown_until":"2026-12-20T00:30:00Z",
+            "non_auth_non_quota_cooldown_until":"2026-12-20T00:01:01Z"
+        }"#,
+        )
+        .unwrap();
+        let wall = record.updated_at.unwrap();
+        for quota in [false, true] {
+            if quota {
+                record.next_retry_after = Some(wall + secs(6 * H));
+                record.quota.exceeded = true;
+                record.quota.next_recover_at = record.next_retry_after;
+            }
+            let mut s = Scheduler::default();
+            assert!(s.restore(&c, &record, true, secs(5 * MIN), now, wall));
+            assert_eq!(s.wait(&c, "m", now), Some(AUTH_WAIT - secs(1)));
+            let saved = &s.records(&c, now, wall)[0];
+            assert_eq!(saved.auth_until, Some(wall + AUTH_WAIT - secs(1)));
+            assert_eq!(saved.turn_until, Some(wall + secs(60)));
+            // Go clears a current or wrapped 401, not a later turn error.
+            assert!(!s.clear_unauthorized(&c.id, now));
+            assert_eq!(s.wait(&c, "m", now), Some(AUTH_WAIT - secs(1)));
+        }
+    }
+
+    #[test]
+    fn go_fixed_policy_waits_survive_restore_but_hints_stay_bounded() {
+        let c = codex("a");
+        let now = Instant::now();
+        // Relevant fields from Go v8.1.31 FileCooldownStateStore.Save.
+        let mut record: crate::cooldown_store::Record = serde_json::from_str(
+            r#"{
+            "model":"m", "last_error":{"http_status":404,"message":"missing"},
+            "updated_at":"2026-12-20T00:00:00Z", "next_retry_after":"2026-12-20T12:00:00Z",
+            "non_auth_non_quota_cooldown_until":"2026-12-20T12:00:00Z"
+        }"#,
+        )
+        .unwrap();
+        let wall = record.updated_at.unwrap() + secs(MIN);
+        let mut s = Scheduler::default();
+        assert!(s.restore(&c, &record, true, secs(H), now, wall));
+        assert_eq!(s.wait(&c, "m", now), Some(secs(12 * H - MIN)));
+        record.quota.exceeded = true;
+        record.quota.next_recover_at = Some(wall + secs(2 * H));
+        let mut s = Scheduler::default();
+        assert!(s.restore(&c, &record, true, secs(H), now, wall));
+        assert_eq!(s.wait(&c, "m", now), Some(secs(12 * H - MIN)));
+        assert_eq!(entry(&s, &c, "m").deadline, now + secs(H));
+        record.quota = Default::default();
+        let mut missing = record.clone();
+        let error = missing.last_error.as_mut().unwrap();
+        error.http_status = 400;
+        error.message = r#"{"error":{"type":"invalid_request_error","code":"model_not_found"}}"#.into();
+        let mut s = Scheduler::default();
+        assert!(s.restore(&c, &missing, true, secs(H), now, wall));
+        assert_eq!(s.wait(&c, "m", now), Some(secs(12 * H - MIN)));
+        for (status, hours) in [(400, 12), (404, 2), (503, 12)] {
+            record.last_error.as_mut().unwrap().http_status = status;
+            record.next_retry_after = Some(record.updated_at.unwrap() + secs(hours * H));
+            record.non_auth_non_quota_cooldown_until = record.next_retry_after;
+            let mut s = Scheduler::default();
+            assert!(s.restore(&c, &record, true, secs(H), now, wall));
+            assert_eq!(s.wait(&c, "m", now), Some(secs(H)));
+        }
+        for (status, minutes, expected) in [(402, 30, 29), (403, 30, 29), (403, 31, 5), (503, 30, 5)] {
+            record.last_error.as_mut().unwrap().http_status = status;
+            record.next_retry_after = Some(record.updated_at.unwrap() + secs(minutes * MIN));
+            record.non_auth_non_quota_cooldown_until = record.next_retry_after;
+            let mut s = Scheduler::default();
+            assert!(s.restore(&c, &record, true, secs(5 * MIN), now, wall));
+            assert_eq!(s.wait(&c, "m", now), Some(secs(expected * MIN)));
+        }
+        // A newer quota can leave the 403 only in non_quota_failure.
+        let mut record: crate::cooldown_store::Record = serde_json::from_str(
+            r#"{
+            "model":"m", "last_error":{"http_status":429},
+            "updated_at":"2026-12-20T00:00:01Z", "next_retry_after":"2026-12-20T00:30:00Z",
+            "quota":{"exceeded":true,"next_recover_at":"2026-12-20T00:00:11Z"},
+            "non_auth_non_quota_cooldown_until":"2026-12-20T00:30:00Z",
+            "non_quota_failure":{"at":"2026-12-20T00:00:00Z","error":{"http_status":403}}
+        }"#,
+        )
+        .unwrap();
+        let mut s = Scheduler::default();
+        assert!(s.restore(&c, &record, true, secs(5 * MIN), now, wall));
+        assert_eq!(s.wait(&c, "m", now), Some(secs(29 * MIN)));
+        // A longer independent hint must not hide the fixed outer wait.
+        record.independent_non_auth_non_quota_cooldown_until = Some(wall + secs(24 * H));
+        record.next_retry_after = record.independent_non_auth_non_quota_cooldown_until;
+        for (cap, minutes) in [(5, 29), (0, 24 * 60)] {
+            let mut s = Scheduler::default();
+            assert!(s.restore(&c, &record, true, secs(cap * MIN), now, wall));
+            assert_eq!(s.wait(&c, "m", now), Some(secs(minutes * MIN)));
+        }
+    }
+
+    /// When a turn outlives a bounded window, a stale quota answer must not roll
+    /// the window back to its pre-probe generation.
+    #[test]
+    fn stale_answers_leave_the_probe_after_a_turn_limit() {
+        let c = codex("a");
+        let p = Policy::default();
+        let now = Instant::now();
+        let mut s = Scheduler::default();
+        s.record(&c, "m", &hinted(FailureScope::Model, secs(6 * H)), &p, now);
+        let end = now + p.max_trusted_cooldown;
+        s.record(&c, "m", &turn(Some(5)), &p, end);
+        let stale = s.generation;
+        let after = end + secs(6);
+        s.reserve_probe(&c, "m", after);
+        let reserved = entry(&s, &c, "m").trust;
+        assert!(reserved.probe.is_some());
+        for answer in [
+            unhinted(FailureScope::Model),
+            turn(Some(50)),
+            hinted(FailureScope::Credential, secs(10)),
+        ] {
+            s.record_picked(&c, "m", &answer, &p, stale, after);
+            assert_eq!(entry(&s, &c, "m").trust, reserved);
+            assert_eq!(s.wait(&c, "m", after), Some(PROBE_HOLD));
+        }
+        assert_eq!(s.wait(&c, "other", after), Some(secs(10)));
+        assert!(s.wait(&c, "m", after + secs(11)).is_some());
+    }
+
+    #[test]
+    fn turn_recovers_the_bounded_quota_under_a_401() {
+        let c = codex("a");
+        let p = Policy {
+            max_trusted_cooldown: secs(10 * MIN),
+            ..Policy::default()
+        };
+        let (now, wall) = (Instant::now(), SystemTime::now());
+        let unauthorized = Outcome::Failure(ExecError::local(401, FailureScope::Model, "unauthorized"));
+        for clear in [false, true] {
+            let mut s = Scheduler::default();
+            s.record(&c, "m", &unhinted(FailureScope::Model), &p, now - secs(2));
+            s.record(&c, "m", &hinted(FailureScope::Model, secs(6 * H)), &p, now);
+            let original = entry(&s, &c, "m").trust;
+            s.record(&c, "m", &unauthorized, &p, now);
+            if clear {
+                assert!(s.clear_unauthorized(&c.id, now));
+                assert_eq!(s.wait(&c, "m", now), Some(secs(10 * MIN)));
+            }
+            s.record(&c, "m", &turn(Some(5)), &p, now);
+            assert_eq!(entry(&s, &c, "m").trust, original);
+            assert_eq!(entry(&s, &c, "m").level, 1);
+            let mut restarted = Scheduler::default();
+            assert!(restarted.restore(&c, &s.records(&c, now, wall)[0], true, Duration::ZERO, now, wall));
+            assert_eq!(restarted.wait(&c, "m", now), Some(secs(6 * H)));
+        }
+    }
+
+    #[test]
+    fn restoring_a_turn_over_a_401_keeps_the_later_deadline_and_newer_error() {
+        let c = codex("a");
+        let p = Policy::default();
+        let cap = p.max_trusted_cooldown;
+        let (now, wall) = (Instant::now(), SystemTime::now());
+        for (duration, newer, wait) in [
+            (MIN, true, 30 * MIN),
+            (40 * MIN, false, 40 * MIN),
+            (40 * MIN, true, 40 * MIN),
+        ] {
+            let mut saved = Scheduler::default();
+            saved.record(&c, "m", &turn(Some(duration)), &p, now);
+            let mut s = Scheduler::default();
+            s.record(&c, "m", &hinted(FailureScope::Model, secs(10 * MIN)), &p, now);
+            let unauthorized = Outcome::Failure(ExecError::local(401, FailureScope::Model, "unauthorized"));
+            s.record(&c, "m", &unauthorized, &p, now);
+            let live = entry(&s, &c, "m").since;
+            let record = &mut saved.records(&c, now, wall)[0];
+            record.updated_at = Some(if newer { live + secs(1) } else { live - secs(1) });
+            let mut reverse = Scheduler::default();
+            assert!(reverse.restore(&c, record, true, cap, now, wall));
+            assert!(reverse.restore(&c, &s.records(&c, now, wall)[0], true, cap, now, wall));
+            assert!(s.restore(&c, record, true, cap, now, wall));
+            let mut restarted = Scheduler::default();
+            assert!(restarted.restore(&c, &s.records(&c, now, wall)[0], true, cap, now, wall));
+            for scheduler in [&s, &reverse, &restarted] {
+                assert_eq!(scheduler.wait(&c, "m", now), Some(secs(wait)));
+                let merged = &scheduler.records(&c, now, wall)[0];
+                assert_eq!(merged.updated_at, Some(live).max(record.updated_at));
+                let error = merged.last_error.as_ref().unwrap();
+                assert_eq!(error.http_status, if newer { 429 } else { 401 });
+                assert_eq!(error.code == TRANSIENT_CODE, newer);
+                assert!(error.message.contains(if newer {
+                    "turn_rate_limit_exceeded"
+                } else {
+                    "unauthorized"
+                }));
+            }
+            if newer {
+                restarted.record(&c, "m", &unhinted(FailureScope::Model), &p, now);
+                assert_eq!(restarted.wait(&c, "m", now), Some(secs(wait)));
+                assert_eq!(
+                    restarted.records(&c, now, wall)[0].quota.next_recover_at,
+                    Some(wall + secs(10 * MIN))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn codex_turn_and_quota_survive_a_401_and_restart_in_either_order() {
+        let c = codex("a");
+        let p = Policy::default();
+        let (now, wall) = (Instant::now(), SystemTime::now());
+        let unauthorized = Outcome::Failure(ExecError::local(401, FailureScope::Model, "unauthorized"));
+        for minutes in [20, 40] {
+            let mut s = Scheduler::default();
+            s.record(&c, "m", &hinted(FailureScope::Model, secs(10 * MIN)), &p, now);
+            s.record(&c, "m", &turn(Some(minutes * MIN)), &p, now);
+            let combined = &s.records(&c, now, wall)[0];
+            let mut other = Scheduler::default();
+            other.record(&c, "m", &unauthorized, &p, now);
+            let auth = &mut other.records(&c, now, wall)[0];
+            auth.updated_at = Some(combined.updated_at.unwrap() + secs(1));
+            let mut reverse = Scheduler::default();
+            assert!(reverse.restore(&c, auth, true, p.max_trusted_cooldown, now, wall));
+            assert!(reverse.restore(&c, combined, true, p.max_trusted_cooldown, now, wall));
+            let mut forward = Scheduler::default();
+            assert!(forward.restore(&c, combined, true, p.max_trusted_cooldown, now, wall));
+            assert!(forward.restore(&c, auth, true, p.max_trusted_cooldown, now, wall));
+            for merged in [&forward, &reverse] {
+                assert_eq!(merged.records(&c, now, wall)[0].updated_at, auth.updated_at);
+            }
+            s.record(&c, "m", &unauthorized, &p, now);
+            let mut restarted = Scheduler::default();
+            assert!(restarted.restore(
+                &c,
+                &s.records(&c, now, wall)[0],
+                true,
+                p.max_trusted_cooldown,
+                now,
+                wall
+            ));
+            for scheduler in [&mut s, &mut restarted, &mut forward, &mut reverse] {
+                let record = &scheduler.records(&c, now, wall)[0];
+                assert_eq!(record.last_error.as_ref().unwrap().http_status, 401);
+                assert_eq!(record.next_retry_after, Some(wall + secs(minutes.max(30) * MIN)));
+                assert_eq!(record.quota.next_recover_at, Some(wall + secs(10 * MIN)));
+                assert!(scheduler.clear_unauthorized(&c.id, now));
+                assert_eq!(scheduler.wait(&c, "m", now), Some(secs(minutes * MIN)));
+                assert!(scheduler.records(&c, now, wall)[0].last_error.is_none());
+                assert_eq!(
+                    scheduler.records(&c, now, wall)[0].quota.next_recover_at,
+                    Some(wall + secs(10 * MIN))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn codex_refresh_clears_only_the_auth_wait() {
+        let mut c = cred(
+            "a",
+            serde_json::json!({"request_scoped_errors":[{"status":401,"match":["forced"],"action":"continue-and-cooldown"}]}),
+        );
+        c.provider = "codex".into();
+        let p = Policy::default();
+        let (now, wall) = (Instant::now(), SystemTime::now());
+        let unauthorized = Outcome::Failure(ExecError::local(401, FailureScope::Model, "unauthorized"));
+        let mut s = Scheduler::default();
+        s.record(&c, "m", &unauthorized, &p, now);
+        s.record(&c, "m", &turn(Some(1)), &p, now + secs(1));
+        assert_eq!(s.wait(&c, "m", now), Some(secs(30 * MIN)));
+        s.record(&c, "m", &unauthorized, &p, now + secs(3));
+        assert!(s.clear_unauthorized(&c.id, now + secs(4)));
+        assert_eq!(s.wait(&c, "m", now + secs(4)), None);
+
+        let missing = Outcome::Failure(ExecError::local(404, FailureScope::Model, "missing"));
+        s.record(&c, "m", &missing, &p, now);
+        s.record(&c, "m", &unauthorized, &p, now);
+        let mut restored = Scheduler::default();
+        let record = &s.records(&c, now, wall)[0];
+        assert!(restored.restore(&c, record, true, p.max_trusted_cooldown, now, wall));
+        assert!(restored.clear_unauthorized(&c.id, now));
+        assert_eq!(restored.wait(&c, "m", now), Some(secs(12 * H)));
+
+        let mut s = Scheduler::default();
+        s.record(&c, "m", &hinted(FailureScope::Model, secs(600)), &p, now);
+        s.record(
+            &c,
+            "m",
+            &Outcome::Failure(ExecError::local(401, FailureScope::Model, "forced")),
+            &p,
+            now,
+        );
+        assert!(s.clear_unauthorized(&c.id, now));
+        assert_eq!(s.wait(&c, "m", now), Some(secs(30 * MIN)));
+        assert_eq!(
+            s.records(&c, now, wall)[0].quota.next_recover_at,
+            Some(wall + secs(600))
+        );
+    }
+
+    #[test]
+    fn codex_restore_merges_quota_retry_and_status_independently() {
+        let c = codex("a");
+        let p = Policy::default();
+        let (now, wall) = (Instant::now(), SystemTime::now());
+        let mut saved = Scheduler::default();
+        saved.record(&c, "m", &turn(Some(1200)), &p, now);
+        let mut s = Scheduler::default();
+        s.record(&c, "m", &hinted(FailureScope::Model, secs(600)), &p, now);
+        s.record(
+            &c,
+            "m",
+            &Outcome::Failure(ExecError::local(408, FailureScope::Model, "timeout")),
+            &p,
+            now,
+        );
+        let turn = &mut saved.records(&c, now, wall)[0];
+        turn.updated_at = Some(wall + secs(1));
+        assert!(s.restore(&c, turn, true, p.max_trusted_cooldown, now, wall));
+        let combined = &mut s.records(&c, now, wall)[0];
+        assert_eq!(combined.quota.next_recover_at, Some(wall + secs(600)));
+        let mut live = Scheduler::default();
+        live.record(
+            &c,
+            "m",
+            &Outcome::Failure(ExecError::local(404, FailureScope::Model, "missing")),
+            &p,
+            now,
+        );
+        combined.updated_at = Some(wall - secs(1));
+        assert!(live.restore(&c, combined, true, p.max_trusted_cooldown, now, wall));
+        assert!(!live.retry_eligible(&c, "m", now));
+        let merged = &live.records(&c, now, wall)[0];
+        assert_eq!(merged.last_error.as_ref().unwrap().http_status, 404);
+        assert_eq!(merged.next_retry_after, Some(wall + secs(12 * H)));
+        assert_eq!(merged.quota.next_recover_at, Some(wall + secs(600)));
+
+        // A Go record has no local auth deadline or trust metadata.
+        let mut go = crate::cooldown_store::Record {
+            model: "m".into(),
+            next_retry_after: Some(wall + secs(6 * H)),
+            updated_at: Some(wall),
+            ..Default::default()
+        };
+        go.last_error.get_or_insert_default().http_status = 401;
+        go.quota.exceeded = true;
+        go.quota.next_recover_at = go.next_retry_after;
+        let mut restored = Scheduler::default();
+        assert!(restored.restore(&c, &go, true, p.max_trusted_cooldown, now, wall));
+        assert_eq!(restored.wait(&c, "m", now), Some(secs(H)));
+    }
+
+    #[test]
+    fn codex_reused_quota_is_newer_than_an_intervening_turn() {
+        let c = codex("a");
+        let p = Policy::default();
+        let (now, wall) = (Instant::now(), SystemTime::now());
+        let mut s = Scheduler::default();
+        s.record(&c, "m", &hinted(FailureScope::Model, secs(600)), &p, now);
+        s.cooldowns.get_mut(&(c.id.clone(), "m".into())).unwrap().since = wall - secs(3);
+        let mut saved = Scheduler::default();
+        saved.record(&c, "m", &turn(Some(1200)), &p, now);
+        let record = &mut saved.records(&c, now, wall)[0];
+        record.updated_at = Some(wall - secs(1));
+        s.record(&c, "m", &unhinted(FailureScope::Model), &p, now);
+        assert!(s.restore(&c, record, true, p.max_trusted_cooldown, now, wall));
+        let merged = &s.records(&c, now, wall)[0];
+        assert!(merged.updated_at.unwrap() >= wall);
+        assert_eq!(merged.last_error.as_ref().unwrap().message, "rate limited");
+        assert_eq!(merged.next_retry_after, Some(wall + secs(1200)));
+        assert_eq!(merged.quota.next_recover_at, Some(wall + secs(600)));
+    }
+
+    #[test]
+    fn restoring_a_turn_alone_preserves_a_live_quota_and_probe() {
+        let c = codex("a");
+        let p = Policy::default();
+        let cap = p.max_trusted_cooldown;
+        let (now, wall) = (Instant::now(), SystemTime::now());
+        let mut saved = Scheduler::default();
+        saved.record(&c, "m", &turn(Some(60)), &p, now);
+        let record = &mut saved.records(&c, now, wall)[0];
+        let mut s = Scheduler::default();
+        s.record(&c, "m", &unhinted(FailureScope::Model), &p, now - secs(2));
+        s.record(&c, "m", &hinted(FailureScope::Model, secs(20 * MIN)), &p, now);
+        // PostgreSQL accepts an upsert only when the merged timestamp is at least
+        // as new as the stored one. An older reload cannot roll it back either.
+        let newer = entry(&s, &c, "m").since + secs(1);
+        for updated_at in [newer - secs(2), newer, newer - secs(2)] {
+            record.updated_at = Some(updated_at);
+            assert!(s.restore(&c, record, true, cap, now, wall));
+            let merged = &s.records(&c, now, wall)[0];
+            let mut restarted = Scheduler::default();
+            assert!(restarted.restore(&c, merged, true, cap, now, wall));
+            let saved = &restarted.records(&c, now, wall)[0];
+            assert_eq!(saved.last_error, merged.last_error);
+            assert_eq!(saved.updated_at, merged.updated_at);
+            assert_eq!(
+                saved.last_error.as_ref().unwrap().code == TRANSIENT_CODE,
+                saved.updated_at == Some(newer)
+            );
+        }
+        assert_eq!(s.records(&c, now, wall)[0].updated_at, Some(newer));
+        let mut restarted = Scheduler::default();
+        assert!(restarted.restore(&c, &s.records(&c, now, wall)[0], true, cap, now, wall));
+        restarted.record(&c, "m", &unhinted(FailureScope::Model), &p, now);
+        assert_eq!(restarted.wait(&c, "m", now), Some(secs(20 * MIN)));
+        assert_eq!(entry(&restarted, &c, "m").level, 1);
+
+        let mut s = Scheduler::default();
+        s.record(&c, "m", &hinted(FailureScope::Model, secs(6 * H)), &p, now);
+        let at = now + cap;
+        s.reserve_probe(&c, "m", at);
+        let reserved = entry(&s, &c, "m").trust;
+        assert!(s.restore(&c, record, true, cap, at, wall + secs(55)));
+        assert_eq!(entry(&s, &c, "m").trust, reserved);
+        assert_eq!(s.wait(&c, "m", at), Some(PROBE_HOLD));
+    }
+
+    #[test]
+    fn a_saved_local_turn_default_is_not_an_upstream_hint() {
+        let c = codex("a");
+        let p = Policy {
+            max_trusted_cooldown: secs(10),
+            ..Policy::default()
+        };
+        let (now, wall) = (Instant::now(), SystemTime::now());
+        let mut s = Scheduler::default();
+        s.record(&c, "m", &turn(None), &p, now);
+        let mut restarted = Scheduler::default();
+        assert!(restarted.restore(
+            &c,
+            &s.records(&c, now, wall)[0],
+            true,
+            p.max_trusted_cooldown,
+            now,
+            wall
+        ));
+        assert_eq!(restarted.wait(&c, "m", now), Some(secs(60)));
+    }
+
+    /// A late unhinted 429 never shortens a longer cooldown it does not answer (a 401
+    /// after a 10 s quota keeps its 30 minutes).
+    #[test]
+    fn late_429s_keep_a_longer_unauthorized_cooldown() {
+        let c = cred("a", serde_json::json!({}));
+        let p = Policy::default();
+        let now = Instant::now();
+        let mut s = Scheduler::default();
+        s.record(&c, "m", &hinted(FailureScope::Model, secs(10)), &p, now);
+        let unauthorized = Outcome::Failure(ExecError::local(401, FailureScope::Model, "unauthorized"));
+        s.record(&c, "m", &unauthorized, &p, now);
+        let blocked = s.wait(&c, "m", now);
+        assert!(blocked > Some(secs(10)), "{blocked:?}");
+        s.record(&c, "m", &unhinted(FailureScope::Model), &p, now);
+        assert_eq!(s.wait(&c, "m", now), blocked);
+    }
+
+    /// Only a Codex turn limit skips the retry round's quota floor: another non-quota 429,
+    /// such as a missing model, keeps it.
+    #[test]
+    fn only_turn_limits_skip_the_retry_floor() {
+        let p = Policy::default();
+        let now = Instant::now();
+        for provider in ["openai-compatibility", "codex"] {
+            let mut c = cred(provider, serde_json::json!({}));
+            c.provider = provider.into();
+            let mut e = ExecError::local(
+                429,
+                FailureScope::Model,
+                r#"{"error":{"code":"model_not_found","message":"The model does not exist"}}"#,
+            );
+            e.retry_after = Some(secs(2));
+            let mut s = Scheduler::default();
+            s.record(&c, "m", &Outcome::Failure(e), &p, now);
+            assert!(!entry(&s, &c, "m").quota, "{provider}");
+            assert!(!s.transient_wait(&c, "m", now), "{provider}");
+        }
     }
 
     /// A stated reset six days away is trusted for one hour, then for doubling windows

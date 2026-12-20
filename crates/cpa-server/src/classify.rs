@@ -410,7 +410,7 @@ fn normalize_identifier(s: &str) -> String {
     s.replace(['-', ' '], "_")
 }
 
-fn model_not_found_identifier(value: &str) -> bool {
+pub(crate) fn model_not_found_identifier(value: &str) -> bool {
     let mut candidate = value.trim().go_lower();
     match candidate.rfind('#') {
         Some(i) if i + 1 < candidate.len() => candidate = candidate[i + 1..].to_owned(),

@@ -11,6 +11,7 @@
 //! Lifecycle: the reader task ends with the socket; [`Pool::close`] (downstream gone)
 //! aborts it and sends a close frame. No task outlives its session.
 
+use cpa_core::gostr::GoStr;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -721,15 +722,76 @@ fn request_frame(body: String) -> String {
     set_str(&body, "type", "response.create")
 }
 
-/// `buildCodexWebsocketErrorPayload` for an `error` frame with a positive status: the
-/// status and the body Go classifies (and clears the reasoning replay with).
-fn ws_error_body(payload: &str) -> Option<(u16, String)> {
+fn connection_limit(payload: &str) -> bool {
+    [
+        "error.code",
+        "error.type",
+        "body.error.code",
+        "body.error.type",
+        "code",
+        "error",
+    ]
+    .iter()
+    .any(|p| gjson::get(payload, p).str().trim() == "websocket_connection_limit_reached")
+}
+
+/// `inferCodexWebsocketErrorStatus` (v8.0.76 7dd360d9): the status of an `error` frame
+/// that carries headers but no status.
+fn infer_status(payload: &str) -> u16 {
+    if connection_limit(payload) {
+        return 429;
+    }
+    let Some(body) = response::terminal_failure_body(payload) else {
+        return 0;
+    };
+    if response::is_usage_limit(&body) || response::is_transient_capacity(&body) {
+        return 429;
+    }
+    if response::context_length(&body) {
+        return 400;
+    }
+    if let Some((code, _)) = response::classification(400, &body) {
+        return if code == "auth_unavailable" { 401 } else { 400 };
+    }
+    let field = |p: &str| gjson::get(&body, p).str().trim().go_lower();
+    if field("error.type") == "service_unavailable_error" || field("error.code") == "server_is_overloaded" {
+        return 503;
+    }
+    response::terminal_status(&body)
+}
+
+/// `buildCodexWebsocketErrorPayload` for an `error` frame with a positive status, or with
+/// headers and an inferred status (`codexWebsocketErrorStatusWithHeaders`): the status, the
+/// body Go classifies (and clears the reasoning replay with), and the frame's headers.
+fn ws_error_body(payload: &str) -> Option<(u16, String, HeaderMap)> {
     if gjson::get(payload, "type").str().trim() != "error" {
         return None;
     }
     let mut status = gjson::get(payload, "status").i64();
-    if status == 0 {
+    if status <= 0 {
         status = gjson::get(payload, "status_code").i64();
+    }
+    let headers = response::event_headers(payload);
+    // `inferred`: not v8.0.35's top-level status, so the body follows v8.1.31 too.
+    let inferred = status <= 0;
+    if inferred {
+        // v8.1.31 5a373ede `codexWebsocketErrorStatus`: an explicit nested status, then
+        // with headers an inferred one (7dd360d9).
+        status = [
+            "body.status",
+            "body.status_code",
+            "error.status",
+            "error.status_code",
+            "body.error.status",
+            "body.error.status_code",
+            "response.error.status",
+            "response.error.status_code",
+        ]
+        .iter()
+        .map(|p| gjson::get(payload, p).i64())
+        .find(|s| (400..=599).contains(s))
+        .or_else(|| (!headers.is_empty()).then(|| i64::from(infer_status(payload))))
+        .unwrap_or(0);
     }
     // Go accepts any positive status; larger than u16 cannot be represented here.
     let Ok(status) = u16::try_from(status) else {
@@ -744,18 +806,31 @@ fn ws_error_body(payload: &str) -> Option<(u16, String)> {
     if body.exists() {
         out = set_raw(&out, "body", body.json());
     }
-    if body.exists() && body.get("error").exists() {
+    // Null candidates are skipped, as the status reader skips them (v8.1.31).
+    let present = |v: &gjson::Value| v.exists() && v.kind() != Kind::Null;
+    if body.exists() && present(&body.get("error")) {
         out = set_raw(&out, "error", body.get("error").json());
-    } else if error.exists() {
+    } else if present(&error) {
         out = set_raw(&out, "error", error.json());
+    } else if let Some(nested) =
+        Some(gjson::get(payload, "response.error")).filter(|e| inferred && e.exists() && e.kind() != Kind::Null)
+    {
+        // An inferred status (7dd360d9) was read from `response.error` or the top-level
+        // fields, as Go v8.1.31's `buildCodexWebsocketErrorPayload` reads them; keep that
+        // error. Frames with an explicit status keep v8.0.35's body.
+        out = set_raw(&out, "error", nested.json());
+    } else if let Some(top) = response::top_level_error_body(payload).filter(|_| inferred) {
+        out = set_raw(&out, "error", gjson::get(&top, "error").json());
     } else {
         out = set_str(&out, "error.type", "server_error");
         out = set_str(&out, "error.message", response::go_status_text(status));
     }
+    // `headers` holds the frame's headers for the hint; the client-bound body goes
+    // without them.
     if let Some(stripped) = response::strip_error_headers(&out) {
         out = stripped;
     }
-    Some((status, out))
+    Some((status, out, headers))
 }
 
 /// A request's reasoning replay (Claude clients only): the executor's cache and the
@@ -780,7 +855,7 @@ impl Replay {
     /// `clearCodexReasoningReplayOnWebsocketError` or `...OnInvalidSignature` for a
     /// rejection event: an invalid thinking signature drops the cached reasoning.
     fn clear(&self, payload: &str, cooling: bool) {
-        if let Some((status, body)) = ws_error_body(payload) {
+        if let Some((status, body, _)) = ws_error_body(payload) {
             crate::codex_replay::clear_on_invalid_signature(&self.cache, &self.scope, status, body.as_bytes());
         } else if let Some((error, body)) = response::terminal_failure(payload, cooling) {
             crate::codex_replay::clear_on_invalid_signature(&self.cache, &self.scope, error.status, body.as_bytes());
@@ -795,42 +870,40 @@ impl Replay {
 
 /// `parseCodexWebsocketErrorWithCooling`: an `error` frame that carries an HTTP status.
 pub(crate) fn ws_error(payload: &str, model_level_cooling: bool) -> Option<ExecError> {
-    let (status, out) = ws_error_body(payload)?;
-    let mut headers = HeaderMap::new();
-    let raw_headers = gjson::get(payload, "headers");
-    if raw_headers.kind() == Kind::Object {
-        raw_headers.each(|k, v| {
-            let value = match v.kind() {
-                Kind::String => v.str().trim().to_owned(),
-                Kind::Number | Kind::True | Kind::False => v.json().trim().to_owned(),
-                _ => String::new(),
-            };
-            if let (Ok(name), Ok(value)) = (
-                http::HeaderName::try_from(k.str().trim()),
-                http::HeaderValue::from_str(&value),
-            ) && !value.is_empty()
-            {
-                headers.insert(name, value);
-            }
-            true
-        });
-    }
-    let connection_limit = [
-        "error.code",
-        "error.type",
-        "body.error.code",
-        "body.error.type",
-        "code",
-        "error",
-    ]
-    .iter()
-    .any(|p| gjson::get(payload, p).str().trim() == "websocket_connection_limit_reached");
-    // Go `statusErrWithHeaders`: the frame's headers reach the client under passthrough.
-    let addon = (!headers.is_empty()).then(|| Box::new(headers.clone()));
-    let mut error = response::status_error_raw(status, &out, headers, model_level_cooling);
-    error.addon = addon;
-    if error.retry_after.is_none() && connection_limit {
-        error.retry_after = Some(Duration::ZERO);
+    let (status, out, headers) = ws_error_body(payload)?;
+    // Go `statusErrWithHeaders`: the frame's headers reach the client. Only the top-level
+    // `headers`, as in v8.0.35: nested copies inside the error body only classify and
+    // hint (docs/DIFFERENCES-FROM-GO.md).
+    let top = response::headers_at(payload, &["headers"]);
+    // For explicit 429s v8.0.35's wire body omits `response.error` and top-level
+    // codes. Overlay just the fallback error: Go also checks `body` for capacity.
+    let fallback = (status == 429
+        && ["body.error", "error"]
+            .iter()
+            .all(|p| gjson::get(payload, p).kind() == Kind::Null))
+    .then(|| {
+        if gjson::get(payload, "response.error").kind() == Kind::Null {
+            response::top_level_error_body(payload).map(|body| response::with_top_level_resets(payload, body))
+        } else {
+            response::terminal_failure_body(payload)
+        }
+    })
+    .flatten()
+    .map(|b| set_raw(&out, "error", gjson::get(&b, "error").json()));
+    let classified = fallback.as_deref().unwrap_or(&out);
+    // Usage records also copy ExecError.headers. Nested headers stay local to parsing.
+    let mut error = response::status_error_raw(status, classified, top, model_level_cooling);
+    error.transient_rate_limit = Some(status == 429 && response::transient_capacity(classified));
+    error.body = out.into();
+    error.addon = (!error.headers.is_empty()).then(|| error.headers.clone());
+    // Hint order: the quota body reset, the connection limit's immediate retry, then the
+    // frame's Retry-After header (v8.0.45 9a35fa12, v8.0.76 deacbf21).
+    if error.retry_after.is_none() {
+        error.retry_after = if connection_limit(payload) {
+            Some(Duration::ZERO)
+        } else {
+            response::header_hint(status, &headers)
+        };
     }
     Some(error)
 }
@@ -1082,7 +1155,7 @@ async fn bootstrap(mut turn: Turn, timeout: Option<Duration>, started: Instant) 
                     // Fail over before anything was shown; the downstream session survives.
                     turn.invalidate(&error, false);
                     let body = String::from_utf8_lossy(&error.body).into_owned();
-                    return Err(response::bootstrap_overload(&body));
+                    return Err(response::bootstrap_overload(error, &body));
                 }
                 turn.invalidate(&error, true);
                 held.push(Err(error));

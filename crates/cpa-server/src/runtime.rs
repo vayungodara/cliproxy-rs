@@ -1236,7 +1236,7 @@ fn ready<'a>(
         let cause = eligible
             .iter()
             .filter_map(|(c, m)| scheduler.last_error(c, m))
-            .max_by_key(|s| s.deadline)
+            .max_by_key(|s| s.retry_at())
             .map(|s| s.error.clone());
         let wait = eligible.iter().filter_map(|(c, m)| scheduler.wait(c, m, now)).min();
         if !eligible.is_empty() && eligible.iter().all(|(c, m)| scheduler.quota_cooling(c, m, now)) {
@@ -2175,12 +2175,17 @@ impl CredentialStore {
             scheduler
                 .cooldowns
                 .get(&(credential.id.clone(), crate::scheduler::canonical_model(m).to_owned()))
-                .filter(|s| s.deadline > now)
+                .filter(|s| s.retry_at() > now)
         };
         if let Some(state) = live(model) {
-            return match (state.quota, state.status) {
-                (true, 429) => Suspension::Quota,
-                (quota_exceeded, _) => Suspension::Other { quota_exceeded },
+            let quota_exceeded = state.quota && state.deadline > now;
+            // A Codex turn changes LastError without replacing the challenge.
+            let challenge =
+                credential.provider == "codex" && state.quota_kind.is_some_and(|k| k.reason == "cloudflare challenge");
+            return if quota_exceeded && state.status == 429 && !challenge {
+                Suspension::Quota
+            } else {
+                Suspension::Other { quota_exceeded }
             };
         }
         if live("").is_some() {
@@ -2292,7 +2297,11 @@ impl CredentialStore {
             .filter(|(c, m)| scheduler.retry_eligible(c, m, now) && !scheduler.tokens_rejected(c))
             .map(|(c, m)| {
                 let wait = scheduler.wait(c, &m, now).unwrap_or_default();
-                if status == 429 && attempted.contains(&c.id) && !policy.cooling_disabled(c) {
+                if status == 429
+                    && attempted.contains(&c.id)
+                    && !policy.cooling_disabled(c)
+                    && !scheduler.transient_wait(c, &m, now)
+                {
                     wait.max(Duration::from_secs(10))
                 } else {
                     wait

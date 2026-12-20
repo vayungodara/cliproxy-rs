@@ -22,6 +22,36 @@ pub struct Record {
     pub status: String,
     #[serde(default, with = "go_time")]
     pub next_retry_after: Option<SystemTime>,
+    /// Local non-auth retry, after applying policy. A local default isn't an upstream
+    /// hint, and `next_retry_after` may instead be a longer quota deadline.
+    #[serde(default, with = "go_time", skip_serializing_if = "Option::is_none")]
+    pub turn_until: Option<SystemTime>,
+    /// A Codex 401 can outlive a later turn without becoming part of its wait.
+    #[serde(default, with = "go_time", skip_serializing_if = "Option::is_none")]
+    pub auth_until: Option<SystemTime>,
+    /// Go's marker for a credential quota over an independent model wait.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub credential_quota_propagated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub independent_state: Option<IndependentState>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force_cooldown_evaluated: bool,
+    #[serde(default, with = "go_time", skip_serializing_if = "Option::is_none")]
+    pub force_cooldown_until: Option<SystemTime>,
+    #[serde(default, with = "go_time", skip_serializing_if = "Option::is_none")]
+    pub independent_force_cooldown_until: Option<SystemTime>,
+    /// Go v8.1 saves retries both with and without the auth wait. A credential
+    /// quota can wrap a newer independent model state with its own pair.
+    #[serde(default, with = "go_time", skip_serializing_if = "Option::is_none")]
+    pub non_quota_cooldown_until: Option<SystemTime>,
+    #[serde(default, with = "go_time", skip_serializing_if = "Option::is_none")]
+    pub non_auth_non_quota_cooldown_until: Option<SystemTime>,
+    #[serde(default, with = "go_time", skip_serializing_if = "Option::is_none")]
+    pub independent_non_quota_cooldown_until: Option<SystemTime>,
+    #[serde(default, with = "go_time", skip_serializing_if = "Option::is_none")]
+    pub independent_non_auth_non_quota_cooldown_until: Option<SystemTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_quota_failure: Option<NonQuotaFailure>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reason: String,
     #[serde(default)]
@@ -33,6 +63,29 @@ pub struct Record {
     /// The credential file (Go `AuthFile`, `json:"-"`): decides the `.cds` path.
     #[serde(skip)]
     pub auth_file: Option<PathBuf>,
+}
+
+/// Go releases a verified account's quota by reinstating this model state.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IndependentState {
+    pub status: String,
+    pub unavailable: bool,
+    pub quota: Quota,
+    #[serde(with = "go_time")]
+    pub next_retry_after: Option<SystemTime>,
+    pub last_error: Option<LastError>,
+    #[serde(with = "go_time")]
+    pub updated_at: Option<SystemTime>,
+    pub non_quota_failure: Option<NonQuotaFailure>,
+}
+
+/// Go keeps this observation when a quota replaces the latest error.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NonQuotaFailure {
+    #[serde(default, with = "go_time")]
+    pub at: Option<SystemTime>,
+    pub error: Option<LastError>,
 }
 
 /// Go `QuotaState` cooldown fields (`cooldownFieldsOf`).
@@ -54,6 +107,14 @@ pub struct Quota {
     /// (Go's, or older) get the first bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust_windows: Option<u32>,
+    /// cliproxy-rs only: the quota's own deadline under a live Codex turn limit
+    /// (`next_retry_after` is then the turn's), so a restart restores the two apart. Go's
+    /// decoder ignores it.
+    #[serde(default, with = "go_time", skip_serializing_if = "Option::is_none")]
+    pub trust_bound_at: Option<SystemTime>,
+    /// A turn's last_error is always 429, even over a 403 Cloudflare challenge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_status: Option<u16>,
 }
 
 /// Go `Error`.

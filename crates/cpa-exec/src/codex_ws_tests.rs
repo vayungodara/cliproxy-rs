@@ -37,9 +37,21 @@ fn error_frames_match_go() {
             case["message"].as_str().unwrap(),
             "{payload}"
         );
+        // The goldens are v8.0.35's. Since v8.0.45 9a35fa12 and v8.0.76 deacbf21
+        // (docs/DIFFERENCES-FROM-GO.md), a frame's Retry-After header is the hint when
+        // the body states no reset.
+        let header_hint = || {
+            let seconds: i64 = response::event_headers(payload)
+                .get("retry-after")?
+                .to_str()
+                .ok()?
+                .parse()
+                .ok()?;
+            matches!(got.status, 408 | 429 | 500 | 502..=504 | 520..=526).then_some(seconds * 1000)
+        };
         assert_eq!(
             got.retry_after.map(|d| d.as_millis() as i64),
-            case["retry_after_ms"].as_i64(),
+            case["retry_after_ms"].as_i64().or_else(header_hint),
             "{payload}"
         );
         let credential_scoped = case["credential_scoped"].as_bool().unwrap_or(false);
@@ -574,6 +586,28 @@ async fn bootstrap_overload_fails_over_without_disconnect_notice() {
     assert!(
         tokio::time::timeout(Duration::from_millis(200), closed).await.is_err(),
         "overload must not close the downstream session"
+    );
+}
+
+#[tokio::test]
+async fn bootstrap_overload_keeps_the_turn_limit_after_a_context_error_rewrite() {
+    const FAILED: &str = r#"{"type":"response.failed","response":{"error":{"code":"turn_rate_limit_exceeded","message":"Too many tokens this minute"}}}"#;
+    let (_up, url) = upstream(vec![Act::Send(vec![FAILED])]).await;
+    let cfg = Config::parse("codex:\n  stream-bootstrap-buffering: true\n").unwrap();
+    let error = CodexExecutor::new()
+        .unwrap()
+        .execute_in_session(&credential(&url), request(BODY), &cfg, &session(false))
+        .await
+        .err()
+        .expect("turn limit before output");
+    assert_eq!(
+        (error.status, error.scope, error.retry_after),
+        (429, FailureScope::Model, None)
+    );
+    assert!(response::is_transient_rate_limit(&error));
+    assert_eq!(
+        error.body,
+        r#"{"error":{"message":"Too many tokens this minute","type":"invalid_request_error","code":"context_too_large"}}"#
     );
 }
 
@@ -1443,6 +1477,365 @@ fn ws_url_follows_go() {
     }
 }
 
+/// Go v8.0.45 `TestIssue7017CapacityClassificationBoundaries`: which 429 bodies are
+/// transient rate limits.
+#[test]
+fn transient_capacity_boundaries_match_go() {
+    for (body, want) in [
+        (
+            r#"{"error":{"type":"rate_limit_error","code":"turn_rate_limit_exceeded","message":"Codex is at capacity, please try again later"}}"#,
+            true,
+        ),
+        (r#"{"error":{"code":"turn_rate_limit_exceeded"}}"#, true),
+        (r#"{"code":"turn_rate_limit_exceeded"}"#, true),
+        (r#"{"body":{"error":{"code":"turn_rate_limit_exceeded"}}}"#, true),
+        (r#"{"error":{"code":" Turn_Rate_Limit_Exceeded "}}"#, true),
+        (
+            r#"{"error":{"type":"server_error","message":"docs mention turn_rate_limit_exceeded"}}"#,
+            false,
+        ),
+        (
+            r#"{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"Too many requests"}}"#,
+            false,
+        ),
+        (
+            r#"{"error":{"type":"rate_limit_error","message":"Codex is at capacity, please try again later"}}"#,
+            true,
+        ),
+        (
+            r#"{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"Codex is at capacity"}}"#,
+            false,
+        ),
+        (
+            r#"{"model":"gpt-6.1-sol","error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"Codex is at capacity"}}"#,
+            false,
+        ),
+        (r#"{"error":{"code":"model_at_capacity","message":"busy"}}"#, true),
+        (
+            r#"{"error":{"type":"server_error","message":"Codex is at capacity"}}"#,
+            false,
+        ),
+        (
+            r#"{"error":{"type":"rate_limit_error","param":"Codex is at capacity"}}"#,
+            false,
+        ),
+        (
+            r#"{"error":{"message":"Selected model is at capacity. Please try a different model."}}"#,
+            true,
+        ),
+        (
+            r#"{"error":{"type":"usage_limit_reached","code":"turn_rate_limit_exceeded"}}"#,
+            false,
+        ),
+    ] {
+        let error = response::status_error(429, body.as_bytes(), HeaderMap::new(), false);
+        assert_eq!(crate::is_transient_rate_limit(&error), want, "{body}");
+    }
+    // A capacity body promotes a non-429 status; an explicit other code keeps it.
+    let promoted = response::status_error(
+        503,
+        br#"{"error":{"code":"turn_rate_limit_exceeded"}}"#,
+        HeaderMap::new(),
+        false,
+    );
+    assert_eq!(promoted.status, 429);
+    let kept = response::status_error(
+        503,
+        br#"{"error":{"code":"rate_limit_exceeded","message":"model is at capacity"}}"#,
+        HeaderMap::new(),
+        false,
+    );
+    assert_eq!(kept.status, 503);
+}
+
+/// Go v8.0.45 `TestIssue7017TurnRateLimitWebsocket` and v8.0.76
+/// `TestIssue7600CodexWebsocketOverloadExplicit503HonorsRetryAfter`,
+/// `TestIssue7600HintPrecedencePreservedWithNestedHeaders`, plus 7dd360d9's inferred status.
+#[test]
+fn websocket_error_hints_follow_go() {
+    let secs = Duration::from_secs;
+    for (payload, status, hint) in [
+        (
+            r#"{"type":"error","status":429,"headers":{"Retry-After":"120"},"error":{"type":"rate_limit_error","code":"turn_rate_limit_exceeded","message":"Codex is at capacity"}}"#,
+            429,
+            Some(secs(120)),
+        ),
+        (
+            r#"{"type":"error","status":429,"body":{"error":{"type":"rate_limit_error","code":"turn_rate_limit_exceeded","message":"Codex is at capacity"}}}"#,
+            429,
+            None,
+        ),
+        (
+            r#"{"type":"error","status":503,"error":{"message":"overloaded","type":"service_unavailable_error","code":"server_is_overloaded","headers":{"retry-after":"326","retry-after-ms":"326000"}},"sequence_number":3}"#,
+            503,
+            Some(secs(326)),
+        ),
+        (
+            r#"{"type":"error","status":503,"headers":{"retry-after":"303"},"error":{"message":"overloaded","type":"service_unavailable_error","code":"server_is_overloaded"}}"#,
+            503,
+            Some(secs(303)),
+        ),
+        // Outer headers shadow nested ones.
+        (
+            r#"{"type":"error","status":503,"headers":{"retry-after":"5"},"error":{"code":"server_is_overloaded","headers":{"Retry-After":"50"}}}"#,
+            503,
+            Some(secs(5)),
+        ),
+        // The quota reset, then the connection limit, win over a header.
+        (
+            r#"{"type":"error","status":429,"error":{"type":"usage_limit_reached","message":"limit","resets_in_seconds":3600,"headers":{"retry-after":"15"}}}"#,
+            429,
+            Some(secs(3600)),
+        ),
+        (
+            r#"{"type":"error","status":429,"error":{"code":"websocket_connection_limit_reached","message":"too many","headers":{"retry-after":"30"}}}"#,
+            429,
+            Some(Duration::ZERO),
+        ),
+        // No status but headers: the status is inferred from the error.
+        (
+            r#"{"type":"error","headers":{"retry-after":"9"},"error":{"type":"rate_limit_error","code":"turn_rate_limit_exceeded","message":"busy"}}"#,
+            429,
+            Some(secs(9)),
+        ),
+        (
+            r#"{"type":"error","error":{"code":"server_is_overloaded","message":"busy","headers":{"retry-after":"9"}}}"#,
+            503,
+            Some(secs(9)),
+        ),
+        (
+            r#"{"type":"error","body":{"error":{"code":"turn_rate_limit_exceeded","headers":{"retry-after":"7"}}}}"#,
+            429,
+            Some(secs(7)),
+        ),
+        (
+            r#"{"type":"error","code":"turn_rate_limit_exceeded","message":"busy","headers":{"retry-after":"4"}}"#,
+            429,
+            Some(secs(4)),
+        ),
+    ] {
+        let error = ws_error(payload, false).unwrap_or_else(|| panic!("{payload}: not classified"));
+        assert_eq!((error.status, error.retry_after), (status, hint), "{payload}");
+    }
+    let transient = ws_error(
+        r#"{"type":"error","status":429,"error":{"code":"turn_rate_limit_exceeded","message":"busy"}}"#,
+        false,
+    )
+    .unwrap();
+    assert!(crate::is_transient_rate_limit(&transient));
+    for frame in [
+        r#"{"type":"error","code":"turn_rate_limit_exceeded","message":"busy","headers":{"retry-after":"4"}}"#,
+        r#"{"type":"error","body":{"error":{"code":"turn_rate_limit_exceeded"}},"headers":{"retry-after":"4"}}"#,
+        r#"{"type":"error","response":{"error":{"code":"turn_rate_limit_exceeded"}},"headers":{"retry-after":"4"}}"#,
+        // An explicit status keeps v8.0.35's body, which drops the top-level code.
+        r#"{"type":"error","status":429,"code":"turn_rate_limit_exceeded","message":"busy"}"#,
+        r#"{"type":"error","status":429,"response":{"error":{"code":"turn_rate_limit_exceeded"}}}"#,
+    ] {
+        let error = ws_error(frame, false).unwrap();
+        assert!(crate::is_transient_rate_limit(&error), "{frame}");
+    }
+    let quota = ws_error(
+        r#"{"type":"error","status":429,"code":"turn_rate_limit_exceeded","response":{"error":{"type":"usage_limit_reached","resets_in_seconds":37}},"headers":{"retry-after":"4"}}"#,
+        false,
+    )
+    .unwrap();
+    assert!(!crate::is_transient_rate_limit(&quota));
+    assert_eq!(quota.retry_after, Some(secs(37)));
+    // Without headers, a frame with no status is still not a status error.
+    assert!(ws_error(r#"{"type":"error","error":{"code":"server_is_overloaded"}}"#, false).is_none());
+}
+
+#[test]
+fn usage_resets_beat_the_header_without_changing_the_client_body() {
+    let frame = r#"{"type":"error","status":429,"error_type":"usage_limit_reached","resets_in_seconds":3600,"headers":{"retry-after":"1"}}"#;
+    let ws = ws_error(frame, false).unwrap();
+    assert_eq!(ws.scope, FailureScope::Credential);
+    assert_eq!(
+        &ws.body[..],
+        br#"{"status":429,"error":{"type":"server_error","message":"Too Many Requests"}}"#
+    );
+    let raw = br#"{ "response":{"error":{"type":"usage_limit_reached","resets_in_seconds":3600}} }"#;
+    let mut headers = HeaderMap::new();
+    headers.insert("retry-after", "1".parse().unwrap());
+    let http = response::status_error(429, raw, headers, false);
+    assert_eq!(http.scope, FailureScope::Model);
+    assert_eq!(&http.body[..], raw);
+    assert_eq!([ws.retry_after, http.retry_after], [Some(Duration::from_secs(3600)); 2]);
+}
+
+#[test]
+fn stream_resets_follow_the_selected_error_after_rewrites() {
+    let reset = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    for (fields, expected) in [
+        (format!(r#", "resets_at":{reset}, "resets_in_seconds":10"#), 3598..=3600),
+        (String::new(), 1..=1),
+        (
+            r#", "message":"Invalid signature in thinking block", "resets_in_seconds":3600"#.into(),
+            1..=1,
+        ),
+        (
+            r#", "error":{"type":"usage_limit_reached"}, "resets_in_seconds":3600"#.into(),
+            1..=1,
+        ),
+    ] {
+        let event =
+            format!(r#"{{"type":"error","error_type":"usage_limit_reached","headers":{{"retry-after":"1"}}{fields}}}"#);
+        let (error, body) = response::terminal_failure(&event, false).unwrap();
+        assert_eq!(error.scope, FailureScope::Credential);
+        assert!(expected.contains(&error.retry_after.unwrap().as_secs()), "{event}");
+        assert!(!body.contains("resets_") && !String::from_utf8_lossy(&error.body).contains("resets_"));
+    }
+}
+
+/// v8.1.31 5a373ede: an explicit nested status wins over the inferred one, so a 429 rule
+/// still sees the 429 of an overloaded body.
+#[test]
+fn websocket_nested_statuses_beat_inference() {
+    for (frame, status) in [
+        (
+            r#"{"type":"error","headers":{"x-request-id":"r"},"body":{"status":429,"error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"busy"}}}"#,
+            429,
+        ),
+        (
+            r#"{"type":"error","error":{"status_code":429,"code":"server_is_overloaded","message":"busy"}}"#,
+            429,
+        ),
+        (
+            r#"{"type":"error","response":{"error":{"status":408,"message":"slow"}}}"#,
+            408,
+        ),
+    ] {
+        let error = ws_error(frame, false).unwrap_or_else(|| panic!("{frame}: not classified"));
+        assert_eq!(error.status, status, "{frame}");
+    }
+}
+
+/// Only the frame's top-level `headers` reach the client (v8.0.35's
+/// `statusErrWithHeaders`); nested copies inside the error body still give the hint.
+#[test]
+fn websocket_error_addon_keeps_only_top_level_headers() {
+    let frame = r#"{"type":"error","status":429,"headers":{"x-request-id":"r1"},"body":{"headers":{"x-upstream-secret":"s1"}},"error":{"code":"turn_rate_limit_exceeded","message":"busy","headers":{"retry-after":"9","set-cookie":"session=s2"}}}"#;
+    let error = ws_error(frame, false).unwrap();
+    assert_eq!(error.retry_after, Some(Duration::from_secs(9)));
+    let addon = error.addon.expect("top-level headers");
+    assert_eq!(error.headers, addon, "usage sees only the top-level headers");
+    let names: Vec<_> = addon.keys().map(|k| k.as_str()).collect();
+    assert_eq!(names, ["x-request-id"]);
+    let nested_only = r#"{"type":"error","status":503,"error":{"code":"server_is_overloaded","headers":{"retry-after":"9","set-cookie":"session=s2"}}}"#;
+    let error = ws_error(nested_only, false).unwrap();
+    assert!(error.addon.is_none() && error.headers.is_empty());
+    assert_eq!(error.retry_after, Some(Duration::from_secs(9)));
+}
+
+/// Go v8.1.31 `codexTerminalFailureBody`: `error` events read `error`, `body.error`, then
+/// `response.error`; `response.failed` reads `response.error` first; nulls are skipped,
+/// and the event's status reaches the body and the error.
+#[test]
+fn terminal_failure_bodies_follow_go_order_and_status() {
+    for (event, status, message) in [
+        (
+            r#"{"type":"error","status":429,"body":{"error":{"type":"server_error","message":"slow down"}}}"#,
+            429,
+            "slow down",
+        ),
+        (
+            r#"{"type":"error","error":null,"body":{"status_code":429,"error":{"message":"nested"}}}"#,
+            429,
+            "nested",
+        ),
+        (
+            r#"{"type":"response.failed","error":{"message":"outer"},"response":{"error":{"message":"inner"}}}"#,
+            502,
+            "inner",
+        ),
+        (
+            r#"{"type":"response.failed","response":{"error":null},"body":{"error":{"message":"body","code":"rate_limit_exceeded"}}}"#,
+            429,
+            "body",
+        ),
+    ] {
+        let (error, body) = response::terminal_failure(event, false).unwrap();
+        assert_eq!(error.status, status, "{event}: {body}");
+        assert_eq!(gjson::get(&body, "error.message").str(), message, "{event}");
+    }
+}
+
+/// A wait no Go duration holds is no hint where it is read, so the next source applies.
+#[test]
+fn unrepresentable_codex_hints_fall_back() {
+    let huge = r#"{"error":{"type":"usage_limit_reached","message":"limit","resets_in_seconds":10000000000000}}"#;
+    let mut headers = HeaderMap::new();
+    headers.insert("retry-after", "30".parse().unwrap());
+    let error = response::status_error(429, huge.as_bytes(), headers, false);
+    assert_eq!(error.retry_after, Some(Duration::from_secs(30)));
+    let mut headers = HeaderMap::new();
+    headers.insert("retry-after", "10000000000000".parse().unwrap());
+    let error = response::status_error(503, b"{}", headers, false);
+    assert_eq!(error.retry_after, None);
+}
+
+/// Go flags a turn limit before `classifyCodexStatusError` rewrites the body; the flag is
+/// the error's own, so no header carries it to usage records or the client.
+#[test]
+fn turn_limit_flag_survives_the_body_rewrite() {
+    let raw = r#"{"error":{"type":"rate_limit_error","code":"turn_rate_limit_exceeded","message":"Turn limit (invalid_encrypted_content)"}}"#;
+    let error = response::status_error(429, raw.as_bytes(), HeaderMap::new(), false);
+    assert!(String::from_utf8_lossy(&error.body).contains("thinking_signature_invalid"));
+    assert_eq!(error.transient_rate_limit, Some(true));
+    assert!(crate::is_transient_rate_limit(&error));
+    assert!(error.headers.is_empty(), "{:?}", error.headers);
+    let plain = r#"{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"slow"}}"#;
+    let error = response::status_error(429, plain.as_bytes(), HeaderMap::new(), false);
+    assert!(!crate::is_transient_rate_limit(&error));
+
+    // Only the code-less frame takes the transient path. Both keep the same
+    // v8.0.35 wire body, which omits the explicit code.
+    for (code, transient) in [(r#""code":"rate_limit_exceeded","#, false), ("", true)] {
+        let frame = format!(
+            r#"{{"type":"error","status":429,{code}"body":{{"message":"model is at capacity"}},"headers":{{"retry-after":"1"}}}}"#
+        );
+        let error = ws_error(&frame, false).unwrap();
+        assert_eq!(error.retry_after, Some(Duration::from_secs(1)));
+        assert_eq!(crate::is_transient_rate_limit(&error), transient, "{frame}");
+    }
+}
+
+#[test]
+fn quota_scope_precedes_the_signature_rewrite_but_reset_parsing_follows_it() {
+    for (message, seconds) in [("limit reached", 3600), ("invalid_encrypted_content", 5)] {
+        let raw =
+            format!(r#"{{"error":{{"type":"usage_limit_reached","message":"{message}","resets_in_seconds":3600}}}}"#);
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", "5".parse().unwrap());
+        let error = response::status_error(429, raw.as_bytes(), headers, false);
+        assert_eq!(error.scope, FailureScope::Credential);
+        assert_eq!(error.retry_after, Some(Duration::from_secs(seconds)));
+        assert_eq!(
+            String::from_utf8_lossy(&error.body).contains("thinking_signature_invalid"),
+            seconds == 5
+        );
+    }
+}
+
+/// An earlier `error: null` is skipped when the body is built, as the status reader skips
+/// it, so the nested message a rule matches survives; header objects never reach it.
+#[test]
+fn websocket_error_bodies_skip_nulls_and_drop_headers() {
+    let frame = r#"{"type":"error","error":null,"response":{"error":{"status":429,"message":"slow down now","headers":{"set-cookie":"s=1"}}}}"#;
+    let error = ws_error(frame, false).unwrap();
+    assert_eq!(error.status, 429);
+    let body = String::from_utf8_lossy(&error.body).into_owned();
+    assert_eq!(gjson::get(&body, "error.message").str(), "slow down now", "{body}");
+    assert!(!body.contains("set-cookie"), "{body}");
+    let event = r#"{"type":"response.failed","response":{"error":{"message":"busy","headers":{"set-cookie":"s=1","retry-after":"4"}}}}"#;
+    let (error, body) = response::terminal_failure(event, false).unwrap();
+    assert_eq!(error.retry_after, Some(Duration::from_secs(4)));
+    assert!(!body.contains("set-cookie"), "{body}");
+}
 /// Header objects inside an HTTP error body never reach the client body: every duplicate
 /// of a `headers` key goes, also from a body without a message to classify.
 #[test]
