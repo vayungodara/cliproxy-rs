@@ -570,10 +570,9 @@ pub fn pinned() -> &'static Catalog {
 /// them instead.
 #[cfg(any(test, feature = "test-support"))]
 pub mod go_v8035 {
-    pub const MODELS_JSON: &str = include_str!("../tests/fixtures/go-v8.0.35-catalogs/models.json");
-    pub const CODEX_CLIENT_MODELS_JSON: &[u8] =
-        include_bytes!("../tests/fixtures/go-v8.0.35-catalogs/codex_client_models.json");
-    pub const DEVIN_MODELS_JSON: &[u8] = include_bytes!("../tests/fixtures/go-v8.0.35-catalogs/devin_models.json");
+    pub const MODELS_JSON: &str = include_str!("registry/go-v8.0.35/models.json");
+    pub const CODEX_CLIENT_MODELS_JSON: &[u8] = include_bytes!("registry/go-v8.0.35/codex_client_models.json");
+    pub const DEVIN_MODELS_JSON: &[u8] = include_bytes!("registry/go-v8.0.35/devin_models.json");
 
     thread_local! {
         pub(super) static THREAD_MODELS: std::cell::Cell<Option<&'static super::Catalog>> =
