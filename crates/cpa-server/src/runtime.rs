@@ -2175,10 +2175,11 @@ impl CredentialStore {
             scheduler
                 .cooldowns
                 .get(&(credential.id.clone(), crate::scheduler::canonical_model(m).to_owned()))
-                .filter(|s| s.deadline > now)
+                // Turn limits alone do not suspend the model in the registry.
+                .filter(|s| s.deadline > now || s.auth_until.is_some_and(|t| t > now))
         };
         if let Some(state) = live(model) {
-            return match (state.quota, state.status) {
+            return match (state.quota && state.deadline > now, state.status) {
                 (true, 429) => Suspension::Quota,
                 (quota_exceeded, _) => Suspension::Other { quota_exceeded },
             };

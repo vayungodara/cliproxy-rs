@@ -1623,6 +1623,24 @@ fn websocket_error_hints_follow_go() {
     assert!(ws_error(r#"{"type":"error","error":{"code":"server_is_overloaded"}}"#, false).is_none());
 }
 
+#[test]
+fn usage_resets_beat_the_header_without_changing_the_client_body() {
+    let frame = r#"{"type":"error","status":429,"error_type":"usage_limit_reached","resets_in_seconds":3600,"headers":{"retry-after":"1"}}"#;
+    let ws = ws_error(frame, false).unwrap();
+    assert_eq!(ws.scope, FailureScope::Credential);
+    assert_eq!(
+        &ws.body[..],
+        br#"{"status":429,"error":{"type":"server_error","message":"Too Many Requests"}}"#
+    );
+    let raw = br#"{ "response":{"error":{"type":"usage_limit_reached","resets_in_seconds":3600}} }"#;
+    let mut headers = HeaderMap::new();
+    headers.insert("retry-after", "1".parse().unwrap());
+    let http = response::status_error(429, raw, headers, false);
+    assert_eq!(http.scope, FailureScope::Model);
+    assert_eq!(&http.body[..], raw);
+    assert_eq!([ws.retry_after, http.retry_after], [Some(Duration::from_secs(3600)); 2]);
+}
+
 /// v8.1.31 5a373ede: an explicit nested status wins over the inferred one, so a 429 rule
 /// still sees the 429 of an overloaded body.
 #[test]

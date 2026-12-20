@@ -246,13 +246,14 @@ fn usage_retry_after(status: u16, body: &str, now: SystemTime) -> Option<Duratio
         return None;
     }
     let root = gjson::parse(body);
-    for quota in [root.get("error"), gjson::parse(body), root.get("body.error")] {
-        if !quota
-            .get("type")
-            .str()
-            .trim()
-            .eq_ignore_ascii_case("usage_limit_reached")
-        {
+    // Go v8.1.31 checks response.error for a reset, but not for quota scope.
+    for quota in [
+        root.get("error"),
+        gjson::parse(body),
+        root.get("body.error"),
+        root.get("response.error"),
+    ] {
+        if !quota.get("type").str().trim().go_eq_fold("usage_limit_reached") {
             continue;
         }
         let at = quota.get("resets_at").i64();

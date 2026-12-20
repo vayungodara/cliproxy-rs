@@ -883,7 +883,16 @@ pub(crate) fn ws_error(payload: &str, model_level_cooling: bool) -> Option<ExecE
             .all(|p| gjson::get(payload, p).kind() == Kind::Null))
     .then(|| {
         if gjson::get(payload, "response.error").kind() == Kind::Null {
-            response::top_level_error_body(payload)
+            // Go codexTerminalTopLevelErrorBody also copies quota resets. Keep
+            // those fields on the classification copy, off the v8.0.35 wire body.
+            let mut body = response::top_level_error_body(payload)?;
+            for field in ["resets_at", "resets_in_seconds"] {
+                let value = gjson::get(payload, field);
+                if value.kind() != Kind::Null {
+                    body = set_raw(&body, &format!("error.{field}"), value.json());
+                }
+            }
+            Some(body)
         } else {
             response::terminal_failure_body(payload)
         }
