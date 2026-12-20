@@ -220,7 +220,9 @@ pub(crate) fn status_error(status: u16, body: &[u8], headers: HeaderMap, model_l
     } else {
         status
     };
-    let classified = classify(code, &raw);
+    // The fallback message can include the whole body. Strip before classifying it.
+    let sanitized = strip_error_headers(&raw);
+    let classified = classify(code, sanitized.as_deref().unwrap_or(&raw));
     status_error_raw(code, &classified, headers, model_level_cooling)
 }
 
@@ -327,6 +329,9 @@ pub(crate) fn terminal_failure_body(event: &str) -> Option<String> {
     let seq = gjson::get(event, "sequence_number");
     if seq.exists() {
         body = set_raw(&body, "sequence_number", &seq.i64().to_string());
+    }
+    if let Some(stripped) = strip_error_headers(&body) {
+        body = stripped;
     }
     Some(body)
 }
@@ -1191,4 +1196,52 @@ pub(crate) async fn bootstrap(
             }
         }
     }
+}
+
+/// `json` without the header objects an error frame or event carries, which may hold
+/// credentials: client-bound error bodies drop them once their hints are read. `None`
+/// when there are none, so the caller keeps its bytes.
+pub(crate) fn strip_error_headers(json: &str) -> Option<String> {
+    filter_error_headers(json, None)
+}
+
+/// Replace only the first top-level header object with the filtered WebSocket headers,
+/// if supplied, and remove all other copies. Keep untouched frames byte for byte.
+pub fn filter_error_headers(json: &str, top: Option<&str>) -> Option<String> {
+    // Visit every member, including duplicate `error` and `headers` keys. Only descend
+    // through the envelope (at most body/response -> error), never arbitrary user data.
+    fn strip(json: &str, depth: u8, mut top: Option<&str>) -> Option<String> {
+        let root = gjson::parse(json);
+        if root.kind() != Kind::Object {
+            return None;
+        }
+        let mut out = String::from("{");
+        let mut changed = false;
+        root.each(|key, value| {
+            let nested = match (depth, key.str()) {
+                (0, "body" | "response" | "error") | (1, "error") => strip(value.json(), depth + 1, None),
+                _ => None,
+            };
+            let raw = if key.str() == "headers" {
+                let Some(kept) = top.take() else {
+                    changed = true;
+                    return true;
+                };
+                kept
+            } else {
+                nested.as_deref().unwrap_or(value.json())
+            };
+            changed |= raw != value.json();
+            if out.len() > 1 {
+                out.push(',');
+            }
+            out.push_str(key.json());
+            out.push(':');
+            out.push_str(raw);
+            true
+        });
+        out.push('}');
+        changed.then_some(out)
+    }
+    strip(json, 0, top)
 }

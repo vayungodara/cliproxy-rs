@@ -110,6 +110,7 @@ use cpa_core::config::Config;
 use cpa_core::credential::{Credential, MetadataPatch};
 use cpa_core::exec::{ExecError, ExecRequest, ExecResponse, ExecSession, FailureScope};
 
+pub use codex_response::filter_error_headers;
 /// Go `Auth.ExpirationTime`, `authLastRefreshTimestamp` and `authPreferredInterval`, for
 /// the server's plugin refresh schedule (Go `shouldRefresh` for providers without a lead).
 pub use kimi_http::{expiration, last_refresh, preferred_interval};

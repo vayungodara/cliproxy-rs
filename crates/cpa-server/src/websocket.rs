@@ -55,8 +55,8 @@ use tokio::sync::{Notify, mpsc, watch};
 use crate::registry::provider_key;
 use crate::runtime::Runtime;
 use crate::websocket_requests::{
-    self as requests, APPEND, CREATE, Turn, WsError, delete, error_payload, field, payloads_from_chunk, set_raw,
-    set_str,
+    self as requests, APPEND, CREATE, Turn, WsError, client_error_frame, delete, error_payload, field,
+    payloads_from_chunk, set_raw, set_str,
 };
 use crate::websocket_tools::{self as tools, Retained, TurnCache};
 use crate::{classify, dispatch};
@@ -761,7 +761,7 @@ impl Connection {
             let frame = tokio::select! {
                 frame = client.next() => frame,
                 error = &mut lost => {
-                    close_for_upstream_loss(&mut sink, &error).await;
+                    close_for_upstream_loss(&mut sink, &error, crate::respond::passthrough_headers(&self.rt.config())).await;
                     break;
                 }
             };
@@ -807,7 +807,12 @@ impl Connection {
                 Ok(Flow::Next) => {}
                 Ok(Flow::End) => break,
                 Err(Some(error)) => {
-                    close_for_upstream_loss(&mut sink, &error).await;
+                    close_for_upstream_loss(
+                        &mut sink,
+                        &error,
+                        crate::respond::passthrough_headers(&self.rt.config()),
+                    )
+                    .await;
                     break;
                 }
                 // The client left mid-turn: Go's forward returns the cancelled context.
@@ -978,10 +983,11 @@ impl Connection {
                 if ctx.suppress(failure.status) {
                     Forwarded::Suppressed
                 } else if let Some(loss) = self.upstream_loss() {
-                    close_for_upstream_loss(socket, &loss).await;
+                    close_for_upstream_loss(socket, &loss, crate::respond::passthrough_headers(&self.rt.config()))
+                        .await;
                     Forwarded::End
                 } else {
-                    close_for_failure(socket, &failure).await;
+                    close_for_failure(socket, &failure, crate::respond::passthrough_headers(&self.rt.config())).await;
                     Forwarded::End
                 }
             }
@@ -1313,10 +1319,10 @@ impl Connection {
                         return Forwarded::Suppressed;
                     }
                     if let Some(loss) = self.upstream_loss() {
-                        close_for_upstream_loss(socket, &loss).await;
+                        close_for_upstream_loss(socket, &loss, crate::respond::passthrough_headers(cfg)).await;
                         return Forwarded::End;
                     }
-                    close_for_failure(socket, &failure).await;
+                    close_for_failure(socket, &failure, crate::respond::passthrough_headers(cfg)).await;
                     return Forwarded::End;
                 }
                 Some(Ok(chunk)) => chunk,
@@ -1368,7 +1374,7 @@ impl Connection {
                         replay: false,
                         addon: None,
                     };
-                    close_for_failure(socket, &failure).await;
+                    close_for_failure(socket, &failure, crate::respond::passthrough_headers(cfg)).await;
                     return Forwarded::End;
                 }
                 // Codex acknowledges `response.interrupt` with an interrupted
@@ -1380,6 +1386,11 @@ impl Connection {
                 }
                 if completion || kind == "response.incomplete" || kind == "response.failed" {
                     self.local.finished();
+                }
+                // An error this socket survives, or a failed response, reaches the client
+                // without the upstream's credential headers.
+                if matches!(kind.as_str(), "error" | "response.failed" | "response.steer.failed") {
+                    payload = client_error_frame(&payload, crate::respond::passthrough_headers(cfg));
                 }
                 if !send_text(socket, payload).await {
                     return Forwarded::End;
@@ -1520,14 +1531,20 @@ fn exposed(failure: &Failure) -> bool {
 /// the error event and a TCP close, or a bare TCP close. The socket is dropped by the
 /// caller right after. The timeline gets the exposed event, or the hidden reason as a
 /// disconnect, and the connection ends with gorilla's "close sent".
-async fn close_for_failure(socket: &mut Sink, failure: &Failure) {
+/// `passthrough` is `requests.passthrough-headers`: without it no upstream header reaches
+/// the client, and with it credentials still do not.
+async fn close_for_failure(socket: &mut Sink, failure: &Failure, passthrough: bool) {
     if let Some((code, reason)) = close_code(failure) {
         close_with_code(socket, code, &reason).await;
     } else if exposed(failure) {
-        let payload = failure
-            .payload
-            .clone()
-            .unwrap_or_else(|| error_payload(failure.status, &failure.text, failure.addon.as_deref()));
+        let payload = match &failure.payload {
+            Some(raw) => client_error_frame(raw, passthrough),
+            None => error_payload(
+                failure.status,
+                &failure.text,
+                failure.addon.as_deref().filter(|_| passthrough),
+            ),
+        };
         socket.event("response", payload.as_bytes());
         let _ = tokio::time::timeout(TERMINAL_WRITE, socket.send(Message::Text(payload.into()))).await;
     } else {
@@ -1541,12 +1558,13 @@ async fn close_for_failure(socket: &mut Sink, failure: &Failure) {
 /// writes nothing to the timeline.
 // ponytail: Go's final disconnect is whatever its blocked read returns once the notifier
 // closed the socket; this logs gorilla's "close sent".
-async fn close_for_upstream_loss(socket: &mut Sink, error: &ExecError) {
+async fn close_for_upstream_loss(socket: &mut Sink, error: &ExecError, passthrough: bool) {
     let failure = Failure::from_exec(error);
     if let Some((code, reason)) = close_code(&failure) {
         close_with_code(socket, code, &reason).await;
     } else if exposed(&failure) {
-        let payload = error_payload(failure.status, &failure.text, failure.addon.as_deref());
+        let addon = failure.addon.as_deref().filter(|_| passthrough);
+        let payload = error_payload(failure.status, &failure.text, addon);
         let _ = tokio::time::timeout(TERMINAL_WRITE, socket.send(Message::Text(payload.into()))).await;
     }
     socket.terminate(CLOSE_SENT);
