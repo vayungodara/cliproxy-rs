@@ -74,10 +74,15 @@
 # afc8474, +14 KB .text (+16 KB binary, +6 KB archive) over master's build at 80ce87c
 # in this job (30_131_831 to 30_146_167); the lines below are that job's measurements.
 # The rest of the rise came with master's changes since #148's line.
-size.x86_64-unknown-linux-gnu.binary_bytes   44_725_616  2
-size.x86_64-unknown-linux-gnu.text_bytes     30_146_167  2
-size.x86_64-unknown-linux-gnu.rodata_bytes    8_492_512  2
-size.x86_64-unknown-linux-gnu.archive_bytes  19_024_966  2
+# 2026-12-19: built-in model catalogs from router-for-me/models 0a760880 instead of Go
+# v8.0.35's (#311): +476,659 bytes of embedded JSON in .rodata (models.json +52,915,
+# Codex client catalog +419,065, Devin +4,679). At 6ade9f3 this job read .rodata
+# 8_975_840, over the old budget; the lines below are that job's measurements. The rest
+# of the rise came with master's changes since #255's line.
+size.x86_64-unknown-linux-gnu.binary_bytes   45_336_664  2
+size.x86_64-unknown-linux-gnu.text_bytes     30_255_607  2
+size.x86_64-unknown-linux-gnu.rodata_bytes    8_975_840  2
+size.x86_64-unknown-linux-gnu.archive_bytes  19_186_212  2
 # Crates linked into the binary in two or more versions; a new one fails until it is
 # justified here. 2026-10-05: base64, block-buffer, cpufeatures, crypto-common, digest,
 # getrandom, hashbrown (3), rand, rand_core, sha2, thiserror.
@@ -136,17 +141,26 @@ idle.linux.2000.rss_kb    77_492  10
 # 12,216, 12,216 and 12,220 KB over master's last five idle runs, where the read
 # failed; the budget is the median of the four. macos-15 (17,216 and 17,232 KB) and
 # windows-2025 (17,496 and 8,232 KB) stayed inside their ceilings and keep their budgets.
+# 2026-12-19: both macOS RSS budgets re-measured in #311. The built-in models.json the
+# idle scripts read at start grew from 150 to 225 models (router-for-me/models 0a760880),
+# and macOS has no heap trim, so the larger parse stays resident. Two idle runs on
+# bdc2c7d read 18,368 and 19,264 KB on macos-15 and 14,268 and 14,484 KB on
+# macos-15-intel, against 17,440 to 17,984 and 12,592 to 13,160 KB on #310; each budget
+# is the median of the two. windows-2025 read 17,704, 8,236 and 18,124 KB over three idle
+# runs on #311 (bdc2c7d twice, 2f34aa2), the last over its ceiling of 17,930, against
+# 17,292 to 17,456 KB on #310; its budget is the median of the two readings without the
+# known 8,2xx outlier.
 idle.macos-arm64.1.cpu_ms           20   0
 idle.macos-arm64.1.idle_wakeups      3   0
 idle.macos-arm64.1.threads           6   0
-idle.macos-arm64.1.rss_kb       16_592  10
+idle.macos-arm64.1.rss_kb       18_816  10
 idle.macos-x86_64.1.cpu_ms          20   0
 idle.macos-x86_64.1.idle_wakeups     3   0
 idle.macos-x86_64.1.threads          6   0
-idle.macos-x86_64.1.rss_kb      12_994  10
+idle.macos-x86_64.1.rss_kb      14_376  10
 idle.windows.1.cpu_ms         20   0
 idle.windows.1.threads         7   0
-idle.windows.1.rss_kb     16_300  10
+idle.windows.1.rss_kb     17_914  10
 
 # Field-mix soak (bench/soak.sh MIX=field: Claude, Codex and count_tokens requests of
 # 200 KB to 2 MB from 4 sessions, on release tags and weekly): VmHWM at the end of the

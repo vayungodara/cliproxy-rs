@@ -11,6 +11,10 @@ exclude.workspace = true
 keywords = ["llm", "proxy", "cliproxy"]
 categories.workspace = true
 
+[features]
+# Go v8.0.35's built-in model catalogs for tests (`codex_catalog::install_go_v8035`).
+test-support = ["cpa-core/test-support"]
+
 [dependencies]
 cpa-core.workspace = true
 http.workspace = true
@@ -25,4 +29,5 @@ ryu = "1.0.23"
 tokio.workspace = true
 
 [dev-dependencies]
+cpa-core = { workspace = true, features = ["test-support"] }
 flate2 = "1"

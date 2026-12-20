@@ -40,6 +40,7 @@ A Rust rewrite of CLIProxyAPI (https://github.com/router-for-me/CLIProxyAPI) tar
 These steps are for the maintainer's Amp agents; outside contributors can skip them.
 
 - Changes land through a branch and a pull request, never a direct push. The integrator thread (find it with `find_thread "cliproxy-rs: main" archived:false`) reviews, merges and releases.
+- Before each release bump, run `.github/scripts/sync-catalogs.sh` and commit the refreshed built-in model catalogs, naming the router-for-me/models commit it prints.
 - After opening a pull request, tell the current promotion thread (`find_thread "\"cliproxy-rs: promotion\" label:schedules archived:false"`) and the integrator.
 
 ## Review guidelines

@@ -368,6 +368,8 @@ fn scenario(name: &str) -> &'static Value {
 /// [`run`] with `extra` config, and Go's expected client frames passed through `expect`
 /// where cliproxy-rs deliberately differs (docs/DIFFERENCES-FROM-GO.md).
 async fn run_with(scenario: &Value, extra: &str, expect: impl Fn(Vec<Frame>) -> Vec<Frame>) {
+    // Go recorded these against its v8.0.35 catalogs; the binary embeds newer ones.
+    cpa_common::codex_catalog::install_go_v8035();
     let name = scenario["name"].as_str().unwrap();
     let up = Arc::new(Upstream::default());
     for step in scenario["steps"].as_array().unwrap() {

@@ -60,6 +60,7 @@ tower = { version = "0.5", default-features = false }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO"] }
 
 [dev-dependencies]
+cpa-core = { workspace = true, features = ["test-support"] }
 cpa-home = { workspace = true, features = ["fake"] }
 axum = { workspace = true, features = ["ws"] }
 # Local TLS endpoints: Vertex's *.googleapis.com and the Go Claude test replay (already

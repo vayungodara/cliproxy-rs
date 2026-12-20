@@ -213,6 +213,9 @@ async fn go_reference_scenarios() {
 /// The scenarios recorded from Go v8.0.27 for the behaviour ported from it.
 #[tokio::test]
 async fn go_v8_0_27_scenarios() {
+    // Recorded with Go's own catalog, which v8.0.35's matches for these models; the binary
+    // embeds newer ones.
+    let _go = cpa_core::registry::go_v8035::models_on_this_thread();
     let fixture: Value = serde_json::from_str(include_str!("../tests/fixtures/antigravity_v8_0_27_go.json")).unwrap();
     assert_eq!(fixture["go"], "v8.0.27");
     let scenarios = fixture["executor"].as_array().unwrap();

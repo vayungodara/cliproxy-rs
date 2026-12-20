@@ -248,6 +248,8 @@ const PREVIEW_ENTRY: &str = r#"{"id":"grok-imagine-video-1.5-preview","model":"g
 /// One process holds one registry overlay, so the two fixtures replay in turn.
 #[tokio::test]
 async fn media_routes_match_go() {
+    // Go recorded this against its v8.0.35 catalogs; the binary embeds newer ones.
+    cpa_common::codex_catalog::install_go_v8035();
     let media: Fixture = serde_json::from_str(include_str!("fixtures/media_go.json")).expect("fixture parses");
     let speech: Fixture = serde_json::from_str(include_str!("fixtures/speech_go.json")).expect("fixture parses");
     // v8.0.35 adds the speech builtins to the xAI catalog (6a853dce): the 6fecc6e Grok

@@ -1749,6 +1749,8 @@ async fn model_definitions_fall_back_to_registered_models_by_channel() {
 /// `reference/manage` (its second output).
 #[tokio::test]
 async fn model_definitions_match_go_by_channel() {
+    // Go recorded this against its v8.0.35 catalogs; the binary embeds newer ones.
+    cpa_common::codex_catalog::install_go_v8035();
     let go: serde_json::Map<String, Value> =
         serde_json::from_str(include_str!("fixtures/model_definitions_go.json")).unwrap();
     let f = Fixture::from_yaml("definitions-go", |auth, hash| {

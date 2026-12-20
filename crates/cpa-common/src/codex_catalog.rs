@@ -86,6 +86,16 @@ pub fn restore_embedded() -> Result<bool, String> {
     load(crate::codex_client::CLIENT_MODELS_JSON.as_bytes())
 }
 
+/// Publishes Go v8.0.35's built-in models.json, Devin and Codex client catalogs
+/// process-wide (`cpa_core::registry::go_v8035::install`), for tests that replay vectors
+/// Go recorded against them.
+#[cfg(any(test, feature = "test-support"))]
+pub fn install_go_v8035() {
+    use cpa_core::registry::go_v8035;
+    go_v8035::install();
+    load(go_v8035::CODEX_CLIENT_MODELS_JSON).unwrap();
+}
+
 /// `ValidateCodexClientModelsJSON`: the fields a complete Codex client catalog needs.
 // ponytail: decode failures carry serde_json's wording, not encoding/json's; the text
 // is only logged.

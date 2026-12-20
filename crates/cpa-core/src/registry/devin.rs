@@ -892,6 +892,12 @@ pub fn lookup(id: &str) -> Option<ModelInfo> {
 mod tests {
     use super::*;
 
+    /// The built-in catalog passes the check a refresh applies (.github/scripts/sync-catalogs.sh).
+    #[test]
+    fn embedded_catalog_validates() {
+        assert!(!validate(EMBEDDED).unwrap().is_empty());
+    }
+
     #[test]
     fn display_names_lose_effort_words_repeatedly() {
         assert_eq!(clean_display_name(" GLM 5 High Fast "), "GLM 5");
