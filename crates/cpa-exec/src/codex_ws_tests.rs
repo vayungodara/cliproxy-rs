@@ -589,6 +589,28 @@ async fn bootstrap_overload_fails_over_without_disconnect_notice() {
     );
 }
 
+#[tokio::test]
+async fn bootstrap_overload_keeps_the_turn_limit_after_a_context_error_rewrite() {
+    const FAILED: &str = r#"{"type":"response.failed","response":{"error":{"code":"turn_rate_limit_exceeded","message":"Too many tokens this minute"}}}"#;
+    let (_up, url) = upstream(vec![Act::Send(vec![FAILED])]).await;
+    let cfg = Config::parse("codex:\n  stream-bootstrap-buffering: true\n").unwrap();
+    let error = CodexExecutor::new()
+        .unwrap()
+        .execute_in_session(&credential(&url), request(BODY), &cfg, &session(false))
+        .await
+        .err()
+        .expect("turn limit before output");
+    assert_eq!(
+        (error.status, error.scope, error.retry_after),
+        (429, FailureScope::Model, None)
+    );
+    assert!(response::is_transient_rate_limit(&error));
+    assert_eq!(
+        error.body,
+        r#"{"error":{"message":"Too many tokens this minute","type":"invalid_request_error","code":"context_too_large"}}"#
+    );
+}
+
 /// An upstream close with 1009 reaches the turn as Go's fixed request-scoped 413
 /// (`mapCodexWebsocketReadError`), while the session's loss keeps the upstream reason
 /// (gorilla's close error, which the downstream handler turns into close 1009).

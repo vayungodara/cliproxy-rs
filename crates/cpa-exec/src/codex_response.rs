@@ -576,11 +576,10 @@ pub(crate) fn is_overload(body: &str) -> bool {
         || ((kind == "server_error" || code == "server_error") && message.contains("you can retry your request"))
 }
 
-/// The error a bootstrap overload fails over with (v8.0.76 7dd360d9, deacbf21): a 429
-/// that has a retry hint as it is, otherwise `newCodexBootstrapOverloadErrWithRetryAfter`,
-/// the 503 the upstream refused to put on the wire, with the in-stream error's hint.
+/// Go reclassifies the original overload body. The WebSocket path already rewrote
+/// it for the client, so keep the transient verdict even without a retry hint.
 pub(crate) fn bootstrap_overload(stream_error: ExecError, body: &str) -> ExecError {
-    if stream_error.status == 429 && stream_error.retry_after.is_some() {
+    if stream_error.status == 429 && (stream_error.retry_after.is_some() || is_transient_rate_limit(&stream_error)) {
         return stream_error;
     }
     let mut error = status_error(503, body.as_bytes(), HeaderMap::new(), false);

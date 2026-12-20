@@ -1609,15 +1609,39 @@ impl Scheduler {
         };
         let status = crate::classify::go_status(error);
         let text = crate::classify::error_text(error);
-        let prev = self.cooldowns.get_mut(&key);
+        let codex_model = c.provider == "codex" && !model.is_empty() && !credential_quota;
+        let account = if codex_model {
+            self.cooldowns
+                .get(&(c.id.clone(), String::new()))
+                .and_then(|s| s.quota_block(now))
+                .filter(|q| q.kind.reason == "credential_quota")
+        } else {
+            None
+        };
+        let mut prev = self.cooldowns.get_mut(&key);
         // An ended bounded window that a newer probe took over, or that opened after this
         // attempt was picked, waits for its own probe: this older answer neither renews
         // nor replaces it. Inside a live window the handling below applies.
         if prev.as_ref().is_some_and(|s| s.protected_probe(picked, now)) {
             return;
         }
+        // Go releaseModelWrap runs on the next failure, not when routing reads
+        // the wait. A zero turn under quota may have cleared the model layer.
+        if codex_model
+            && account.is_none()
+            && let Some(s) = prev.as_deref_mut()
+            && s.credential
+            && s.quota_block(now).is_none()
+        {
+            let own = s.covered.take();
+            s.turn_until = own.as_ref().and_then(|m| m.turn_until);
+            s.auth_until = own.as_ref().and_then(|m| m.auth_until);
+            s.credential = false;
+            s.quota = false;
+            s.quota_kind = None;
+            s.level = 0;
+        }
         // A refresh clears a Codex model's 401 independently of its other waits.
-        let codex_model = c.provider == "codex" && !model.is_empty() && !credential_quota;
         let auth_failure = codex_model && status == 401 && !disabled;
         if c.provider == "codex"
             && (auth_failure || (!action.force_cooldown && cpa_exec::is_transient_rate_limit(error)))
@@ -1646,6 +1670,14 @@ impl Scheduler {
             // Model-less errors share the ordinary credential retry slot.
             if model.is_empty() {
                 state.separate_retry(now);
+            } else if let Some(block) = account
+                && !state.credential
+                && state.retry_at() <= now
+                && block.deadline > now
+            {
+                // The model had no live entry when extend_siblings ran.
+                state.promote_quota(block);
+                state.credential = true;
             }
             let retry = if auth_failure {
                 state.auth_until = Some(now + AUTH_WAIT);
@@ -3383,6 +3415,30 @@ mod tests {
             !restored.transient_wait(&other, "sibling", now),
             "not a Codex credential"
         );
+    }
+
+    #[test]
+    fn turn_during_credential_quota_keeps_the_outer_wait_until_the_next_failure() {
+        let c = codex("one");
+        let p = Policy::default();
+        let now = Instant::now();
+        let a = ("a", &turn(Some(300)));
+        let b = ("b", &hinted(FailureScope::Credential, secs(10)));
+        for (first, second, end) in [(b, a, 301), (a, b, 300)] {
+            let mut s = Scheduler::default();
+            let picked = s.generation;
+            let dispatched = [s.dispatch(), s.dispatch(), s.dispatch(), s.dispatch()];
+            for (i, (model, result)) in [first, second, ("a", &turn(Some(0)))].into_iter().enumerate() {
+                s.record_dispatched(&c, model, result, &p, picked, dispatched[i], now + secs(i as u64));
+            }
+            let at = now + secs(15);
+            assert_eq!(s.wait(&c, "b", at), None);
+            assert_eq!(s.wait(&c, "a", at), Some(secs(end - 15)));
+            assert_eq!(s.wait(&c, "a", now + secs(end)), None);
+            s.record_dispatched(&c, "a", &turn(Some(1)), &p, picked, dispatched[3], at);
+            assert_eq!(s.wait(&c, "a", at), Some(secs(1)));
+            assert_eq!(s.wait(&c, "a", at + secs(1)), None);
+        }
     }
 
     #[test]
