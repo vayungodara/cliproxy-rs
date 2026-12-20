@@ -1724,12 +1724,16 @@ fn turn_limit_flag_survives_the_body_rewrite() {
     let error = response::status_error(429, plain.as_bytes(), HeaderMap::new(), false);
     assert!(!crate::is_transient_rate_limit(&error));
 
-    // The explicit code is absent from the v8.0.35 wire body. Its message alone
-    // would select the transient path and bypass the quota floor.
-    let frame = r#"{"type":"error","status":429,"code":"rate_limit_exceeded","body":{"message":"model is at capacity"},"headers":{"retry-after":"1"}}"#;
-    let error = ws_error(frame, false).unwrap();
-    assert_eq!(error.retry_after, Some(Duration::from_secs(1)));
-    assert!(!crate::is_transient_rate_limit(&error));
+    // Only the code-less frame takes the transient path. Both keep the same
+    // v8.0.35 wire body, which omits the explicit code.
+    for (code, transient) in [(r#""code":"rate_limit_exceeded","#, false), ("", true)] {
+        let frame = format!(
+            r#"{{"type":"error","status":429,{code}"body":{{"message":"model is at capacity"}},"headers":{{"retry-after":"1"}}}}"#
+        );
+        let error = ws_error(&frame, false).unwrap();
+        assert_eq!(error.retry_after, Some(Duration::from_secs(1)));
+        assert_eq!(crate::is_transient_rate_limit(&error), transient, "{frame}");
+    }
 }
 
 #[test]

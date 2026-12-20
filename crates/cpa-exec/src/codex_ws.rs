@@ -876,13 +876,20 @@ pub(crate) fn ws_error(payload: &str, model_level_cooling: bool) -> Option<ExecE
     // hint (docs/DIFFERENCES-FROM-GO.md).
     let top = response::headers_at(payload, &["headers"]);
     // For explicit 429s v8.0.35's wire body omits `response.error` and top-level
-    // codes. Read those fallbacks in v8.1.31 order without changing the client body.
+    // codes. Overlay just the fallback error: Go also checks `body` for capacity.
     let fallback = (status == 429
         && ["body.error", "error"]
             .iter()
             .all(|p| gjson::get(payload, p).kind() == Kind::Null))
-    .then(|| response::terminal_failure_body(payload))
-    .flatten();
+    .then(|| {
+        if gjson::get(payload, "response.error").kind() == Kind::Null {
+            response::top_level_error_body(payload)
+        } else {
+            response::terminal_failure_body(payload)
+        }
+    })
+    .flatten()
+    .map(|b| set_raw(&out, "error", gjson::get(&b, "error").json()));
     let classified = fallback.as_deref().unwrap_or(&out);
     // Usage records also copy ExecError.headers. Nested headers stay local to parsing.
     let mut error = response::status_error_raw(status, classified, top, model_level_cooling);
