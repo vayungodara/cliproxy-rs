@@ -7,7 +7,8 @@ use cpa_core::credential::Credential;
 use cpa_core::gostr::GoStr;
 use serde_json::Value;
 
-const DEFAULT_LOCATION: &str = "us-central1";
+// v8.1 ba06ec58: global, as in the executor.
+const DEFAULT_LOCATION: &str = "global";
 
 /// `strings.HasPrefix(strings.ToLower(s), prefix)` then `s[len(prefix):]`, matching
 /// ASCII case variants only. Go also lowercases `İ` (U+0130, two bytes) to `i`, so it
@@ -140,7 +141,7 @@ fn metadata_str<'a>(credential: &'a Credential, key: &str) -> Option<&'a str> {
 }
 
 /// `VertexOpenAPILocation`: an `openapi_location` override, else the credential's
-/// location when no default is given, else the default (us-central1 when empty).
+/// location when no default is given, else the default (global when empty).
 pub(crate) fn location(credential: &Credential, default: &str) -> String {
     let no_default = default.trim().is_empty();
     for key in ["openapi_location", "openapi-location", "location"] {
@@ -198,8 +199,7 @@ pub(crate) fn auth_project_id(credential: &Credential) -> String {
 /// `VertexOpenAPIHostBaseURL`.
 fn host_base_url(location: &str) -> String {
     match location.trim() {
-        "" => format!("https://{DEFAULT_LOCATION}-aiplatform.googleapis.com"),
-        loc if loc.go_eq_fold("global") => "https://aiplatform.googleapis.com".into(),
+        loc if loc.is_empty() || loc.go_eq_fold("global") => "https://aiplatform.googleapis.com".into(),
         loc => format!("https://{loc}-aiplatform.googleapis.com"),
     }
 }
@@ -240,10 +240,26 @@ pub(crate) fn service_account_base_url(base: &str, version: &str, project: &str,
     if !has_version_segment(&base) {
         base = format!("{base}/{}", or_v1(version));
     }
-    format!(
+    let built = format!(
         "{base}/projects/{}/locations/{location}/endpoints/openapi",
         project.trim()
-    )
+    );
+    // v8.1 `rewriteVertexOpenAPILocation`: a Google host takes the host of the location
+    // the path names, so a configured us-central1 host follows the global default.
+    if !is_google_host(&built) {
+        return built;
+    }
+    match path_start(&built) {
+        Some(at) => format!("{}{}", host_base_url(location), &built[at..]),
+        None => built,
+    }
+}
+
+/// Where the path of a URL starts: the first `/` after `://`, before any query.
+fn path_start(url: &str) -> Option<usize> {
+    let from = url.find("://").map_or(0, |i| i + 3);
+    let end = url[from..].find(['?', '#']).map_or(url.len(), |i| from + i);
+    url[from..end].find('/').map(|i| from + i)
 }
 
 /// `VertexAPIKeyOpenAPIBaseURL`: a third-party Vertex-compatible relay.
@@ -386,9 +402,32 @@ mod tests {
         );
         assert_eq!(
             api_key_base_url("https://example.com/api/", "v1", "p", ""),
-            "https://example.com/api/v1/projects/p/locations/us-central1/endpoints/openapi"
+            "https://example.com/api/v1/projects/p/locations/global/endpoints/openapi"
         );
         assert_eq!(api_key_base_url(" ", "v1", "p", "x"), "");
+        // A configured Google host follows the location the path names; relays and
+        // located paths stay as configured.
+        assert_eq!(
+            service_account_base_url("https://us-central1-aiplatform.googleapis.com", "v1", "p", "global"),
+            "https://aiplatform.googleapis.com/v1/projects/p/locations/global/endpoints/openapi"
+        );
+        assert_eq!(
+            service_account_base_url("https://aiplatform.googleapis.com/v1beta1", "", "p", "europe-west4"),
+            "https://europe-west4-aiplatform.googleapis.com/v1beta1/projects/p/locations/europe-west4/endpoints/openapi"
+        );
+        assert_eq!(
+            service_account_base_url("https://relay.example/v1", "v1", "p", "global"),
+            "https://relay.example/v1/projects/p/locations/global/endpoints/openapi"
+        );
+        assert_eq!(
+            service_account_base_url(
+                "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1",
+                "v1",
+                "p",
+                "global"
+            ),
+            "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/endpoints/openapi"
+        );
         assert!(is_google_host(""));
         assert!(is_google_host("https://aiplatform.googleapis.com/v1"));
         assert!(is_google_host("https://us-central1-aiplatform.googleapis.com"));
@@ -411,6 +450,6 @@ mod tests {
             serde_json::json!({"openapi-location": " us-east5 ", "location": "x"}),
         );
         assert_eq!(location(&over, "global"), "us-east5");
-        assert_eq!(location(&credential(&[], Value::Null), " "), "us-central1");
+        assert_eq!(location(&credential(&[], Value::Null), " "), "global");
     }
 }

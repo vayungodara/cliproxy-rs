@@ -283,6 +283,32 @@ async fn media_routes_match_go() {
     );
 }
 
+/// Go v8.1 (5026f365), a listed addition (docs/DIFFERENCES-FROM-GO.md): the xAI and
+/// OpenAI-compatible executors forward the client's User-Agent where these v8.0.35
+/// recordings show Go's default or `cli-proxy-openai-compat`. The video handler's own
+/// download of `/files/...` keeps Go's default.
+fn v8_1_user_agent(request: &str, client_ua: &str) -> String {
+    if request
+        .split(' ')
+        .nth(1)
+        .is_some_and(|path| path.starts_with("/files/"))
+    {
+        return request.to_owned();
+    }
+    let head = request.find("\r\n\r\n").map_or(request.len(), |end| end + 2);
+    for recorded in ["Go-http-client/1.1", "cli-proxy-openai-compat"] {
+        let line = format!("\r\nUser-Agent: {recorded}\r\n");
+        if let Some(at) = request[..head].find(&line) {
+            return format!(
+                "{}\r\nUser-Agent: {client_ua}\r\n{}",
+                &request[..at],
+                &request[at + line.len()..]
+            );
+        }
+    }
+    request.to_owned()
+}
+
 /// Replays `fixture` on a fresh runtime; `expected` is the response a scenario must give.
 async fn replay(tag: &str, fixture: &Fixture, expected: impl Fn(&Scenario) -> String) -> Vec<String> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -408,10 +434,15 @@ async fn replay(tag: &str, fixture: &Fixture, expected: impl Fn(&Scenario) -> St
         {
             diffs.push(diff);
         }
-        if requests != s.requests {
+        let client_ua = s
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+            .map_or("media-golden/1", |(_, value)| value.as_str());
+        let want_requests: Vec<String> = s.requests.iter().map(|r| v8_1_user_agent(r, client_ua)).collect();
+        if requests != want_requests {
             diffs.push(format!(
-                "upstream requests:\n  go   {:?}\n  rust {requests:?}",
-                s.requests
+                "upstream requests:\n  go   {want_requests:?}\n  rust {requests:?}"
             ));
         }
         if !diffs.is_empty() {

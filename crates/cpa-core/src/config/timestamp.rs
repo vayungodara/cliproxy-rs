@@ -139,8 +139,24 @@ impl serde::Serialize for AsJson<'_> {
             // local tag into `any` as the node's value).
             Value::Tagged(t) => AsJson(&t.value).serialize(s),
             Value::Sequence(items) => s.collect_seq(items.iter().map(AsJson)),
-            Value::Mapping(m) => s.collect_map(m.iter().map(|(k, v)| (k, AsJson(v)))),
+            Value::Mapping(m) => s.collect_map(m.iter().map(|(k, v)| (Key(k), AsJson(v)))),
             other => other.serialize(s),
+        }
+    }
+}
+
+/// A mapping key for JSON: a string as itself, any other key (`null`, `1`, `[a]`) as
+/// its YAML text, which JSON object keys can hold.
+struct Key<'a>(&'a serde_yaml_ng::Value);
+
+impl serde::Serialize for Key<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            serde_yaml_ng::Value::String(k) => s.serialize_str(k),
+            other => {
+                let text = serde_yaml_ng::to_string(other).map_err(serde::ser::Error::custom)?;
+                s.serialize_str(text.trim_end())
+            }
         }
     }
 }

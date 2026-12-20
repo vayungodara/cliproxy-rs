@@ -410,11 +410,33 @@ pub(crate) fn captured_lines(lines: ExecStream, capture: CaptureSink) -> ExecStr
 /// `b, _ := io.ReadAll` does) becomes the status error.
 pub(crate) async fn error_from(capture: &CaptureSink, upstream: Upstream) -> ExecError {
     let status = upstream.status;
+    let headers = upstream.headers;
     let body = proxy::read_all(upstream.body, proxy::MAX_ERROR_BODY, true)
         .await
         .unwrap_or_default();
     capture.record(CaptureEvent::ResponseChunk(&body));
-    status_err(status, body)
+    google_status_err(status, &headers, body)
+}
+
+/// v8.1 ed1c23f9 `newGeminiStatusErr`: [`status_err`] with a 429's retry hint, which the
+/// scheduler applies as a trusted cooldown (bounded by `max-trusted-cooldown`).
+pub(crate) fn google_status_err(status: u16, headers: &http::HeaderMap, body: Bytes) -> ExecError {
+    let retry_after = crate::gemini_errors::retry_after(status, headers, &body, std::time::SystemTime::now());
+    let mut error = status_err(status, body);
+    error.retry_after = retry_after;
+    error
+}
+
+/// v8.1 cf07c78a: a 200 answer that ended abnormally with no visible output fails over
+/// (`CheckGeminiZeroOutputNonStream`), recorded and published as Go's executors do.
+pub(crate) fn check_zero_output(req: &ExecRequest, data: &[u8]) -> Result<(), ExecError> {
+    let Some(error) = crate::gemini_errors::zero_output(req.response_format, data) else {
+        return Ok(());
+    };
+    let message = String::from_utf8_lossy(&error.body).into_owned();
+    req.capture().record(CaptureEvent::ResponseError(&message));
+    req.usage.publish_failure_with_usage(error.status, &message);
+    Err(error)
 }
 
 /// `io.ReadAll` of the whole response, then Go's status check (countTokens and
@@ -426,7 +448,7 @@ async fn read_then_check(capture: &CaptureSink, upstream: Upstream) -> Result<(h
     let limit = if ok { usize::MAX } else { proxy::MAX_ERROR_BODY };
     let data = read_captured(capture, upstream, limit).await?;
     if !ok {
-        return Err(status_err(status, data));
+        return Err(google_status_err(status, &headers, data));
     }
     Ok((headers, data))
 }
@@ -575,6 +597,7 @@ impl GeminiExecutor {
         if !req.stream {
             let data = read_captured(capture, upstream, usize::MAX).await?;
             req.usage.response_body(to, &data);
+            check_zero_output(req, &data)?;
             let out = translate_non_stream(req, to, &body, &data)?;
             claude_error(req, &out)?;
             return Ok(ExecResponse {

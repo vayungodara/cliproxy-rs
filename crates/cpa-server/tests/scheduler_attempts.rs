@@ -82,9 +82,12 @@ async fn upstream(State(mock): State<Arc<Mock>>, req: Request) -> Response {
             }));
             ([("content-type", "text/event-stream")], Body::from_stream(broken)).into_response()
         }
-        Mode::BeforeCommit | Mode::AfterCommit => {
-            ([("content-type", "text/event-stream")], "data: recovered\n\n").into_response()
-        }
+        // A complete stream: since 4f2e5270 one without `message_stop` is a failed attempt.
+        Mode::BeforeCommit | Mode::AfterCommit => (
+            [("content-type", "text/event-stream")],
+            "data: recovered\n\ndata: {\"type\":\"message_stop\"}\n\n",
+        )
+            .into_response(),
         _ => ([("content-type", "application/json")], "{\"ok\":true}").into_response(),
     }
 }

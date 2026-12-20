@@ -151,6 +151,13 @@ fn normalize(text: &str) -> String {
     out
 }
 
+/// v8.1 07290e18 (DIFFERENCES-FROM-GO.md): Chat Completions answers end a token limit
+/// with `finish_reason` "length" where v8.0.35 recorded "max_tokens"; only that field of
+/// the Go recording changes, `native_finish_reason` keeps the upstream value.
+fn v81_finish_reason(go: &str) -> String {
+    go.replace(r#""finish_reason":"max_tokens""#, r#""finish_reason":"length""#)
+}
+
 /// `left == right`, failing with the first differing offset and its surroundings.
 fn assert_same(name: &str, what: &str, left: &str, right: &str) {
     if left == right {
@@ -375,14 +382,14 @@ async fn replay_go_scenarios(scenarios: &[Value]) -> usize {
             name,
             "output",
             &normalize(output.as_deref().unwrap_or("<none>")),
-            &normalize(s["output"].as_str().unwrap_or("<none>")),
+            &normalize(&v81_finish_reason(s["output"].as_str().unwrap_or("<none>"))),
         );
         let want_stream = client_bytes(client, alt, s["chunks"].as_array().map_or(&[][..], Vec::as_slice));
         assert_same(
             name,
             "stream",
             &normalize(&String::from_utf8_lossy(&streamed)),
-            &normalize(&String::from_utf8_lossy(&want_stream)),
+            &normalize(&v81_finish_reason(&String::from_utf8_lossy(&want_stream))),
         );
         let summary =
             compaction::summary_text(s["upstream"]["body"].as_str().unwrap_or_default().as_bytes()).unwrap_or_default();

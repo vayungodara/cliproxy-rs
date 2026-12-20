@@ -287,6 +287,7 @@ async fn go_reference_scenarios() {
         let cred = credential(s, &cfg, &addr);
         let (recorder, capture, sink) = crate::openai_compat_usage::sinks();
         let (req, op) = request(s, sink);
+        let client_headers = req.headers.clone();
         let result = if op.starts_with("images") {
             let path = s["request_path"].as_str().unwrap_or_default().to_owned();
             executor.images(&cred, req, &path, &cfg).await
@@ -321,18 +322,15 @@ async fn go_reference_scenarios() {
             },
         }
         if let Some(mock) = &mock {
-            let want = match s["request_b64"].as_str() {
-                Some(b64) => {
-                    Some(base64::engine::Engine::decode(&base64::engine::general_purpose::STANDARD, b64).unwrap())
-                }
-                None => s["request"].as_str().map(|r| r.as_bytes().to_vec()),
-            };
+            // Recorded at Go v8.0.35, which always sent its own User-Agent.
+            let want = want_bytes(s)
+                .map(|r| crate::openai_compat_usage::v8_1_user_agent(&r, USER_AGENT, &client_headers, USER_AGENT));
             assert_eq!(
                 mock.request().map(|r| String::from_utf8_lossy(&r).into_owned()),
-                want.map(|r| String::from_utf8_lossy(&r).into_owned()),
+                want.as_ref().map(|r| String::from_utf8_lossy(r).into_owned()),
                 "{name}: upstream request"
             );
-            assert_eq!(mock.request(), want_bytes(s), "{name}: upstream request bytes");
+            assert_eq!(mock.request(), want, "{name}: upstream request bytes");
             let raw = mock.raw.lock().unwrap().clone().unwrap();
             let target = String::from_utf8_lossy(&raw)
                 .split(' ')
@@ -1088,4 +1086,32 @@ async fn compat_tool_call_turns_get_placeholder_reasoning() {
     let openai = r#"{"model":"cc","reasoning_effort":"high","messages":[{"role":"user","content":"read"},{"role":"assistant","content":"","reasoning_content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"Read","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_1","content":"a"}]}"#;
     let wire = compat_reasoning_run("acme-compat", true, "openai", openai).await;
     assert_eq!(seen(&wire), (Value::from("high"), Value::from("")), "{wire}");
+}
+
+/// Go v8.1 (5026f365), a listed addition: the client's User-Agent replaces
+/// `cli-proxy-openai-compat`, which stays the fallback for none or only spaces, and a
+/// `header:User-Agent` attribute wins over both.
+#[test]
+fn v8_1_user_agent_follows_the_client() {
+    let ua = |attributes: Value, client: Option<&str>| {
+        let s = serde_json::json!({
+            "config_auth": -1, "provider": "openai-compatibility", "attributes": attributes,
+            "model": "m", "payload": "{}", "source": "openai", "op": "execute",
+            "headers": client.map(|ua| serde_json::json!({"User-Agent": ua})).unwrap_or_default(),
+        });
+        let cred = credential(&s, &Config::parse("").unwrap(), "");
+        let (req, _) = request(&s, crate::openai_compat_usage::sinks().2);
+        let mut headers = base_headers("k", "application/json", &req);
+        apply_custom(&mut headers, &cred, &req);
+        headers.get("User-Agent").map(str::to_owned)
+    };
+    let none = serde_json::json!({});
+    assert_eq!(ua(none.clone(), Some(" client/1.0 ")).as_deref(), Some("client/1.0"));
+    assert_eq!(ua(none.clone(), Some("  ")).as_deref(), Some("cli-proxy-openai-compat"));
+    assert_eq!(ua(none, None).as_deref(), Some("cli-proxy-openai-compat"));
+    let custom = serde_json::json!({"header:User-Agent": "configured-compat-ua/3.0"});
+    assert_eq!(
+        ua(custom, Some("client/1.0")).as_deref(),
+        Some("configured-compat-ua/3.0")
+    );
 }

@@ -74,6 +74,18 @@ pub fn custom_headers(
     out
 }
 
+/// Go v8.1 `misc.EnsureHeader(req, clientHeaders, "User-Agent", fallback)` (5026f365)
+/// on a request that has no User-Agent yet: the client's first User-Agent with
+/// `strings.TrimSpace`, as raw bytes (non-UTF-8 kept), or `fallback` when it sent none or
+/// only white space.
+pub fn client_user_agent<'a>(client: &'a HeaderMap, fallback: &'a str) -> &'a [u8] {
+    client
+        .get(http::header::USER_AGENT)
+        .map(|v| crate::gostr::trim_space(v.as_bytes()))
+        .filter(|ua| !ua.is_empty())
+        .unwrap_or(fallback.as_bytes())
+}
+
 /// Go `replaceCPASessionID`: every case-insensitive `$CPA-SESSION-ID` becomes `session`.
 fn replace_session(value: &str, session: &str) -> String {
     let bytes = value.as_bytes();
@@ -143,5 +155,21 @@ mod tests {
         assert_eq!(replace_session("$cpa", "x"), "$cpa");
         assert_eq!(replace_session("$CPA-SESSION-ID$cpa-session-id", "x"), "xx");
         assert_eq!(replace_session("a$CPA-SESSION-IDb", "é"), "aéb");
+    }
+
+    /// Go v8.1 `EnsureHeader` (5026f365): `strings.TrimSpace` on the client's bytes,
+    /// which keeps non-UTF-8 bytes as sent and trims Unicode white space.
+    #[test]
+    fn client_user_agent_trims_bytes_as_go() {
+        let ua = |raw: &[u8]| {
+            let mut client = HeaderMap::new();
+            client.insert(http::header::USER_AGENT, http::HeaderValue::from_bytes(raw).unwrap());
+            client_user_agent(&client, "fallback/1").to_vec()
+        };
+        assert_eq!(ua(b" agent/1 (\xff\xfe) "), b"agent/1 (\xff\xfe)");
+        assert_eq!(ua(b"\xc2\xa0agent/\xc3\xa9\xc2\xa0"), b"agent/\xc3\xa9");
+        assert_eq!(ua(b"\xffagent"), b"\xffagent");
+        assert_eq!(ua(b"  "), b"fallback/1");
+        assert_eq!(client_user_agent(&HeaderMap::new(), "fallback/1"), b"fallback/1");
     }
 }

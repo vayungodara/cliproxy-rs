@@ -1,5 +1,7 @@
-//! Field shapes generated from Go structs at ae3ee3be. Runtime defaults and provider
-//! sanitizers are separate; this does not claim to replace those normalizers.
+//! Field shapes generated from Go structs at v8.1.31 (4bcc50d0), a superset of the
+//! v8.0.35 target's, so a v8.1 config loads; [`super::unsupported`] lists the v8.1 keys
+//! without behaviour. Runtime defaults and provider sanitizers are separate; this does
+//! not claim to replace those normalizers.
 use crate::gostr::GoStr;
 use anyhow::{Context, bail};
 use serde_json::Value as Schema;
@@ -137,7 +139,12 @@ fn walk(value: &Value, schema: &Schema, path: &str, strict: bool) -> anyhow::Res
         // Routing is shared with the legacy layout, and `models` is no v8 path parent:
         // Go decodes null into their zero structs. yaml.v3 skips the web search result
         // cache's own unmarshaler for null, which leaves its zero config.
+        // yaml.v3 decodes a null `RequestScopedErrorRule` list item (on an API key or
+        // group, or in an `oauth.request-scoped-errors` channel) into a zero rule, which
+        // the sanitizers drop: `[null]` is an empty override.
+        let null_rule = path.ends_with(']') && schema.pointer("/fields/match-regexr").is_some();
         if schema.get("fields").is_some()
+            && !null_rule
             && !matches!(
                 path,
                 "config.routing" | "config.models" | "config.client.codex.web-search-result-cache"
@@ -161,6 +168,7 @@ fn walk(value: &Value, schema: &Schema, path: &str, strict: bool) -> anyhow::Res
             "bool" => value.is_bool() || value.as_str().and_then(go_bool).is_some(),
             "int" => go_int(value).is_some(),
             "port" => go_int(value).is_some(), // Config bounds listener ports separately.
+            "float" => value.as_f64().is_some(),
             "version" => value.as_i64() == Some(8),
             // yaml.v3 decodes a time.Duration from a string through time.ParseDuration
             // and rejects integers.
@@ -479,7 +487,7 @@ fn image_mode(value: &Value) -> Result<Value, String> {
 fn zero_of(kind: &str) -> Option<Value> {
     match kind {
         "bool" | "image-mode" => Some(Value::Bool(false)),
-        "int" | "port" => Some(Value::from(0)),
+        "int" | "port" | "float" => Some(Value::from(0)),
         "string" => Some(Value::from("")),
         // Go marshals a zero time.Duration as "0s".
         "duration" => Some(Value::from("0s")),

@@ -22,6 +22,7 @@ mod schema;
 mod text;
 mod timestamp;
 mod trusted;
+mod unsupported;
 mod validate;
 pub use binary::{PLAIN as PLAIN_SCALAR, double_quoted as yaml_double_quoted};
 pub use document::{ConfigDocument, archive_comments, credential_error, is_v8_layout, v8_group_error, v8_layout_error};
@@ -988,6 +989,9 @@ impl Config {
     /// bytes it parsed.
     pub fn load_text(path: &Path, text: &str) -> anyhow::Result<Self> {
         let mut config = Self::parse(text)?;
+        for key in config.unsupported_keys() {
+            tracing::warn!("config: {key} (CLIProxyAPI v8.1) is not supported yet and has no effect");
+        }
         if !config.management.secret_key.is_empty() && !is_bcrypt(&config.management.secret_key) {
             let hash = bcrypt::hash(&config.management.secret_key, 10)?;
             // Go hashes in memory and persists best-effort (a read-only mount starts).
@@ -1064,6 +1068,12 @@ impl Config {
         })
     }
 
+    /// CLIProxyAPI v8.1 settings this config sets that load but have no behaviour yet
+    /// (docs/CONFIGURATION.md), as v8 paths with list items written `[]`.
+    pub fn unsupported_keys(&self) -> std::collections::BTreeSet<String> {
+        unsupported::present(&self.document)
+    }
+
     /// `access.allow-open-access` (cliproxy-rs only, off by default): with no client keys,
     /// serve every client that reaches the port and grant CORS to any origin, as Go does.
     /// Without it a keyless proxy serves local clients only (docs/DIFFERENCES-FROM-GO.md).
@@ -1081,6 +1091,19 @@ impl Config {
     pub fn max_request_body_bytes(&self) -> Option<u64> {
         let value = self.document.get("server")?.get("max-request-body-bytes")?;
         u64::try_from(go_int(value)?).ok().filter(|&n| n > 0)
+    }
+
+    /// `server.shutdown-timeout` (legacy root `shutdown-timeout`), Go v8.1
+    /// `ShutdownTimeoutSeconds` (73b86c7f): how long a stopping server lets in-flight
+    /// requests finish. Zero when omitted or not positive: close at once, as before.
+    pub fn shutdown_timeout(&self) -> std::time::Duration {
+        let seconds = self
+            .document
+            .get("server")
+            .and_then(|s| s.get("shutdown-timeout"))
+            .and_then(go_int)
+            .and_then(|n| u64::try_from(n).ok());
+        std::time::Duration::from_secs(seconds.unwrap_or(0))
     }
 
     /// Go `Config.ForAPIKey`: the view an API-key credential sees, with the v8
@@ -1507,6 +1530,15 @@ mod tests {
             ("config-version: 8\nrequest-retry: 3\n", true),
             ("oauth: {providers: {codex: {response-steering: true}}}\n", true),
             ("server: {}\n", true),
+            // Go v8.1.31: a `server` holding only `server-id` does not make a file v8.
+            (
+                "server: {server-id: 9b2f3c1e-4d5a-4b6c-8d7e-0f1a2b3c4d5e}\nrequest-retry: 3\n",
+                false,
+            ),
+            (
+                "server: {server-id: 9b2f3c1e-4d5a-4b6c-8d7e-0f1a2b3c4d5e, port: 8317}\n",
+                true,
+            ),
             ("upstream: {xai: {inject-x-search: false}}\n", true),
             ("api-keys: {}\n", true),
             ("request-retry: 3\nrouting: {retry: {max-retry-credentials: 2}}\n", true),
@@ -2038,5 +2070,214 @@ oauth-excluded-models: {{c: [{numbers}]}}
             .map(|m| (m.id, m.display_name))
             .collect();
         assert!(models.contains(&("0x1F/a".into(), "1.50".into())), "{models:?}");
+    }
+}
+
+#[cfg(test)]
+mod v81_tests {
+    use super::*;
+
+    /// A config written for CLIProxyAPI v8.1.31. cliproxy-rs 0.4.7 refuses it: the
+    /// Vertex group's `connection-pool` is an unsupported group field, and without it
+    /// `request-scoped-errors` is an unknown setting.
+    const V81: &str = r#"
+config-version: 8
+server:
+  server-id: 9b2f3c1e-4d5a-4b6c-8d7e-0f1a2b3c4d5e
+  shutdown-timeout: 30
+  kv-store: {path: kv.db, sync-mode: interval, ttl-refresh-threshold: 0.5}
+  response-compression: {enabled: true, min-bytes: 1024}
+routing:
+  session-affinity-rebind-on-models: [claude-*]
+  cooldown: {status-code: 529}
+requests:
+  payload:
+    replace:
+      - models: [{name: gpt-*}]
+        target: {role: user, positions: [1]}
+        replacements: [{secret: redacted}, {pattern: "a+", replacement: b}]
+upstream:
+  claude:
+    server-side-fallback: false
+    cloak: {cache-ttl: 1h}
+    header-defaults: {native-entrypoints: [cli]}
+  meta:
+    connection-pool: {enabled: true}
+api-keys:
+  vertex:
+    - name: vertex-1
+      base-url: https://vertex.invalid
+      request-scoped-errors:
+        - {status: 429, match: [quota], action: stop}
+      connection-pool: {enabled: true, idle-conn-timeout: 300s}
+      stream-function-call-arguments: true
+      models:
+        - {name: gemini-3-pro, alias: g3, max-context-length: 1048576}
+      keys:
+        - api-key: vk-fake
+          openapi-location: us
+  codex:
+    - name: codex-1
+      base-url: https://codex.invalid
+      disable-image-generation: chat
+      keys:
+        - api-key: ck-fake
+          connection-pool: {enabled: false}
+          http-to-websockets: true
+          models:
+            - {name: gpt-6, thinking: {levels: [high], modes: [ultra]}}
+"#;
+
+    #[test]
+    fn v81_config_loads_and_names_keys_without_behaviour() {
+        let cfg = Config::parse(V81).unwrap();
+        let unsupported: Vec<String> = cfg.unsupported_keys().into_iter().collect();
+        assert_eq!(
+            unsupported,
+            [
+                "api-keys.codex[].disable-image-generation",
+                "api-keys.codex[].keys[].connection-pool",
+                "api-keys.codex[].keys[].http-to-websockets",
+                "api-keys.codex[].keys[].models[].thinking.modes",
+                "api-keys.vertex[].connection-pool",
+                "api-keys.vertex[].keys[].openapi-location",
+                "api-keys.vertex[].stream-function-call-arguments",
+                "requests.payload.replace",
+                "routing.cooldown.status-code",
+                "routing.session-affinity-rebind-on-models",
+                "server.kv-store",
+                "server.response-compression",
+                "server.server-id",
+                "upstream.claude.cloak",
+                "upstream.claude.header-defaults.native-entrypoints",
+                "upstream.claude.server-side-fallback",
+                "upstream.meta",
+            ]
+        );
+        // Strict validation (management writes) accepts the file too, and the v8
+        // migration keeps every key instead of moving it into a comment.
+        schema::validate(&cfg.document, true).unwrap();
+        let mut migrated = cfg.document.clone();
+        assert!(schema::archive_unknown(&mut migrated).is_empty());
+    }
+
+    /// Go v8.1 `ShutdownTimeoutSeconds` (73b86c7f): seconds under `server`, or the
+    /// legacy top-level key; absent or not positive is 0, which closes at once.
+    #[test]
+    fn v81_shutdown_timeout_reads_seconds() {
+        let secs = |text: &str| Config::parse(text).unwrap().shutdown_timeout().as_secs();
+        assert_eq!(secs(V81), 30);
+        assert_eq!(secs("shutdown-timeout: 7\n"), 7);
+        assert_eq!(secs("server: {port: 8317}\n"), 0);
+        assert_eq!(secs("server: {shutdown-timeout: -5}\n"), 0);
+    }
+
+    /// The new keys are typed as in Go, and Go's per-provider group fields stay narrow.
+    #[test]
+    fn v81_keys_keep_go_types_and_group_rules() {
+        let refused = |from: &str, to: &str| {
+            assert!(V81.contains(from));
+            Config::parse(&V81.replace(from, to)).err().map(|e| e.to_string())
+        };
+        assert!(refused("shutdown-timeout: 30", "shutdown-timeout: [30]").is_some());
+        // `stream-function-call-arguments` is a group field for vertex only.
+        let e = refused(
+            "      disable-image-generation: chat\n",
+            "      stream-function-call-arguments: true\n",
+        )
+        .unwrap();
+        assert!(e.contains("group field stream-function-call-arguments"), "{e}");
+    }
+
+    /// Settings without behaviour yet keep the value as written, unchecked: a Codex
+    /// group's `disable-image-generation` that Go refuses, inherited or overridden, and a
+    /// `server.server-id` that is a list or a number. A flat `disable-image-generation`
+    /// that the canonical `multimedia` one replaces is never checked, as in Go.
+    /// Go decodes a null rule into a zero rule, which the sanitizers drop, so `[null]`
+    /// is an empty key override.
+    #[test]
+    fn v81_unported_values_stay_as_written_and_null_rules_drop() {
+        let text = "api-keys:\n  codex:\n    - base-url: https://codex.invalid\n      disable-image-generation: sometimes\n      \
+                    keys:\n        - api-key: a\n        - {api-key: b, disable-image-generation: 0x1}\n\
+                    server: {server-id: [edge-west]}\n";
+        let cfg = Config::parse(text).unwrap();
+        let group = &cfg.document["api-keys"]["codex"][0];
+        assert_eq!(group["disable-image-generation"], Value::from("sometimes"));
+        assert_eq!(group["keys"][1]["disable-image-generation"], Value::from(1));
+        let list: Value = serde_yaml_ng::from_str("[edge-west]").unwrap();
+        assert_eq!(cfg.document["server"]["server-id"], list);
+        let cfg = Config::parse("server: {server-id: 123}\n").unwrap();
+        assert_eq!(cfg.document["server"]["server-id"], Value::from(123));
+        let cfg =
+            Config::parse("disable-image-generation: 0x1\nmultimedia: {disable-image-generation: false}\n").unwrap();
+        assert_eq!(
+            cfg.document["multimedia"]["disable-image-generation"],
+            Value::Bool(false)
+        );
+
+        let cfg = Config::parse(
+            "api-keys:\n  vertex:\n    - base-url: https://vertex.invalid\n      \
+             request-scoped-errors: [{status: 429, match: [q], action: stop}]\n      \
+             keys:\n        - api-key: vk\n          request-scoped-errors: [null]\n",
+        )
+        .unwrap();
+        let creds = credentials::from_config(&cfg);
+        let vertex = creds.iter().find(|c| c.provider == "vertex").unwrap();
+        assert!(
+            vertex.metadata.get("request_scoped_errors").is_none(),
+            "{:?}",
+            vertex.metadata
+        );
+    }
+
+    /// Go v8.1.31 migrates leaves before empty containers: a legacy
+    /// `claude.oauth-include-create-api-key` fills an empty or null `oauth.providers.claude`
+    /// instead of that container moving to `upstream.claude`.
+    #[test]
+    fn v81_leaf_fills_an_empty_claude_container() {
+        let want: Value = serde_yaml_ng::from_str(
+            "oauth: {providers: {claude: {oauth-include-create-api-key: false}}}\nconfig-version: 8\n",
+        )
+        .unwrap();
+        for empty in ["{}", "null"] {
+            let text =
+                format!("claude: {{oauth-include-create-api-key: false}}\noauth: {{providers: {{claude: {empty}}}}}\n");
+            let doc = ConfigDocument::parse(&text).unwrap_or_else(|e| panic!("{empty}: {e:#}"));
+            assert_eq!(doc.value(), &want, "{empty}: {}", doc.yaml().unwrap());
+        }
+        // Every other empty container still moves first, as on master: the historical
+        // `oauth.providers.xai: {}` becomes `upstream.xai`, which the flat `xai: false`
+        // then leaves alone.
+        let doc = ConfigDocument::parse("xai: false\noauth: {providers: {xai: {}}}\n").unwrap();
+        let want: Value = serde_yaml_ng::from_str("upstream: {xai: {}}\nconfig-version: 8\n").unwrap();
+        assert_eq!(doc.value(), &want, "{}", doc.yaml().unwrap());
+    }
+
+    /// Go v8.1.31 `buildV8Paths`: the new flat legacy keys move to their v8 paths, and a
+    /// legacy `vertex-api-key` entry's rules and pool become group settings.
+    #[test]
+    fn v81_legacy_keys_move_to_v8_paths() {
+        let cfg = Config::parse(
+            "shutdown-timeout: 15\ncooldown-status-code: 529\ncodex: {upstream-request-compression: true}\n\
+             claude: {server-side-fallback: true, oauth-include-create-api-key: false}\n\
+             vertex-api-key:\n  - api-key: vk-fake\n    base-url: https://vertex.invalid\n    \
+             request-scoped-errors: [{status: 400, match: [x], action: continue}]\n    connection-pool: {enabled: true}\n",
+        )
+        .unwrap();
+        let doc = cfg.document.as_mapping().unwrap();
+        for (path, want) in [
+            ("server.shutdown-timeout", "15"),
+            ("routing.cooldown.status-code", "529"),
+            ("upstream.codex.upstream-request-compression", "true"),
+            ("upstream.claude.server-side-fallback", "true"),
+            ("oauth.providers.claude.oauth-include-create-api-key", "false"),
+        ] {
+            let got = lookup(doc, path).map(go_string);
+            assert_eq!(got.as_deref(), Some(want), "{path}");
+        }
+        let group = &cfg.document["api-keys"]["vertex"][0];
+        assert_eq!(group["request-scoped-errors"][0]["action"].as_str(), Some("continue"));
+        assert_eq!(group["connection-pool"]["enabled"].as_bool(), Some(true));
+        assert!(group["keys"][0].get("request-scoped-errors").is_none());
     }
 }

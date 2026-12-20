@@ -13,6 +13,8 @@ Most existing fixtures were recorded from the previous reference, `6fecc6e` (v8.
 - Providers: Claude (OAuth and API keys), Codex (OAuth and API keys), Kimi, Meta, xAI, Devin, Google Antigravity, Gemini API keys and Gemini Interactions, Vertex AI (service accounts imported with `-vertex-import` or from the dashboard, and API keys), AI Studio (through the `/v1/ws` browser relay), and OpenAI-compatible upstreams such as OpenRouter.
 - Account sign-in from the command line or the dashboard: Claude, Codex (browser or device code), Google Antigravity, Kimi, Meta, xAI and Devin.
 - Routing: round-robin, weighted and fill-first selection, retries, cooldowns, session affinity, model aliases and exclusions, payload rules, per-credential and global proxies.
+- Configs written for CLIProxyAPI v8.1.31 load, with Vertex `request-scoped-errors` and Vertex model `max-context-length` working as in v8.1. Other v8.1 settings load without effect and are named in a warning ([CONFIGURATION.md](CONFIGURATION.md#cliproxyapi-v81-settings)).
+- From CLIProxyAPI v8.1: `server.shutdown-timeout` lets requests in flight finish after SIGINT or SIGTERM, OpenAI-compatible and xAI requests carry the client's `User-Agent`, and Responses clients other than Codex no longer receive `response.metadata` ([DIFFERENCES-FROM-GO.md](DIFFERENCES-FROM-GO.md)).
 - Local Claude 429s: the final upstream rejection carries `Retry-After` from the error's own reset hint, including for request-scoped stops (v8.0.45). This works independently of header passthrough for buffered responses and before a stream starts. Fast-mode responses returned as sent by the upstream are exempt. A successful failover does not carry the rejected account's hint.
 - The v8 Management API for configuration, credentials, OAuth sign-in, quota checks (`/requests/api-call`), usage counters, logs and model catalogs, plus the dashboard at `/management.html`.
 - HTTPS on the main port (`server.tls`), logging in Go's format to stdout or a rotating `main.log` with Go's per-request access log lines, request log files with client and upstream sections, LAN discovery (`-discover` and the `server.discovery` advertisement), `.env` loading, and remote model catalog updates as in Go (`--local-model` turns them off).
@@ -49,10 +51,6 @@ The compatibility target stays v8.0.35. This list covers upstream changes up to 
 Providers and requests:
 
 - Codex CLI's automatic compaction (`compaction_trigger`) is answered locally for `codex-api-key` models with `is-compat: true` (v8.0.64). cliproxy-rs answers it for `openai-compatibility` providers in its own way; see the compaction v2 entry under [Deliberate differences](DIFFERENCES-FROM-GO.md#deliberate-differences).
-- OpenAI-compatible requests forward the client's `User-Agent` by default. cliproxy-rs defaults to `cli-proxy-openai-compat` unless a configured `headers:` entry overrides it (v8.0.36).
-- Gemini and Antigravity answers to Chat Completions clients use `finish_reason: "length"` when the token limit is reached. cliproxy-rs sends `"max_tokens"`, as v8.0.35 does (v8.0.68).
-- The `response.metadata` stream event is filtered out for Responses clients other than Codex (v8.0.46).
-- Vertex credentials default to the `global` location instead of `us-central1` (v8.0.43).
 - `gpt-image-2.6` and `grok-imagine-video-1.5-lite`, which need code and not only catalog entries (v8.0.56, v8.0.51).
 
 Claude, Codex and Antigravity accounts:
@@ -67,7 +65,6 @@ Claude, Codex and Antigravity accounts:
 Server, configuration and routes:
 
 - The `-login-proxy` flag sets a proxy for command-line sign-ins and saves it on the new credential (v8.0.63).
-- `server.shutdown-timeout` lets requests in flight finish after SIGINT or SIGTERM (v8.0.69).
 - New compression settings: `server.response-compression` (on by default), `upstream.codex.upstream-request-compression` and `websocket-compression`. cliproxy-rs already negotiates compressed responses on Codex WebSockets (v8.0.44).
 - Other new keys: `server.kv-store` (v8.0.55), `sensitive-words-replace` and `sensitive-patterns-replace` (v8.0.65, v8.0.70), `client.claude.show-codex-commentary` (v8.0.49), `routing.session-affinity-rebind-on: "never"` (v8.0.61) and a `connection-pool` block on `api-keys` entries (v8.0.50).
 - CORS preflight answers name `Authorization` instead of `*` (v8.0.44).
