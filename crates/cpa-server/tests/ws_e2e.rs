@@ -574,13 +574,17 @@ const PASSTHROUGH: &str = "requests:\n  passthrough-headers: true\n";
 /// under `requests.passthrough-headers`. Without it cliproxy-rs sends none; Go does.
 #[tokio::test]
 async fn upstream_request_fault_keeps_its_frame_headers() {
-    let name = "ws_request_fault_headers";
+    check_request_id("ws_request_fault_headers", "req-1").await;
+}
+
+async fn check_request_id(name: &str, id: &str) {
     run_with(scenario(name), PASSTHROUGH, |frames| frames).await;
+    let header = format!(r#","headers":{{"X-Request-Id":"{id}"}}"#);
     let without = |frames: Vec<Frame>| {
         frames
             .into_iter()
             .map(|f| match f {
-                Frame::Text(text) => Frame::Text(text.replace(r#","headers":{"X-Request-Id":"req-1"}"#, "")),
+                Frame::Text(text) => Frame::Text(text.replace(&header, "")),
                 close => close,
             })
             .collect()
@@ -605,6 +609,31 @@ async fn upstream_error_frame_credentials_stay_upstream() {
                 .map(|f| match f {
                     Frame::Text(_) => Frame::Text(frame.clone()),
                     close => close,
+                })
+                .collect()
+        };
+        run_with(&leaky, extra, expect).await;
+    }
+}
+
+/// The same holds for an error the socket survives, after `response.created` in duplex
+/// mode: it reaches the client as an event, without its credential headers (Go forwards
+/// that frame raw, so its header names stay as the upstream sent them).
+#[tokio::test]
+async fn recoverable_error_credentials_stay_upstream() {
+    let mut leaky = scenario("steer_later_error_recovers").clone();
+    let event = r#"{"type":"error","status":400,"event_id":"rejected-create","error":{"type":"invalid_request_error","message":"Correct the request","headers":{"x-api-key":"sk-nested"}},"headers":{"x-request-id":"req-1","authorization":"Bearer sk-upstream","set-cookie":"session=2"}}"#;
+    leaky["steps"][1]["upstream"][0]["events"][0] = Value::String(event.into());
+    for (extra, headers) in [(PASSTHROUGH, r#","headers":{"x-request-id":"req-1"}"#), ("", "")] {
+        let frame = format!(
+            r#"{{"type":"error","status":400,"event_id":"rejected-create","error":{{"type":"invalid_request_error","message":"Correct the request"}}{headers}}}"#
+        );
+        let expect = |frames: Vec<Frame>| {
+            frames
+                .into_iter()
+                .map(|f| match f {
+                    Frame::Text(text) if text.contains("rejected-create") => Frame::Text(frame.clone()),
+                    other => other,
                 })
                 .collect()
         };
@@ -731,6 +760,19 @@ async fn steering_active_failure_keeps_the_queued_create() {
     run("steer_active_failure_keeps_queued_create").await;
 }
 
+#[tokio::test]
+async fn failed_response_credentials_stay_upstream() {
+    let mut leaky = scenario("steer_active_failure_keeps_queued_create").clone();
+    let event = &mut leaky["steps"][1]["upstream"][0]["events"][0];
+    *event = Value::String(event.as_str().unwrap().replace(
+        r#""message":"rejected""#,
+        r#""message":"rejected","headers":{"Authorization":"Bearer fake"}"#,
+    ));
+    for extra in ["", PASSTHROUGH] {
+        run_with(&leaky, extra, |frames| frames).await;
+    }
+}
+
 /// A failure without a response ID while a create is pending ends the socket.
 #[tokio::test]
 async fn steering_ambiguous_failure_ends_the_socket() {
@@ -740,7 +782,7 @@ async fn steering_ambiguous_failure_ends_the_socket() {
 /// 401/403/429 after the first response end the stream with the original classification.
 #[tokio::test]
 async fn steering_later_credential_failure_ends_the_socket() {
-    run("steer_later_credential_failure").await;
+    check_request_id("steer_later_credential_failure", "later-rejection").await;
 }
 
 #[tokio::test]
@@ -812,6 +854,22 @@ async fn steering_off_later_error_stays_terminal() {
 #[tokio::test]
 async fn steering_in_flight_steer_reaches_upstream() {
     run("steer_in_flight").await;
+}
+
+#[tokio::test]
+async fn failed_steer_credentials_stay_upstream() {
+    let mut leaky = scenario("steer_in_flight").clone();
+    let step = &mut leaky["steps"][1];
+    // The rejected steer still identifies s1, and r1 completes on this socket.
+    step["upstream"][0]["events"][0] = Value::String(
+        r#"{"type":"response.steer.failed","steer":{"id":"s1","previous_response_id":"r1"},"error":{"message":"rejected","headers":{"x-api-key":"nested"}},"headers":{"authorization":"Bearer fake","x-request-id":"req-1"}}"#.into(),
+    );
+    for (extra, headers) in [("", ""), (PASSTHROUGH, r#","headers":{"x-request-id":"req-1"}"#)] {
+        leaky["steps"][1]["frames"][0]["text"] = Value::String(format!(
+            r#"{{"type":"response.steer.failed","steer":{{"id":"s1","previous_response_id":"r1"}},"error":{{"message":"rejected"}}{headers}}}"#
+        ));
+        run_with(&leaky, extra, |frames| frames).await;
+    }
 }
 
 /// Go `TestResponsesSteeringFullDuplexIntegration/disconnect_pending`.

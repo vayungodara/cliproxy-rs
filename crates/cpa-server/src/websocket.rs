@@ -1387,6 +1387,11 @@ impl Connection {
                 if completion || kind == "response.incomplete" || kind == "response.failed" {
                     self.local.finished();
                 }
+                // An error this socket survives, or a failed response, reaches the client
+                // without the upstream's credential headers.
+                if matches!(kind.as_str(), "error" | "response.failed" | "response.steer.failed") {
+                    payload = client_error_frame(&payload, crate::respond::passthrough_headers(cfg));
+                }
                 if !send_text(socket, payload).await {
                     return Forwarded::End;
                 }

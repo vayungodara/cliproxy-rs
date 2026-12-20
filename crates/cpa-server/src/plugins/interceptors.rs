@@ -255,6 +255,7 @@ fn terminated(resp: &RequestInterceptResponse) -> Failure {
         retry_after: None,
         direct: true,
         addon: None,
+        transient_rate_limit: false,
     })
 }
 

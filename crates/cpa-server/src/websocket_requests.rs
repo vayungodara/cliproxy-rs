@@ -841,7 +841,7 @@ fn error_body(status: u16, text: &str) -> String {
 /// error text are dropped (docs/DIFFERENCES-FROM-GO.md).
 pub(crate) fn error_payload(status: u16, message: &str, addon: Option<&axum::http::HeaderMap>) -> String {
     let status = if status == 0 { 500 } else { status };
-    let stripped = cpa_exec::strip_error_headers(message);
+    let stripped = cpa_exec::filter_error_headers(message, None);
     let message = stripped.as_deref().unwrap_or(message);
     let text = if message.trim().is_empty() {
         status_text(status).to_owned()
@@ -902,24 +902,20 @@ fn headers_object(entries: impl Iterator<Item = (String, Vec<u8>)>) -> Option<St
 /// and its top-level `headers` stay only under passthrough, without credentials. A frame
 /// without header objects is returned as it is.
 pub(crate) fn client_error_frame(payload: &str, passthrough: bool) -> String {
-    let Some(stripped) = cpa_exec::strip_error_headers(payload) else {
-        return payload.to_owned();
-    };
     let top = gjson::get(payload, "headers");
     let kept = (passthrough && top.kind() == Kind::Object)
         .then(|| {
             let mut entries = Vec::new();
             top.each(|key, value| {
-                entries.push((key.str().to_string(), value.json().as_bytes().to_vec()));
+                if matches!(value.kind(), Kind::String | Kind::Number | Kind::True | Kind::False) {
+                    entries.push((key.str().to_string(), value.json().as_bytes().to_vec()));
+                }
                 true
             });
             headers_object(entries.into_iter())
         })
         .flatten();
-    match kept {
-        Some(headers) => set_raw(&stripped, "headers", &headers),
-        None => stripped,
-    }
+    cpa_exec::filter_error_headers(payload, kept.as_deref()).unwrap_or_else(|| payload.to_owned())
 }
 
 /// `truncateWebsocketCloseReason`: at most `max` bytes, cut on a character boundary.

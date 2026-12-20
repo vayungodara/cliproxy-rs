@@ -1605,10 +1605,20 @@ fn websocket_error_hints_follow_go() {
         r#"{"type":"error","code":"turn_rate_limit_exceeded","message":"busy","headers":{"retry-after":"4"}}"#,
         r#"{"type":"error","body":{"error":{"code":"turn_rate_limit_exceeded"}},"headers":{"retry-after":"4"}}"#,
         r#"{"type":"error","response":{"error":{"code":"turn_rate_limit_exceeded"}},"headers":{"retry-after":"4"}}"#,
+        // An explicit status keeps v8.0.35's body, which drops the top-level code.
+        r#"{"type":"error","status":429,"code":"turn_rate_limit_exceeded","message":"busy"}"#,
+        r#"{"type":"error","status":429,"response":{"error":{"code":"turn_rate_limit_exceeded"}}}"#,
     ] {
         let error = ws_error(frame, false).unwrap();
         assert!(crate::is_transient_rate_limit(&error), "{frame}");
     }
+    let quota = ws_error(
+        r#"{"type":"error","status":429,"code":"turn_rate_limit_exceeded","response":{"error":{"type":"usage_limit_reached","resets_in_seconds":37}},"headers":{"retry-after":"4"}}"#,
+        false,
+    )
+    .unwrap();
+    assert!(!crate::is_transient_rate_limit(&quota));
+    assert_eq!(quota.retry_after, Some(secs(37)));
     // Without headers, a frame with no status is still not a status error.
     assert!(ws_error(r#"{"type":"error","error":{"code":"server_is_overloaded"}}"#, false).is_none());
 }
@@ -1697,18 +1707,18 @@ fn unrepresentable_codex_hints_fall_back() {
     assert_eq!(error.retry_after, None);
 }
 
-/// Go flags a turn limit before `classifyCodexStatusError` rewrites the body; an upstream
-/// header cannot claim the flag.
+/// Go flags a turn limit before `classifyCodexStatusError` rewrites the body; the flag is
+/// the error's own, so no header carries it to usage records or the client.
 #[test]
 fn turn_limit_flag_survives_the_body_rewrite() {
     let raw = r#"{"error":{"type":"rate_limit_error","code":"turn_rate_limit_exceeded","message":"Turn limit (invalid_encrypted_content)"}}"#;
     let error = response::status_error(429, raw.as_bytes(), HeaderMap::new(), false);
     assert!(String::from_utf8_lossy(&error.body).contains("thinking_signature_invalid"));
+    assert!(error.transient_rate_limit);
     assert!(crate::is_transient_rate_limit(&error));
-    let mut spoofed = HeaderMap::new();
-    spoofed.insert("x-cpa-transient-rate-limit", "1".parse().unwrap());
+    assert!(error.headers.is_empty(), "{:?}", error.headers);
     let plain = r#"{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"slow"}}"#;
-    let error = response::status_error(429, plain.as_bytes(), spoofed, false);
+    let error = response::status_error(429, plain.as_bytes(), HeaderMap::new(), false);
     assert!(!crate::is_transient_rate_limit(&error));
 }
 
@@ -1726,4 +1736,35 @@ fn websocket_error_bodies_skip_nulls_and_drop_headers() {
     let (error, body) = response::terminal_failure(event, false).unwrap();
     assert_eq!(error.retry_after, Some(Duration::from_secs(4)));
     assert!(!body.contains("set-cookie"), "{body}");
+}
+/// Header objects inside an HTTP error body never reach the client body: every duplicate
+/// of a `headers` key goes, also from a body without a message to classify.
+#[test]
+fn http_error_bodies_drop_every_header_object() {
+    // With no message, auth_unavailable copies the entire sanitized body into one.
+    let body = br#"{"error":{"type":"authentication_error","headers":{"Authorization":"Bearer fake"}},"headers":{"cookie":"session=1"}}"#;
+    let error = response::status_error(401, body, HeaderMap::new(), false);
+    assert_eq!(
+        gjson::get(&String::from_utf8_lossy(&error.body), "error.message").str(),
+        r#"{"error":{"type":"authentication_error"}}"#
+    );
+    let duplicated = r#"{"error":{"headers":{"x-a":"1"},"message":"m","headers":{"set-cookie":"s=1"}}}"#;
+    let stripped = response::strip_error_headers(duplicated).unwrap();
+    assert!(!stripped.contains("headers"), "{stripped}");
+    assert!(stripped.contains(r#""message":"m""#), "{stripped}");
+    for body in [
+        duplicated,
+        r#"{"error":{"message":"m"},"error":{"heade\u0072s":{"set-cookie":"s=1"}}}"#,
+        r#"{"error":{"code":"server_is_overloaded","headers":{"set-cookie":"s=1"}}}"#,
+        r#"{"body":{"headers":{"authorization":"Bearer sk-x"}},"error":{"type":"server_error"}}"#,
+    ] {
+        for status in [429, 500, 503] {
+            let error = response::status_error(status, body.as_bytes(), HeaderMap::new(), false);
+            let sent = String::from_utf8_lossy(&error.body);
+            assert!(
+                !sent.contains("s=1") && !sent.contains("sk-x") && !sent.contains("x-a"),
+                "{status} {body}: {sent}"
+            );
+        }
+    }
 }

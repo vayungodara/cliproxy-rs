@@ -96,34 +96,22 @@ pub(crate) fn is_transient_capacity(body: &str) -> bool {
 /// transient capacity rejection, which cools only its model until the retry hint, without
 /// quota state or backoff. Status and scope stay as they are, so request-scoped error
 /// rules still match the 429. The caller checks the credential is a Codex one.
-/// The marker comes from the body before `classifyCodexStatusError` rewrites it; errors
-/// built elsewhere (a Home round's) are read from their body.
+/// The flag comes from the upstream body before `classifyCodexStatusError` rewrites it;
+/// errors built elsewhere (a Home round's) are read from their body.
 pub fn is_transient_rate_limit(e: &ExecError) -> bool {
     if e.status != 429 || e.scope != FailureScope::Model {
         return false;
     }
-    if e.headers.contains_key(TRANSIENT_MARKER) {
+    if e.transient_rate_limit {
         return true;
     }
     let body = String::from_utf8_lossy(&e.body);
     !is_usage_limit(&body) && is_transient_capacity(&body)
 }
 
-/// Go's `statusErr.transientRateLimit`, as the classification headers carry it.
-// ponytail: carried in `ExecError::headers`, the classification copy no client sees for a
-// Codex error (only direct errors send it, and Codex has none). The upgrade is a field on
-// ExecError once the open Claude executor changes, which build ExecError literals, land.
-const TRANSIENT_MARKER: &str = "x-cpa-transient-rate-limit";
-
-/// Sets the marker from `raw`, the body as the upstream sent it, after dropping any copy
-/// the upstream's own headers carried.
-pub(crate) fn mark_transient(error: &mut ExecError, raw: &str) {
-    error.headers.remove(TRANSIENT_MARKER);
-    if error.status == 429 && !is_usage_limit(raw) && is_transient_capacity(raw) {
-        error
-            .headers
-            .insert(TRANSIENT_MARKER, http::HeaderValue::from_static("1"));
-    }
+/// Go's `codexQuotaErrorScope` transient capacity: `raw` as the upstream sent it.
+pub(crate) fn transient_capacity(raw: &str) -> bool {
+    !is_usage_limit(raw) && is_transient_capacity(raw)
 }
 
 /// `shouldParseCodexRetryAfterHeader` (v8.0.76 deacbf21): the statuses whose upstream
@@ -157,20 +145,6 @@ const HEADER_PATHS: [&str; 5] = [
     "body.error.headers",
     "response.error.headers",
 ];
-
-/// `json` without the header objects an error frame or event carries, which may hold
-/// credentials: client-bound error bodies drop them once their hints are read. `None`
-/// when there are none, so the caller keeps its bytes.
-pub fn strip_error_headers(json: &str) -> Option<String> {
-    let mut out: Option<Vec<u8>> = None;
-    for path in HEADER_PATHS {
-        let current = out.as_deref().unwrap_or(json.as_bytes());
-        if let Some(next) = cpa_common::json::delete_changed(current, path) {
-            out = Some(next);
-        }
-    }
-    out.map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-}
 
 /// The headers objects at `paths` of an error frame or event, the first path first.
 pub(crate) fn headers_at(payload: &str, paths: &[&str]) -> HeaderMap {
@@ -376,9 +350,12 @@ pub(crate) fn status_error(status: u16, body: &[u8], headers: HeaderMap, model_l
     } else {
         status
     };
-    let classified = classify(code, &raw);
+    // Classification and hints read the upstream's body; the client's body is built from
+    // a copy without the header objects it may carry.
+    let sanitized = strip_error_headers(&raw);
+    let classified = classify(code, sanitized.as_deref().unwrap_or(&raw));
     let mut error = status_error_raw(code, &classified, headers, model_level_cooling);
-    mark_transient(&mut error, &raw);
+    error.transient_rate_limit = code == 429 && transient_capacity(&raw);
     // v8.0.45 9a35fa12 / v8.0.76 deacbf21: a body quota reset wins; otherwise the
     // upstream's Retry-After header is the hint.
     if error.retry_after.is_none() {
@@ -413,6 +390,7 @@ pub(crate) fn status_error_raw(code: u16, message: &str, headers: HeaderMap, mod
         retry_after,
         direct: false,
         addon: None,
+        transient_rate_limit: false,
     }
 }
 
@@ -1382,4 +1360,52 @@ pub(crate) async fn bootstrap(
             }
         }
     }
+}
+
+/// `json` without the header objects an error frame or event carries, which may hold
+/// credentials: client-bound error bodies drop them once their hints are read. `None`
+/// when there are none, so the caller keeps its bytes.
+pub(crate) fn strip_error_headers(json: &str) -> Option<String> {
+    filter_error_headers(json, None)
+}
+
+/// Replace only the first top-level header object with the filtered WebSocket headers,
+/// if supplied, and remove all other copies. Keep untouched frames byte for byte.
+pub fn filter_error_headers(json: &str, top: Option<&str>) -> Option<String> {
+    // Visit every member, including duplicate `error` and `headers` keys. Only descend
+    // through the envelope (at most body/response -> error), never arbitrary user data.
+    fn strip(json: &str, depth: u8, mut top: Option<&str>) -> Option<String> {
+        let root = gjson::parse(json);
+        if root.kind() != Kind::Object {
+            return None;
+        }
+        let mut out = String::from("{");
+        let mut changed = false;
+        root.each(|key, value| {
+            let nested = match (depth, key.str()) {
+                (0, "body" | "response" | "error") | (1, "error") => strip(value.json(), depth + 1, None),
+                _ => None,
+            };
+            let raw = if key.str() == "headers" {
+                let Some(kept) = top.take() else {
+                    changed = true;
+                    return true;
+                };
+                kept
+            } else {
+                nested.as_deref().unwrap_or(value.json())
+            };
+            changed |= raw != value.json();
+            if out.len() > 1 {
+                out.push(',');
+            }
+            out.push_str(key.json());
+            out.push(':');
+            out.push_str(raw);
+            true
+        });
+        out.push('}');
+        changed.then_some(out)
+    }
+    strip(json, 0, top)
 }

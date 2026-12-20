@@ -1236,7 +1236,7 @@ fn ready<'a>(
         let cause = eligible
             .iter()
             .filter_map(|(c, m)| scheduler.last_error(c, m))
-            .max_by_key(|s| s.deadline)
+            .max_by_key(|s| s.retry_at())
             .map(|s| s.error.clone());
         let wait = eligible.iter().filter_map(|(c, m)| scheduler.wait(c, m, now)).min();
         if !eligible.is_empty() && eligible.iter().all(|(c, m)| scheduler.quota_cooling(c, m, now)) {

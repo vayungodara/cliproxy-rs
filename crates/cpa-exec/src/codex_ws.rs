@@ -877,8 +877,18 @@ pub(crate) fn ws_error(payload: &str, model_level_cooling: bool) -> Option<ExecE
     let addon = Some(response::headers_at(payload, &["headers"]))
         .filter(|h| !h.is_empty())
         .map(Box::new);
-    let mut error = response::status_error_raw(status, &out, headers, model_level_cooling);
-    response::mark_transient(&mut error, &out);
+    // For explicit 429s v8.0.35's wire body omits `response.error` and top-level
+    // codes. Read those fallbacks in v8.1.31 order without changing the client body.
+    let fallback = (status == 429
+        && ["body.error", "error"]
+            .iter()
+            .all(|p| gjson::get(payload, p).kind() == Kind::Null))
+    .then(|| response::terminal_failure_body(payload))
+    .flatten();
+    let classified = fallback.as_deref().unwrap_or(&out);
+    let mut error = response::status_error_raw(status, classified, headers, model_level_cooling);
+    error.transient_rate_limit = status == 429 && response::transient_capacity(classified);
+    error.body = out.into();
     error.addon = addon;
     // Hint order: the quota body reset, the connection limit's immediate retry, then the
     // frame's Retry-After header (v8.0.45 9a35fa12, v8.0.76 deacbf21).
