@@ -194,6 +194,21 @@ async fn turn_visibility_tracks_the_last_serving_key() {
     assert_eq!(listed().await, [false, true]);
     tokio::time::sleep(Duration::from_millis(2100)).await;
     assert_eq!(listed().await, [true, true]);
+
+    // Two in-flight answers: the latest turn doesn't replace an active
+    // Cloudflare challenge with a listable quota suspension.
+    use cpa_core::exec::{ExecError, FailureScope};
+    use cpa_server::runtime::{Outcome, Selection};
+    let pick = || f.rt.store().select(Selection::new("codex", "gpt-solo")).unwrap();
+    let (challenge, turn) = (pick(), pick());
+    challenge.complete(Outcome::Failure(ExecError::local(
+        403,
+        FailureScope::Model,
+        "cloudflare challenge",
+    )));
+    assert_eq!(listed().await, [false, true]);
+    turn.complete(Outcome::Failure(ExecError::local(429, FailureScope::Model, TURN_LIMIT)));
+    assert_eq!(listed().await, [false, true]);
 }
 
 #[tokio::test]

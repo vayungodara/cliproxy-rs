@@ -32,6 +32,14 @@ pub struct Record {
     /// Go's marker for a credential quota over an independent model wait.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub credential_quota_propagated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub independent_state: Option<IndependentState>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force_cooldown_evaluated: bool,
+    #[serde(default, with = "go_time", skip_serializing_if = "Option::is_none")]
+    pub force_cooldown_until: Option<SystemTime>,
+    #[serde(default, with = "go_time", skip_serializing_if = "Option::is_none")]
+    pub independent_force_cooldown_until: Option<SystemTime>,
     /// Go v8.1 saves retries both with and without the auth wait. A credential
     /// quota can wrap a newer independent model state with its own pair.
     #[serde(default, with = "go_time", skip_serializing_if = "Option::is_none")]
@@ -55,6 +63,21 @@ pub struct Record {
     /// The credential file (Go `AuthFile`, `json:"-"`): decides the `.cds` path.
     #[serde(skip)]
     pub auth_file: Option<PathBuf>,
+}
+
+/// Go releases a verified account's quota by reinstating this model state.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IndependentState {
+    pub status: String,
+    pub unavailable: bool,
+    pub quota: Quota,
+    #[serde(with = "go_time")]
+    pub next_retry_after: Option<SystemTime>,
+    pub last_error: Option<LastError>,
+    #[serde(with = "go_time")]
+    pub updated_at: Option<SystemTime>,
+    pub non_quota_failure: Option<NonQuotaFailure>,
 }
 
 /// Go keeps this observation when a quota replaces the latest error.

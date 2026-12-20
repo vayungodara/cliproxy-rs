@@ -2178,9 +2178,14 @@ impl CredentialStore {
                 .filter(|s| s.retry_at() > now)
         };
         if let Some(state) = live(model) {
-            return match (state.quota && state.deadline > now, state.status) {
-                (true, 429) => Suspension::Quota,
-                (quota_exceeded, _) => Suspension::Other { quota_exceeded },
+            let quota_exceeded = state.quota && state.deadline > now;
+            // A Codex turn changes LastError without replacing the challenge.
+            let challenge =
+                credential.provider == "codex" && state.quota_kind.is_some_and(|k| k.reason == "cloudflare challenge");
+            return if quota_exceeded && state.status == 429 && !challenge {
+                Suspension::Quota
+            } else {
+                Suspension::Other { quota_exceeded }
             };
         }
         if live("").is_some() {
