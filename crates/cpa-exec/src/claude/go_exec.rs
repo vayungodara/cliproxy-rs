@@ -488,6 +488,15 @@ const NOT_REPLAYABLE: &[(&str, &str)] = &[
     ),
 ];
 
+/// Go tests that call `ExecuteStream` and never read the stream. The recorder logs a
+/// chunk as it forwards it, so it holds only the chunk it was blocked on; the replay
+/// reads as many items from Rust's stream. Since 4f2e5270 Go's next chunk would be
+/// `upstream stream closed before message_stop` for their stop-less upstream bodies.
+const UNDRAINED: &[&str] = &[
+    "TestClaudeCloakedDateReminderSessionByteStability",
+    "TestClaudeCloakedDateReminderProbeOverrideDoesNotReinitializeSessionDate",
+];
+
 /// A replay's verdict when Rust matches Go.
 pub(super) enum Verdict {
     Matched,
@@ -658,6 +667,12 @@ pub(super) async fn replay(test: &str, record: &Value) -> Result<Verdict, String
     let result = executor.execute_delegated(&credential, req, &cfg, delegation).await;
     drop(pins);
     let recorded = &record["result"];
+    let recorded_chunks = record["exchanges"]["chunks"].as_array().map_or(0, Vec::len);
+    let read_limit = if UNDRAINED.contains(&test) {
+        recorded_chunks
+    } else {
+        usize::MAX
+    };
     let go = if kind == "execute_stream" && recorded["error"].is_null() {
         let chunks = record["exchanges"]["chunks"].as_array().cloned().unwrap_or_default();
         let payload: Vec<u8> = chunks.iter().flat_map(|c| bytes(&c["payload"])).collect();
@@ -683,7 +698,11 @@ pub(super) async fn replay(test: &str, record: &Value) -> Result<Verdict, String
             },
             ResponseBody::Stream(mut events) => {
                 let (mut payload, mut error) = (Vec::new(), None);
-                while let Some(event) = events.next().await {
+                let mut read = 0;
+                while read < read_limit
+                    && let Some(event) = events.next().await
+                {
+                    read += 1;
                     match event {
                         Ok(chunk) => payload.extend_from_slice(&chunk),
                         Err(e) => {

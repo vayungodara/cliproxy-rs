@@ -2,9 +2,12 @@
 //!
 //! Upstream bytes are read as lines like Go's `bufio.Scanner` (LF split, one
 //! trailing CR dropped), MCP aliases are restored per line, and each blank line ends
-//! an event. The relay stops after the event carrying `message_stop`, so anything an
-//! upstream appends after the terminal event is never forwarded. A transport read
-//! failure before `message_stop` becomes Go's `unexpected EOF`.
+//! an event. Each whole event is inspected once (4f2e5270): the relay stops after the
+//! event whose joined `data:` payload is `message_stop` or `error`, so anything an
+//! upstream appends after it is never forwarded. A stream that ends any other way
+//! fails exactly once: a transport read failure becomes Go's `unexpected EOF`, an
+//! `error` event a 502 carrying its payload, and a clean end a 502
+//! `upstream stream closed before message_stop`.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -19,18 +22,8 @@ use crate::rawjson;
 /// Go `bufio.Scanner` buffer limit (50 MB).
 const MAX_LINE: usize = 52_428_800;
 
-/// `observeClaudeStreamLine`.
-fn observe(line: &[u8], message_id: &mut String, completed: &mut bool) {
-    let line = line.trim_ascii();
-    let Some(payload) = line.strip_prefix(b"data:") else {
-        return;
-    };
-    let Ok(payload) = std::str::from_utf8(payload.trim_ascii()) else {
-        return;
-    };
-    if !rawjson::valid(payload) {
-        return;
-    }
+/// `observeClaudeStreamJSONPayload`.
+fn observe_payload(payload: &str, has_data_prefix: bool, message_id: &mut String, completed: &mut bool) {
     match rawjson::get(payload, "type").str() {
         "message_start" => {
             let id = rawjson::string(payload, "message.id");
@@ -39,8 +32,54 @@ fn observe(line: &[u8], message_id: &mut String, completed: &mut bool) {
             }
         }
         "message_stop" => *completed = true,
+        // A bare (non-SSE) final message, as some Claude-compatible upstreams send.
+        "message" if !has_data_prefix && !rawjson::string(payload, "stop_reason").trim().is_empty() => {
+            let id = rawjson::string(payload, "id");
+            if !id.trim().is_empty() {
+                *message_id = id.trim().to_owned();
+            }
+            *completed = true;
+        }
         _ => {}
     }
+}
+
+/// `observeClaudeSSEEvent` (4f2e5270): the event's `data:` payloads joined with LF
+/// decide its type, so a `data:` line inside a multi-line JSON value is not an event
+/// of its own. Returns the payload of an `error` event, which ends the stream.
+fn observe_event(event: &[u8], message_id: &mut String, completed: &mut bool) -> Option<String> {
+    let mut joined = Vec::new();
+    let mut has_data = false;
+    for line in event.split(|b| *b == b'\n') {
+        let Some(payload) = line.trim_ascii().strip_prefix(b"data:") else {
+            continue;
+        };
+        let payload = payload.trim_ascii();
+        if payload.is_empty() {
+            continue;
+        }
+        if has_data {
+            joined.push(b'\n');
+        }
+        joined.extend_from_slice(payload);
+        has_data = true;
+    }
+    if !has_data {
+        let trimmed = event.trim_ascii();
+        if trimmed.starts_with(b"{")
+            && let Ok(payload) = std::str::from_utf8(trimmed)
+            && rawjson::valid(payload)
+        {
+            observe_payload(payload, false, message_id, completed);
+        }
+        return None;
+    }
+    let payload = std::str::from_utf8(joined.trim_ascii()).ok()?;
+    if !rawjson::valid(payload) {
+        return None;
+    }
+    observe_payload(payload, true, message_id, completed);
+    (rawjson::get(payload, "type").str() == "error").then(|| payload.to_owned())
 }
 
 /// `reverseRemapOAuthToolNamesFromStreamLine` on one raw line.
@@ -71,14 +110,15 @@ struct Relay {
     body: ExecStream,
     reverse: Arc<Reverse>,
     line: BytesMut,
+    /// Bytes of `line` already searched for a newline, so each byte is scanned once.
+    scanned: usize,
     event: BytesMut,
     ready: VecDeque<Result<Bytes, ExecError>>,
     message_id: String,
     completed: bool,
+    /// Payload of an upstream `error` event, which ends the stream as a failure.
+    stream_error: Option<String>,
     finished: bool,
-    /// Translated clients: end on the `message_stop` data line itself, as Go's
-    /// translated loop does, instead of waiting for the event's blank line.
-    eager_terminal: bool,
     done: Option<OnComplete>,
     /// Go's usage reporter: every upstream line, before alias restore.
     usage: cpa_core::exec::UsageSink,
@@ -93,7 +133,6 @@ impl Relay {
         if self.finished {
             return false;
         }
-        observe(line, &mut self.message_id, &mut self.completed);
         // reporter.ObserveResponseModel and StreamUsageBuffer.ObserveClaudeStream.
         self.usage.response_line(cpa_core::format::Format::Claude, line);
         self.capture.record(cpa_core::exec::CaptureEvent::ResponseChunk(line));
@@ -108,15 +147,10 @@ impl Relay {
         };
         self.event.extend_from_slice(&restored);
         self.event.extend_from_slice(b"\n");
-        if self.eager_terminal && self.completed {
-            self.flush();
-            self.finish();
-            return false;
-        }
         if restored.trim_ascii().is_empty() {
             self.flush();
-            if self.completed {
-                self.finish();
+            if self.completed || self.stream_error.is_some() {
+                self.finish(None);
                 return false;
             }
         }
@@ -124,6 +158,7 @@ impl Relay {
     }
 
     fn take_partial(&mut self) {
+        self.scanned = 0;
         let mut partial = std::mem::take(&mut self.line);
         if partial.is_empty() {
             return;
@@ -137,6 +172,10 @@ impl Relay {
     fn flush(&mut self) {
         if !self.event.is_empty() {
             let event = std::mem::take(&mut self.event).freeze();
+            let error = observe_event(&event, &mut self.message_id, &mut self.completed);
+            if self.stream_error.is_none() {
+                self.stream_error = error;
+            }
             self.ready.push_back(Ok(event));
         }
     }
@@ -156,18 +195,36 @@ impl Relay {
         }
     }
 
-    fn finish(&mut self) {
-        self.finished = true;
-        if self.completed
-            && let Some(done) = self.done.take()
-        {
-            done(std::mem::take(&mut self.message_id));
+    /// Ends the relay: a completed stream settles its message ID; any other fails once
+    /// with the read error, the upstream `error` event or the missing `message_stop`.
+    fn finish(&mut self, error: Option<ExecError>) {
+        if self.completed {
+            self.finished = true;
+            if let Some(done) = self.done.take() {
+                done(std::mem::take(&mut self.message_id));
+            }
+            return;
         }
+        // statusErr{502}: classified by status like any upstream 502.
+        let upstream = |message: String| ExecError::local(502, crate::upstream::scope_for(502), message);
+        let error = match (error, self.stream_error.take()) {
+            (Some(mut error), _) => {
+                if error.scope == FailureScope::Transport {
+                    error.body = Bytes::from_static(b"unexpected EOF");
+                }
+                error
+            }
+            (None, Some(payload)) => upstream(payload),
+            (None, None) => upstream("upstream stream closed before message_stop".into()),
+        };
+        self.fail(error);
     }
 
     fn chunk(&mut self, chunk: &[u8]) {
         self.line.extend_from_slice(chunk);
-        while let Some(pos) = self.line.iter().position(|b| *b == b'\n') {
+        while let Some(found) = self.line[self.scanned..].iter().position(|b| *b == b'\n') {
+            let pos = self.scanned + found;
+            self.scanned = 0;
             // bufio.Scanner holds at most MAX_LINE bytes: the line and its newline must fit.
             if pos + 1 > MAX_LINE {
                 self.fail(super::plain_error("bufio.Scanner: token too long"));
@@ -182,6 +239,7 @@ impl Relay {
                 return;
             }
         }
+        self.scanned = self.line.len();
         if self.line.len() > MAX_LINE {
             self.fail(super::plain_error("bufio.Scanner: token too long"));
         }
@@ -195,48 +253,19 @@ impl Relay {
             return;
         }
         self.flush();
-        if !self.completed
-            && let Some(mut error) = error
-        {
-            if error.scope == FailureScope::Transport {
-                error.body = Bytes::from_static(b"unexpected EOF");
-            }
-            self.capture_error(&error);
-            self.ready.push_back(Err(error));
-        }
-        self.finish();
+        self.finish(error);
     }
 }
 
 /// Relays decoded upstream bytes as whole native SSE events. `done` runs once with
 /// the message ID when the upstream completed with `message_stop`.
 /// Every upstream line is reported to `usage` and `capture` before alias restore.
+/// Translated clients use it too: since 4f2e5270 Go's translated loop also ends on
+/// the terminal event's blank line.
 pub(crate) fn relay(
     body: ExecStream,
     reverse: Arc<Reverse>,
     done: OnComplete,
-    usage: cpa_core::exec::UsageSink,
-    capture: cpa_core::exec::CaptureSink,
-) -> ExecStream {
-    relay_with(body, reverse, done, false, usage, capture)
-}
-
-/// [`relay`] for a translated client: the stream ends on the `message_stop` data line.
-pub(crate) fn relay_translated(
-    body: ExecStream,
-    reverse: Arc<Reverse>,
-    done: OnComplete,
-    usage: cpa_core::exec::UsageSink,
-    capture: cpa_core::exec::CaptureSink,
-) -> ExecStream {
-    relay_with(body, reverse, done, true, usage, capture)
-}
-
-fn relay_with(
-    body: ExecStream,
-    reverse: Arc<Reverse>,
-    done: OnComplete,
-    eager_terminal: bool,
     usage: cpa_core::exec::UsageSink,
     capture: cpa_core::exec::CaptureSink,
 ) -> ExecStream {
@@ -246,12 +275,13 @@ fn relay_with(
         body,
         reverse,
         line: BytesMut::new(),
+        scanned: 0,
         event: BytesMut::new(),
         ready: VecDeque::new(),
         message_id: String::new(),
         completed: false,
+        stream_error: None,
         finished: false,
-        eager_terminal,
         done: Some(done),
     };
     futures_util::stream::unfold(relay, |mut st| async move {
@@ -337,8 +367,17 @@ pub(crate) fn validate_buffered(data: &[u8]) -> Result<(), ExecError> {
 /// `claudeMessageIDFromSSE`: the message ID only when the buffered stream completed.
 pub(crate) fn buffered_message_id(data: &[u8]) -> String {
     let (mut id, mut completed) = (String::new(), false);
+    let mut start = 0;
+    let mut at = 0;
     for line in data.split(|b| *b == b'\n') {
-        observe(line, &mut id, &mut completed);
+        at = (at + line.len() + 1).min(data.len());
+        if line.trim_ascii().is_empty() {
+            observe_event(&data[start..at], &mut id, &mut completed);
+            start = at;
+        }
+    }
+    if start < data.len() {
+        observe_event(&data[start..], &mut id, &mut completed);
     }
     if completed { id } else { String::new() }
 }
@@ -400,32 +439,16 @@ mod tests {
         );
     }
 
+    /// Go 4f2e5270 inspects whole events: the relay ends on the terminal event's
+    /// blank line, so it waits while the upstream holds the connection open.
     #[tokio::test]
-    async fn translated_streams_end_on_the_message_stop_line() {
-        // Go's translated loop breaks right after the message_stop data line; the
-        // native loop waits for the event's blank line. The upstream stays open.
+    async fn the_relay_ends_on_the_terminal_events_blank_line() {
         let input = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n";
-        let open = || {
-            futures_util::stream::iter([Ok(Bytes::from_static(input))])
-                .chain(futures_util::stream::pending())
-                .boxed()
-        };
-        let out: Vec<_> = relay_translated(
-            open(),
-            Arc::default(),
-            Box::new(|_| {}),
-            Default::default(),
-            Default::default(),
-        )
-        .map(Result::unwrap)
-        .collect()
-        .await;
-        assert_eq!(
-            out[1],
-            Bytes::from_static(b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n")
-        );
+        let open = futures_util::stream::iter([Ok(Bytes::from_static(input))])
+            .chain(futures_util::stream::pending())
+            .boxed();
         let mut native = relay(
-            open(),
+            open,
             Arc::default(),
             Box::new(|_| {}),
             Default::default(),
@@ -433,7 +456,55 @@ mod tests {
         );
         assert!(native.next().await.is_some());
         let waited = tokio::time::timeout(std::time::Duration::from_millis(50), native.next()).await;
-        assert!(waited.is_err(), "native output waits for the blank line");
+        assert!(waited.is_err(), "output waits for the blank line");
+    }
+
+    /// Go `observeClaudeSSEEvent`: the joined payload decides, so a data line inside a
+    /// multi-line JSON value is not terminal; an `error` event ends the stream with a
+    /// 502 carrying its payload; a clean end without `message_stop` is a 502.
+    #[tokio::test]
+    async fn whole_events_decide_how_the_stream_ends() {
+        let run = |input: &'static [u8]| async move {
+            let done = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let seen = done.clone();
+            let out: Vec<_> = relay(
+                chunks(vec![Ok(input)]),
+                Arc::default(),
+                Box::new(move |id| *seen.lock().unwrap() = Some(id)),
+                Default::default(),
+                Default::default(),
+            )
+            .collect()
+            .await;
+            let done = done.lock().unwrap().take();
+            (out, done)
+        };
+        let (out, done) = run(b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\"}}\n\nevent: content_block_start\ndata: {\"input\":\ndata: {\"type\":\"message_stop\"}\ndata: }\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n").await;
+        assert_eq!(out.len(), 3);
+        assert!(out.iter().all(Result::is_ok));
+        assert_eq!(done.as_deref(), Some("m"));
+
+        let error = b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n";
+        let (out, done) = run(b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\nevent: ping\ndata: {}\n\n").await;
+        assert_eq!(out.len(), 2, "nothing after the error event is read");
+        assert_eq!(out[0].as_ref().unwrap().as_ref(), error);
+        let err = out[1].as_ref().unwrap_err();
+        assert_eq!(
+            (err.status, err.body.as_ref()),
+            (
+                502,
+                &b"{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}"[..]
+            )
+        );
+        assert_eq!(done, None);
+
+        let (out, done) = run(b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\"}\n\n").await;
+        let err = out[1].as_ref().unwrap_err();
+        assert_eq!(
+            (err.status, err.body.as_ref()),
+            (502, &b"upstream stream closed before message_stop"[..])
+        );
+        assert_eq!(done, None);
     }
 
     #[tokio::test]
