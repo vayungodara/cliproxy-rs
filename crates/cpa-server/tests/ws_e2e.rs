@@ -856,6 +856,22 @@ async fn steering_in_flight_steer_reaches_upstream() {
     run("steer_in_flight").await;
 }
 
+#[tokio::test]
+async fn failed_steer_credentials_stay_upstream() {
+    let mut leaky = scenario("steer_in_flight").clone();
+    let step = &mut leaky["steps"][1];
+    // The rejected steer still identifies s1, and r1 completes on this socket.
+    step["upstream"][0]["events"][0] = Value::String(
+        r#"{"type":"response.steer.failed","steer":{"id":"s1","previous_response_id":"r1"},"error":{"message":"rejected","headers":{"x-api-key":"nested"}},"headers":{"authorization":"Bearer fake","x-request-id":"req-1"}}"#.into(),
+    );
+    for (extra, headers) in [("", ""), (PASSTHROUGH, r#","headers":{"x-request-id":"req-1"}"#)] {
+        leaky["steps"][1]["frames"][0]["text"] = Value::String(format!(
+            r#"{{"type":"response.steer.failed","steer":{{"id":"s1","previous_response_id":"r1"}},"error":{{"message":"rejected"}}{headers}}}"#
+        ));
+        run_with(&leaky, extra, |frames| frames).await;
+    }
+}
+
 /// Go `TestResponsesSteeringFullDuplexIntegration/disconnect_pending`.
 #[tokio::test]
 async fn steering_upstream_drop_while_pending_closes_the_client() {

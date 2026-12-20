@@ -1389,7 +1389,7 @@ impl Connection {
                 }
                 // An error this socket survives, or a failed response, reaches the client
                 // without the upstream's credential headers.
-                if kind == "error" || kind == "response.failed" {
+                if matches!(kind.as_str(), "error" | "response.failed" | "response.steer.failed") {
                     payload = client_error_frame(&payload, crate::respond::passthrough_headers(cfg));
                 }
                 if !send_text(socket, payload).await {

@@ -1447,6 +1447,13 @@ fn ws_url_follows_go() {
 /// of a `headers` key goes, also from a body without a message to classify.
 #[test]
 fn http_error_bodies_drop_every_header_object() {
+    // With no message, auth_unavailable copies the entire sanitized body into one.
+    let body = br#"{"error":{"type":"authentication_error","headers":{"Authorization":"Bearer fake"}},"headers":{"cookie":"session=1"}}"#;
+    let error = response::status_error(401, body, HeaderMap::new(), false);
+    assert_eq!(
+        gjson::get(&String::from_utf8_lossy(&error.body), "error.message").str(),
+        r#"{"error":{"type":"authentication_error"}}"#
+    );
     let duplicated = r#"{"error":{"headers":{"x-a":"1"},"message":"m","headers":{"set-cookie":"s=1"}}}"#;
     let stripped = response::strip_error_headers(duplicated).unwrap();
     assert!(!stripped.contains("headers"), "{stripped}");
