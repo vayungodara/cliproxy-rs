@@ -188,6 +188,7 @@ pub(crate) fn upgrade_rejected() -> Response {
     response
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn upgrade(
     State(rt): State<Arc<Runtime>>,
     Extension(caller): Extension<Caller>,
