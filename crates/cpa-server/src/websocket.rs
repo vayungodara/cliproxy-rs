@@ -74,9 +74,25 @@ const CLOSE_SERVICE_RESTART: u16 = 1012;
 /// Close code 1009 (message too big).
 const CLOSE_MESSAGE_TOO_BIG: u16 = 1009;
 const TURN_STATE: &str = "x-codex-turn-state";
-// ponytail: gorilla reads messages of any size; 64 MiB (the HTTP body cap) bounds
-// per-connection memory instead.
-const MAX_MESSAGE: usize = crate::MAX_REQUEST_BYTES;
+/// The largest client message, read when the connection opens: 64 MiB (the default HTTP
+/// cap), or `server.max-request-body-bytes` when that is higher. A lower setting does not
+/// apply: Go's never reaches an upgraded connection.
+// ponytail: gorilla reads messages of any size. tungstenite reserves a frame's declared
+// length before its bytes arrive, so one header could exhaust memory under a huge setting;
+// raise the 1 GiB ceiling if a real session needs more.
+fn max_message(limit: Option<u64>) -> usize {
+    limit.unwrap_or(0).clamp(crate::MAX_REQUEST_BYTES as u64, 1 << 30) as usize
+}
+
+/// The limit a client message passed, when that ended the read.
+fn message_too_big(error: &axum::Error) -> Option<usize> {
+    use tokio_tungstenite::tungstenite::{Error, error::CapacityError};
+    match std::error::Error::source(error)?.downcast_ref()? {
+        Error::Capacity(CapacityError::MessageTooLong { max_size, .. }) => Some(*max_size),
+        _ => None,
+    }
+}
+
 /// Bound on a terminal close or error write. Go closes the socket at once when a data
 /// write is still in flight (`closeForUpstreamError`); here the write may have been
 /// interrupted with bytes still queued, and a client that stopped reading would hold the
@@ -172,6 +188,7 @@ pub(crate) fn upgrade_rejected() -> Response {
     response
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn upgrade(
     State(rt): State<Arc<Runtime>>,
     Extension(caller): Extension<Caller>,
@@ -179,6 +196,7 @@ async fn upgrade(
     matched: axum::extract::MatchedPath,
     uri: axum::http::Uri,
     headers: HeaderMap,
+    limit: crate::body_limit::Limit,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
     let Ok(ws) = ws else {
@@ -203,9 +221,10 @@ async fn upgrade(
         connection.request_id = Some(log.request_id()).filter(|id| !id.is_empty());
         connection.timeline = log.detach_websocket();
     }
+    let max = max_message(limit.0);
     let mut response = ws
-        .max_message_size(MAX_MESSAGE)
-        .max_frame_size(MAX_MESSAGE)
+        .max_message_size(max)
+        .max_frame_size(max)
         .on_upgrade(move |socket| connection.run(socket));
     if let Some(turn_state) = turn_state {
         response.headers_mut().insert(TURN_STATE, turn_state);
@@ -411,7 +430,16 @@ async fn read_input(
             Some(Ok(Message::Close(Some(frame)))) => break gorilla_close(frame.code, frame.reason.as_str()),
             Some(Ok(Message::Close(None))) => break gorilla_close(1005, ""),
             Some(Ok(_)) => continue,
-            Some(Err(_)) | None => break gorilla_close(1006, "unexpected EOF"),
+            Some(Err(error)) => match message_too_big(&error) {
+                // gorilla's `SetReadLimit`: a best-effort close, then the read fails.
+                Some(max) => {
+                    let reason = format!("message too big: over {max} bytes (server.max-request-body-bytes)");
+                    close_with_code(&control.writer, CLOSE_MESSAGE_TOO_BIG, &reason).await;
+                    break "websocket: read limit exceeded".to_owned();
+                }
+                None => break gorilla_close(1006, "unexpected EOF"),
+            },
+            None => break gorilla_close(1006, "unexpected EOF"),
         };
         match control.interrupt(&frame).await {
             Some(Ok(())) => continue,
@@ -856,7 +884,7 @@ impl Connection {
         let requires_current = !previous_id.is_empty() || field(&payload, "type") == APPEND;
         if self.mode == Mode::Websocket && !native && requires_current {
             // A continuation of upstream state cannot move to another transport.
-            close_with_code(socket, CLOSE_SERVICE_RESTART, "upstream requires HTTP replay").await;
+            close_with_code(&socket.inner, CLOSE_SERVICE_RESTART, "upstream requires HTTP replay").await;
             socket.terminate(&replay_text());
             return Flow::End;
         }
@@ -995,7 +1023,7 @@ impl Connection {
         let (output, id, pending) = match forwarded {
             Forwarded::Completed { output, id, pending } => (output, id, pending),
             Forwarded::Suppressed => {
-                close_with_code(socket, CLOSE_SERVICE_RESTART, "upstream requires HTTP replay").await;
+                close_with_code(&socket.inner, CLOSE_SERVICE_RESTART, "upstream requires HTTP replay").await;
                 socket.terminate(&replay_text());
                 return Flow::End;
             }
@@ -1486,13 +1514,13 @@ async fn send_text(socket: &mut Sink, payload: String) -> bool {
     }
 }
 
-async fn close_with_code(socket: &mut Sink, code: u16, reason: &str) {
+async fn close_with_code(writer: &Writer, code: u16, reason: &str) {
     let reason = requests::truncate_reason(reason, CLOSE_REASON_MAX);
     let close = Message::Close(Some(CloseFrame {
         code,
         reason: reason.into(),
     }));
-    let _ = tokio::time::timeout(TERMINAL_WRITE, socket.send(close)).await;
+    let _ = tokio::time::timeout(TERMINAL_WRITE, async { writer.lock().await.send(close).await }).await;
 }
 
 /// `websocketClosePayloadForUpstreamError`: replay and message-too-big failures map to
@@ -1535,7 +1563,7 @@ fn exposed(failure: &Failure) -> bool {
 /// the client, and with it credentials still do not.
 async fn close_for_failure(socket: &mut Sink, failure: &Failure, passthrough: bool) {
     if let Some((code, reason)) = close_code(failure) {
-        close_with_code(socket, code, &reason).await;
+        close_with_code(&socket.inner, code, &reason).await;
     } else if exposed(failure) {
         let payload = match &failure.payload {
             Some(raw) => client_error_frame(raw, passthrough),
@@ -1561,7 +1589,7 @@ async fn close_for_failure(socket: &mut Sink, failure: &Failure, passthrough: bo
 async fn close_for_upstream_loss(socket: &mut Sink, error: &ExecError, passthrough: bool) {
     let failure = Failure::from_exec(error);
     if let Some((code, reason)) = close_code(&failure) {
-        close_with_code(socket, code, &reason).await;
+        close_with_code(&socket.inner, code, &reason).await;
     } else if exposed(&failure) {
         let addon = failure.addon.as_deref().filter(|_| passthrough);
         let payload = error_payload(failure.status, &failure.text, addon);

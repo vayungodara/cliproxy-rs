@@ -552,6 +552,7 @@ dependencies = [
  "subtle",
  "tokio",
  "tokio-btls",
+ "tokio-tungstenite",
  "tokio-util",
  "tower",
  "tower-service",

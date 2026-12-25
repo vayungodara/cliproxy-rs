@@ -206,6 +206,67 @@ async fn a_published_limit_applies_to_the_next_request() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Without a limit the client routes stop at `MAX_REQUEST_BYTES`; a configured one
+/// replaces it, so a higher limit lets a larger body in, compressed or not (#322).
+#[tokio::test]
+async fn a_configured_limit_raises_the_default_cap() {
+    const DEFAULT: usize = cpa_server::MAX_REQUEST_BYTES;
+    const RAISED: usize = DEFAULT + 1024;
+    let dir = std::env::temp_dir().join(format!("cpa-body-limit-raised-{}", std::process::id()));
+    let yaml = "config-version: 8\naccess:\n  api-keys:\n    - test-key\n";
+    let (app, rt) = app(&dir, yaml, false);
+    // `size` bytes: a small request after JSON whitespace, sent in shared chunks.
+    let send = |size: usize, zstd: bool| {
+        let app = app.clone();
+        async move {
+            let json = r#"{"model":"gpt-5","input":"ok"}"#;
+            let pad = size - json.len();
+            let space = Bytes::from(vec![b' '; 1 << 20]);
+            let mut chunks = vec![space.clone(); pad >> 20];
+            chunks.push(space.slice(..pad % (1 << 20)));
+            chunks.push(Bytes::from(json));
+            let mut request = axum::http::Request::post("/v1/responses")
+                .header("authorization", "Bearer test-key")
+                .header("content-type", "application/json");
+            if zstd {
+                request = request.header("content-encoding", "zstd");
+                let mut encoder = zstd::Encoder::new(Vec::new(), 1).unwrap();
+                for chunk in &chunks {
+                    std::io::Write::write_all(&mut encoder, chunk).unwrap();
+                }
+                chunks = vec![encoder.finish().unwrap().into()];
+            }
+            let stream = futures_util::stream::iter(chunks.into_iter().map(Ok::<_, std::io::Error>));
+            let request = request.body(Body::from_stream(stream)).unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status().as_u16();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            (status, String::from_utf8_lossy(&body).into_owned())
+        }
+    };
+    let too_large = (
+        413,
+        r#"{"error":{"message":"Invalid request: http: request body too large","type":"invalid_request_error"}}"#
+            .to_owned(),
+    );
+    // What a body that was read whole gets here: the model lookup's answer.
+    let accepted = send(64, false).await;
+    assert_eq!(accepted.0, 400);
+    assert!(!accepted.1.contains("Invalid request"), "{accepted:?}");
+    for zstd in [false, true] {
+        assert_eq!(send(DEFAULT + 1, zstd).await, too_large, "default, zstd {zstd}");
+    }
+    let path = dir.join("config.yaml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{text}server:\n  max-request-body-bytes: {RAISED}\n")).unwrap();
+    rt.publish_config(Config::load(&path).unwrap());
+    for zstd in [false, true] {
+        assert_eq!(send(RAISED, zstd).await, accepted, "raised, zstd {zstd}");
+        assert_eq!(send(RAISED + 1, zstd).await, too_large, "past raised, zstd {zstd}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Go stores the middleware's limit on the request: a reload while the body is still
 /// arriving does not change the limit its decoding applies.
 #[tokio::test]

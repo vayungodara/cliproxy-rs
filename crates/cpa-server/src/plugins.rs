@@ -660,6 +660,8 @@ pub(crate) async fn authenticate(rt: &Runtime, req: Request) -> (Request, Result
         };
     }
     let (parts, mut body) = req.into_parts();
+    let limit = parts.extensions.get::<crate::body_limit::Limit>().and_then(|l| l.0);
+    let limit = limit.unwrap_or(crate::MAX_REQUEST_BYTES as u64);
     let mut read: Option<Bytes> = None;
     let mut invalid = false;
     let mut outcome = None;
@@ -683,10 +685,10 @@ pub(crate) async fn authenticate(rt: &Runtime, req: Request) -> (Request, Result
             }
             Provider::Plugin(id) => {
                 // Go `readAndRestoreRequestBody`: the whole body, once. Go reads it
-                // without a bound; here it stops at MAX_REQUEST_BYTES, as the routes do.
+                // without a bound; here it stops where the routes do.
                 let bytes = match &read {
                     Some(bytes) => bytes.clone(),
-                    None => match read_limited(std::mem::take(&mut body)).await {
+                    None => match read_limited(std::mem::take(&mut body), limit).await {
                         Ok(Some(bytes)) => read.insert(bytes).clone(),
                         Ok(None) => {
                             outcome = Some(Err(Denied {
@@ -752,14 +754,14 @@ pub(crate) fn no_providers(rt: &Runtime, config: &cpa_core::config::Config) -> b
         .is_empty()
 }
 
-/// The whole body, or `None` once it passes [`crate::MAX_REQUEST_BYTES`].
-async fn read_limited(body: Body) -> Result<Option<Bytes>, axum::Error> {
+/// The whole body, or `None` once it passes `limit`.
+async fn read_limited(body: Body, limit: u64) -> Result<Option<Bytes>, axum::Error> {
     use futures_util::StreamExt as _;
     let mut stream = body.into_data_stream();
     let mut out = bytes::BytesMut::new();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
-        if out.len() + chunk.len() > crate::MAX_REQUEST_BYTES {
+        if (out.len() + chunk.len()) as u64 > limit {
             return Ok(None);
         }
         out.extend_from_slice(&chunk);
@@ -1036,6 +1038,12 @@ mod tests {
         assert_eq!(outcome(&result), (401, "Invalid API key"));
         let body = axum::body::to_bytes(req.into_body(), usize::MAX).await.unwrap();
         assert_eq!(body.len(), crate::MAX_REQUEST_BYTES);
+        // A higher configured limit replaces the default.
+        let mut req = request(Some("wrong"), Body::from(vec![b'z'; crate::MAX_REQUEST_BYTES + 1]));
+        let raised = crate::body_limit::Limit(Some(crate::MAX_REQUEST_BYTES as u64 + 1));
+        req.extensions_mut().insert(raised);
+        let (_, result) = authenticate(&rt, req).await;
+        assert_eq!(outcome(&result), (401, "Invalid API key"));
         let (_, result) = authenticate(&rt, request(None, Body::from("{}"))).await;
         assert_eq!(outcome(&result), (401, MISSING_API_KEY));
         let (_, result) = authenticate(&rt, request(Some("client-key"), Body::from("{}"))).await;

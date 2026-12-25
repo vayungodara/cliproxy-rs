@@ -6,7 +6,7 @@ use axum::Extension;
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{MatchedPath, OriginalUri, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use cpa_core::exec::{Caller, ExecError, Operation};
 use cpa_core::format::Format;
@@ -123,9 +123,10 @@ pub fn read_failed(rejection: &BytesRejection) -> Response {
 }
 
 /// The status and text for a failed body read: Go's `HTTPStatusFromErrorOr(err, 400)`
-/// and `err.Error()`, which is 413 for the configured body limit.
+/// and `err.Error()`, which is 413 for the configured body limit; the default cap
+/// ([`crate::MAX_REQUEST_BYTES`]) answers the same.
 pub(crate) fn read_error(rejection: &BytesRejection) -> (u16, String) {
-    if crate::body_limit::is_too_large(rejection) {
+    if crate::body_limit::is_too_large(rejection) || rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
         (413, crate::body_limit::MESSAGE.to_owned())
     } else {
         (400, rejection.body_text())

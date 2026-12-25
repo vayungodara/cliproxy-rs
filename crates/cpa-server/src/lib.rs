@@ -57,7 +57,7 @@ mod websocket_tools;
 
 use std::sync::Arc;
 
-use axum::extract::{DefaultBodyLimit, OriginalUri, State};
+use axum::extract::{OriginalUri, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, head, post};
@@ -65,8 +65,9 @@ use axum::{Router, middleware};
 
 pub use runtime::Runtime;
 
-// ponytail: fixed 64 MiB request cap so image-heavy Claude requests pass (axum's default
-// is 2 MiB; gin has none). Make it configurable if anyone needs more.
+/// The client routes' request cap while `server.max-request-body-bytes` is unset, so
+/// image-heavy requests pass (axum's default is 2 MiB; gin has none) and small machines
+/// stay bounded.
 pub const MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
 
 /// The API routes alone; unregistered paths get gin's bare NoRoute 404.
@@ -142,7 +143,7 @@ fn api(rt: Arc<Runtime>) -> Router {
         // Matched API routes only: management answers its own HEADs (plugin routes).
         .route_layer(middleware::from_fn(head_only_healthz))
         .method_not_allowed_fallback(|| async { StatusCode::NOT_FOUND })
-        .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
+        .layer(middleware::from_fn(body_limit::client_routes))
         .layer(middleware::from_fn(go_framing))
         .layer(middleware::from_fn(request_logging::response))
         .with_state(rt)

@@ -20,6 +20,75 @@ async fn serve(app: axum::Router) -> String {
     format!("127.0.0.1:{}", addr.port())
 }
 
+/// A client message over the limit closes with 1009 and the limit; a configured limit
+/// above the 64 MiB default lets it in, and one below leaves the default (#322).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_configured_limit_raises_the_client_message_cap() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::io::AsyncWriteExt;
+    use tokio_tungstenite::tungstenite::{Message, protocol::Role};
+    use tokio_tungstenite::{WebSocketStream, client_async};
+    const DEFAULT: usize = crate::MAX_REQUEST_BYTES;
+    assert_eq!(super::max_message(None), DEFAULT);
+    assert_eq!(super::max_message(Some(1)), DEFAULT);
+    assert_eq!(super::max_message(Some(DEFAULT as u64 + 1)), DEFAULT + 1);
+    assert_eq!(super::max_message(Some(i64::MAX as u64)), 1 << 30, "the ceiling");
+
+    let connect = |limit: usize| async move {
+        let cfg = Config::parse(&format!(
+            "config-version: 8\nauth-dir: {}\nserver:\n  max-request-body-bytes: {limit}\n",
+            std::env::temp_dir().join("cpa-ws-message-cap").display()
+        ))
+        .unwrap();
+        let executors = Executors {
+            claude: cpa_exec::claude::ClaudeExecutor::new("http://127.0.0.1:1").unwrap(),
+            codex: Default::default(),
+            devices: Default::default(),
+            openai: Default::default(),
+            google: Default::default(),
+        };
+        let rt = Arc::new(crate::testing::runtime(cfg, Vec::new(), executors));
+        let proxy = serve(crate::body_limit::layer(&rt, router(rt.clone()))).await;
+        let tcp = tokio::net::TcpStream::connect(&proxy).await.unwrap();
+        let (socket, _) = client_async(format!("ws://{proxy}/v1/responses"), tcp).await.unwrap();
+        socket
+    };
+    for (limit, cap) in [(0, DEFAULT), (1024, DEFAULT), (DEFAULT + 16, DEFAULT + 16)] {
+        // The header of a masked text frame one byte over the cap is refused before its
+        // payload arrives.
+        let mut tcp = connect(limit).await.into_inner();
+        let mut header = vec![0x81, 0xff];
+        header.extend_from_slice(&(cap as u64 + 1).to_be_bytes());
+        header.extend_from_slice(&[0; 4]);
+        tcp.write_all(&header).await.unwrap();
+        let mut socket = WebSocketStream::from_raw_socket(tcp, Role::Client, None).await;
+        let reply = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await
+            .unwrap();
+        let Some(Ok(Message::Close(Some(close)))) = reply else {
+            panic!("limit {limit}: a close frame, not {reply:?}");
+        };
+        assert_eq!(u16::from(close.code), 1009);
+        assert_eq!(
+            close.reason.as_str(),
+            format!("message too big: over {cap} bytes (server.max-request-body-bytes)")
+        );
+    }
+
+    // Exactly at the raised limit: read whole and answered as a request.
+    let mut socket = connect(DEFAULT + 16).await;
+    let mut message = r#"{"type":"response.unknown"}"#.to_owned();
+    message.extend(std::iter::repeat_n(' ', DEFAULT + 16 - message.len()));
+    socket.send(Message::text(message)).await.unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(30), socket.next())
+        .await
+        .unwrap();
+    let Some(Ok(Message::Text(reply))) = reply else {
+        panic!("an error event, not {reply:?}");
+    };
+    assert!(reply.contains(r#""type":"error""#), "{reply}");
+}
+
 /// Answers the first request with far more than the loopback buffers hold, then closes
 /// with 1009.
 async fn flood_then_close(mut socket: AxSocket) {
