@@ -139,9 +139,16 @@ pub fn router(rt: &Arc<Runtime>, app: axum::Router) -> axum::Router {
 }
 
 pub(crate) fn is_ai_path(path: &str) -> bool {
-    ["/v1", "/v1beta", "/openai/v1", "/backend-api/codex"]
-        .iter()
-        .any(|prefix| path == *prefix || path.strip_prefix(prefix).is_some_and(|tail| tail.starts_with('/')))
+    [
+        "/v1",
+        "/v1beta",
+        "/openai/v1",
+        "/backend-api/codex",
+        "/backend-api/transcribe",
+        "/transcribe",
+    ]
+    .iter()
+    .any(|prefix| path == *prefix || path.strip_prefix(prefix).is_some_and(|tail| tail.starts_with('/')))
 }
 
 async fn access_log(State(state): State<Access>, mut request: Request, next: Next) -> Response {
@@ -685,10 +692,18 @@ mod tests {
             "/v1/images/edits",
             "/openai/v1/videos",
             "/backend-api/codex/responses",
+            "/backend-api/transcribe",
+            "/transcribe",
         ] {
             assert!(is_ai_path(path));
         }
-        for path in ["/v10", "/openai/v10", "/backend-api/codex-status", "/healthz"] {
+        for path in [
+            "/v10",
+            "/openai/v10",
+            "/backend-api/codex-status",
+            "/transcribed",
+            "/healthz",
+        ] {
             assert!(!is_ai_path(path));
         }
     }

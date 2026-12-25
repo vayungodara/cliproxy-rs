@@ -1,6 +1,7 @@
 //! Go request_logging.go / response_writer.go and request_logger_writer.go.
 //! Request bodies in these files are intentionally unredacted, as in Go. Headers
-//! and URL queries are masked before writing; management routes are never captured.
+//! and URL queries are masked before writing; management and dictation routes are never
+//! captured.
 
 use cpa_core::gostr::GoStr;
 use std::fs::{File, OpenOptions};
@@ -97,6 +98,11 @@ pub fn router(management: &Arc<Management>, app: axum::Router) -> axum::Router {
 }
 
 fn eligible(request: &Request, path: &str) -> bool {
+    // Dictation is a recording of someone's voice and its transcript: never written, not
+    // even to a forced error log.
+    if matches!(path, "/backend-api/transcribe" | "/transcribe") {
+        return false;
+    }
     if ["/v0/management", "/v8/management", "/management"]
         .iter()
         .any(|p| path.starts_with(p))
@@ -2356,6 +2362,53 @@ mod tests {
         assert_eq!(names.len(), 1, "{names:?}");
         assert!(names[0].starts_with("error-api-nothing-"), "{names:?}");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Recordings and transcripts reach no log: with request logging on, and with it off,
+    /// where a failure forces an error log for other routes.
+    #[tokio::test]
+    async fn dictation_is_never_logged() {
+        for enabled in [true, false] {
+            let dir = scratch();
+            let state = management(&dir, enabled, false);
+            let app = axum::Router::new().fallback(|request: Request| async move {
+                assert_eq!(
+                    request.extensions().get::<RequestLog>().is_some(),
+                    request.uri().path() == "/v1/control"
+                );
+                (StatusCode::BAD_GATEWAY, r#"{"text":"spoken words"}"#)
+            });
+            let mut app = router(&state, app);
+            for path in ["/backend-api/transcribe", "/transcribe", "/%74ranscribe", "/v1/control"] {
+                let response = app
+                    .call(
+                        HttpRequest::builder()
+                            .method("POST")
+                            .uri(path)
+                            .header("content-type", "multipart/form-data; boundary=b")
+                            .body(Body::from("--b\r\n\r\nrecorded voice\r\n--b--\r\n"))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            }
+            // The control ran last: once its log exists, any other would too.
+            for _ in 0..100 {
+                if !logs(&dir).is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let names = logs(&dir)
+                .iter()
+                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+            assert_eq!(names.len(), 1, "{names:?}");
+            assert!(names[0].contains("v1-control-"), "{names:?}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[tokio::test]

@@ -81,10 +81,7 @@ async fn guard(State(rt): State<Arc<Runtime>>, request: Request, next: Next) -> 
             .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
         return response;
     }
-    if ["/v1", "/v1beta", "/openai/v1", "/backend-api/codex"]
-        .iter()
-        .any(|prefix| path == *prefix || path.strip_prefix(prefix).is_some_and(|s| s.starts_with('/')))
-    {
+    if crate::observability::is_ai_path(&path) {
         let mut response = crate::respond::gin_json(403, r#"{"error":"unsafe_example_api_key","message":"Proxy API endpoints are disabled because api-keys contains template values. Open /management.html?safe-mode=configure, update api-keys in Management, then retry."}"#.into());
         response
             .headers_mut()
@@ -147,6 +144,8 @@ mod tests {
                     ("DELETE", "/v1beta/models", true, false),
                     ("PUT", "/openai/v1/test", true, false),
                     ("GET", "/backend-api/codex", true, false),
+                    ("POST", "/backend-api/transcribe", true, false),
+                    ("POST", "/transcribe", true, false),
                     ("GET", "/v11/models", false, false),
                     ("GET", "/v8/management/config", false, false),
                     ("GET", "/healthz", false, false),

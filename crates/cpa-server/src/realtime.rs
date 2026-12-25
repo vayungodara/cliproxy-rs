@@ -9,7 +9,9 @@
 //!   WebSocket ([`socket`]).
 //! - `POST /v1/realtime/client_secrets` and the legacy `/v1/realtime/sessions`: local
 //!   ephemeral keys (`ek_...`) scoped to one session config ([`secrets`]).
-//! - Hangup is forwarded; transcription, translation and SIP control are 501 stubs.
+//! - `POST /backend-api/transcribe` and `/transcribe`: Codex one-shot dictation, which Go
+//!   lacks ([`dictation`]).
+//! - Hangup is forwarded; transcription sessions, translation and SIP control are 501 stubs.
 //!
 //! Three access modes, as Go registers them: `/v1/live*` sits in the ordinary `/v1`
 //! group (plain `{"error": msg}`), realtime call and sideband routes also accept
@@ -30,6 +32,7 @@ mod calls;
 mod capture_tests;
 #[cfg(feature = "media-relay")]
 mod dialer;
+mod dictation;
 #[cfg(test)]
 mod home_tests;
 mod http;
@@ -87,6 +90,8 @@ fn routes_with(rt: &Arc<Runtime>, live: Arc<Live>) -> Router<Arc<Runtime>> {
     let ordinary = Router::new()
         .route("/v1/live", post(http::call))
         .route("/v1/live/{call_id}", get(socket::live_sideband))
+        .route("/backend-api/transcribe", post(dictation::transcribe))
+        .route("/transcribe", post(dictation::transcribe))
         .route_layer(middleware::from_fn(socket::normalize_upgrade))
         .route_layer(auth(Mode::Ordinary));
     let realtime = Router::new()

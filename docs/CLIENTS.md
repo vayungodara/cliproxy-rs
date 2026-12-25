@@ -111,6 +111,26 @@ export CLIPROXY_CLIENT_KEY=your-client-key
 codex
 ```
 
+### Dictation
+
+The proxy serves Codex's one-shot dictation request on a connected Codex account:
+
+```bash
+curl http://127.0.0.1:8317/backend-api/transcribe \
+  -H "Authorization: Bearer $CLIPROXY_CLIENT_KEY" \
+  -F "file=@clip.webm;type=audio/webm"
+```
+
+The answer is `{"text": "..."}`. `POST /transcribe` is the same route.
+
+No Codex Desktop setting is known to send the composer's microphone button to the proxy, and this has not been tested with Desktop. Reports against Desktop builds from May to October 2026 say that:
+
+- Desktop sends recordings to `https://chatgpt.com/backend-api/transcribe` whatever `model_provider` is ([openai/codex#28149](https://github.com/openai/codex/issues/28149)), and refuses other hosts even when its API base is changed ([openai/codex#20668](https://github.com/openai/codex/issues/20668)).
+- The button needs a ChatGPT login, and some builds hide it unless `model_provider` is `openai` ([openai/codex#56566](https://github.com/openai/codex/issues/56566)).
+- Desktop can also stream dictation over a WebSocket at `/dictation/stream` ([openai/codex#36312](https://github.com/openai/codex/issues/36312)), which the proxy does not serve.
+
+A request that Desktop signs with its ChatGPT login is refused with 401 when `access.api-keys` is set, because that login is not a client key.
+
 ## Gemini CLI
 
 [Gemini CLI's official repository](https://github.com/google-gemini/gemini-cli/issues/1679#issuecomment-3293504913) confirms `GOOGLE_GEMINI_BASE_URL` for a custom Gemini endpoint. `GEMINI_API_KEY` is the documented key variable. The CLI uses Gemini `/v1beta` routes.
