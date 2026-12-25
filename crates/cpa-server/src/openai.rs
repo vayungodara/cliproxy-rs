@@ -52,9 +52,9 @@ fn call(req: Request, entry: Format, model: String, body: Bytes, stream: bool, a
 /// Go `handlers.ReadRequestBody`: `Content-Encoding` is decoded (zstd, applied last
 /// first; identity is a no-op) before the JSON is read. A body that fails to decode
 /// but is valid JSON is used as sent; otherwise the handler answers 400. A decoded body
-/// over `limit` (`server.max-request-body-bytes`) answers 413 instead.
-// ponytail: decode errors carry the zstd crate's reason, not klauspost/compress's, and
-// the decoded size is bounded by MAX_REQUEST_BYTES (Go reads it unbounded).
+/// over `limit` (`server.max-request-body-bytes`, else MAX_REQUEST_BYTES, where Go reads
+/// it unbounded) answers 413 instead.
+// ponytail: decode errors carry the zstd crate's reason, not klauspost/compress's.
 pub(crate) fn read_body(headers: &HeaderMap, raw: Bytes, limit: Option<u64>) -> Result<Bytes, Box<Response>> {
     decode_body(headers, raw, limit).map_err(|(status, reason)| {
         Box::new(respond::error_detail(
@@ -95,20 +95,17 @@ pub(crate) fn decode_body(headers: &HeaderMap, raw: Bytes, limit: Option<u64>) -
     }
 }
 
-/// `Err(None)` when the decoded body passes `limit`.
+/// `Err(None)` when the decoded body passes `limit`, or the default cap without one.
 fn decode_zstd(raw: &[u8], limit: Option<u64>) -> Result<Bytes, Option<String>> {
     use std::io::Read;
     let fail = |e: std::io::Error| Some(format!("failed to decode zstd request body: {e}"));
     let decoder = zstd::stream::read::Decoder::new(raw)
         .map_err(|e| Some(format!("failed to create zstd request decoder: {e}")))?;
-    let cap = limit.unwrap_or(u64::MAX).min(crate::MAX_REQUEST_BYTES as u64);
+    let cap = limit.unwrap_or(crate::MAX_REQUEST_BYTES as u64);
     let mut out = Vec::new();
     decoder.take(cap + 1).read_to_end(&mut out).map_err(fail)?;
-    if limit.is_some_and(|limit| out.len() as u64 > limit) {
+    if out.len() as u64 > cap {
         return Err(None);
-    }
-    if out.len() > crate::MAX_REQUEST_BYTES {
-        return Err(fail(std::io::Error::other("decoded body too large")));
     }
     Ok(Bytes::from(out))
 }

@@ -2,14 +2,15 @@
 //! (dd7b4334). Off by default. When set, a declared `Content-Length` over the limit is
 //! refused before anything is read, and every other body ends in [`TooLarge`] as soon
 //! as it passes the limit, so whoever reads it (request capture, client auth plugins,
-//! handlers) answers Go's 413 for its route.
+//! handlers) answers Go's 413 for its route. While it is off, the client routes stop at
+//! [`crate::MAX_REQUEST_BYTES`] ([`client_routes`]).
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, ready};
 
 use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::rejection::BytesRejection;
-use axum::extract::{FromRequest, FromRequestParts, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Request, State};
 use axum::http::request::Parts;
 use axum::middleware::Next;
 use axum::response::Response;
@@ -86,6 +87,17 @@ async fn limit(State(rt): State<Arc<Runtime>>, mut request: Request, next: Next)
         })
     }))
     .await
+}
+
+/// The client routes' own cap: a configured limit replaces the default one, below or
+/// above it ([`Capped`] already enforces it).
+pub(crate) async fn client_routes(limit: Limit, mut request: Request, next: Next) -> Response {
+    match limit.0 {
+        Some(_) => DefaultBodyLimit::disable(),
+        None => DefaultBodyLimit::max(crate::MAX_REQUEST_BYTES),
+    }
+    .apply(&mut request);
+    next.run(request).await
 }
 
 /// Go `http.MaxBytesReader`: passes frames through until more than `left` bytes have
