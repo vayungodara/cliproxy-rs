@@ -651,6 +651,17 @@ pub async fn send_routed(
     upstream(raw)
 }
 
+/// [`send_routed`] without following redirects: a 3xx is the answer, so the body never
+/// goes to a host the caller did not name.
+pub async fn send_routed_once(
+    route: &(dyn Fn(&url::Url) -> Result<Route, ExecError> + Sync),
+    url: &str,
+    headers: GoHeaders,
+    body: Bytes,
+) -> Result<Upstream, ExecError> {
+    upstream(exchange(route, wreq::Method::POST, url, headers, Some(body), None, false, None).await)
+}
+
 /// [`send_routed`] for any method. `None` is Go's nil body: no body and no
 /// Content-Length (management `api-call`).
 pub async fn send_request(

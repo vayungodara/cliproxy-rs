@@ -26,6 +26,9 @@ use crate::proxy::{self, GoHeaders, Route, Upstream, canonical_header};
 
 /// `upstreamCallURL`.
 pub const CALL_URL: &str = "https://chatgpt.com/backend-api/codex/realtime/calls?intent=quicksilver&architecture=avas";
+/// Codex's one-shot dictation endpoint (openai/codex `backend-client`
+/// `Client::transcribe_audio`).
+pub const TRANSCRIBE_URL: &str = "https://chatgpt.com/backend-api/transcribe";
 /// `defaultSidebandAPIBaseURL`: sideband, standard Realtime WebSocket and hangup.
 pub const API_BASE: &str = "wss://api.openai.com/v1";
 /// `defaultLiveModel`.
@@ -57,10 +60,12 @@ pub const PROTOCOL_HEADERS: [&str; 9] = [
     "X-Oai-Attestation",
 ];
 
-/// Where live requests go. Tests point both at local mocks.
+/// Where live requests go. Tests point them at local mocks.
 #[derive(Debug, Clone)]
 pub struct Endpoints {
     pub call_url: String,
+    /// One-shot dictation ([`CodexExecutor::transcribe`]).
+    pub transcribe_url: String,
     /// WebSocket base (`ws`/`wss`); hangup uses its HTTP form.
     pub api_base: String,
 }
@@ -69,6 +74,7 @@ impl Default for Endpoints {
     fn default() -> Self {
         Self {
             call_url: CALL_URL.into(),
+            transcribe_url: TRANSCRIBE_URL.into(),
             api_base: API_BASE.into(),
         }
     }
@@ -1008,10 +1014,14 @@ pub fn call_response_headers(headers: &HeaderMap) -> Vec<(String, String)> {
 impl CodexExecutor {
     /// Test hook: where live calls, sidebands and hangups go.
     pub fn with_live_endpoints(mut self, call_url: impl Into<String>, api_base: impl Into<String>) -> Self {
-        self.live = Endpoints {
-            call_url: call_url.into(),
-            api_base: api_base.into(),
-        };
+        self.live.call_url = call_url.into();
+        self.live.api_base = api_base.into();
+        self
+    }
+
+    /// Test hook: where dictation uploads go.
+    pub fn with_transcribe_url(mut self, url: impl Into<String>) -> Self {
+        self.live.transcribe_url = url.into();
         self
     }
 
@@ -1064,15 +1074,7 @@ impl CodexExecutor {
         for (name, value) in headers {
             go.add_raw(&name, value);
         }
-        let route = |next: &url::Url| {
-            Ok(Route {
-                client: self
-                    .transport
-                    .for_url(next.as_str(), &view.proxy, view.chatgpt_keep_alive, view.handshake),
-                order: None,
-            })
-        };
-        let sent = proxy::send_routed(&route, url, go, body, None, None).await;
+        let sent = proxy::send_routed(&self.live_route(&view), url, go, body, None, None).await;
         if let Err(e) = &sent {
             // `RecordAPIResponseError` on a transport failure.
             target
@@ -1080,6 +1082,36 @@ impl CodexExecutor {
                 .record(CaptureEvent::ResponseError(&String::from_utf8_lossy(&e.body)));
         }
         sent
+    }
+
+    /// The client for each hop of a live request.
+    fn live_route<'a>(&'a self, view: &'a View<'_>) -> impl Fn(&url::Url) -> Result<Route, ExecError> + Sync + 'a {
+        move |next: &url::Url| {
+            Ok(Route {
+                client: self
+                    .transport
+                    .for_url(next.as_str(), &view.proxy, view.chatgpt_keep_alive, view.handshake),
+                order: None,
+            })
+        }
+    }
+
+    /// One dictation upload (not in Go): `body` as sent, on `target`'s credential. It
+    /// never reaches `target.capture`, because it is a recording of someone's voice, and
+    /// redirects are not followed, as in Codex's own client.
+    pub async fn transcribe(
+        &self,
+        target: &LiveTarget<'_>,
+        headers: Vec<(String, String)>,
+        body: Bytes,
+    ) -> Result<Upstream, ExecError> {
+        crate::codex_siwc::require_token(target.credential)?;
+        let view = target.view();
+        let mut go = GoHeaders::new();
+        for (name, value) in Self::live_credential_headers(&view, target.client, headers) {
+            go.add_raw(&name, value);
+        }
+        proxy::send_routed_once(&self.live_route(&view), &self.live.transcribe_url, go, body).await
     }
 
     /// Dials a live WebSocket with Go's standard dialer rules (credential or global

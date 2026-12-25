@@ -283,6 +283,28 @@ async fn eventually(what: &str, mut check: impl FnMut() -> bool) {
     }
 }
 
+/// Home picks by model and refuses an empty one; dictation names no model, so it answers
+/// without asking Home.
+#[tokio::test]
+async fn dictation_is_refused_without_a_home_pick() {
+    let home = FakeHome::with(vec![live_credential()]);
+    let (proxy, _, seen) = start(home.clone(), None, HOUR, None).await;
+    let response = wreq::Client::new()
+        .post(format!("{proxy}/transcribe"))
+        .header("content-type", format!("multipart/form-data; boundary={BOUNDARY}"))
+        .body(format!("--{BOUNDARY}--\r\n"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 501);
+    assert_eq!(
+        response.text().await.unwrap(),
+        r#"{"error":"Codex dictation is not supported in Home mode"}"#
+    );
+    assert!(home.requests().is_empty());
+    assert!(seen.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn live_model_goes_to_home_and_the_call_holds_its_credential() {
     let home = FakeHome::with(vec![live_credential()]);
