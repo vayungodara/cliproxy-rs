@@ -143,6 +143,21 @@ pub fn is_claude_thread_not_found(status: u16, text: &str) -> bool {
     }
 }
 
+/// `clienterror.IsCreditBalanceTooLow` (v8.0.50, d00267c3): Anthropic's exhausted API
+/// credit balance, a 400 `invalid_request_error` that is really a payment failure.
+pub fn is_credit_balance_too_low(status: u16, text: &str) -> bool {
+    status == 400
+        && json_body(text).is_some_and(|body| {
+            let paths = [
+                "error.message",
+                "message",
+                "response.error.message",
+                "body.error.message",
+            ];
+            any_path(&body, &paths, |m| m.starts_with("your credit balance is too low"))
+        })
+}
+
 /// `clienterror.IsRequestFault`.
 pub fn is_request_fault(status: u16, text: &str) -> bool {
     if status == 402 || status == 429 {
@@ -157,6 +172,9 @@ pub fn is_request_fault(status: u16, text: &str) -> bool {
     }
     if is_claude_thread_not_found(status, text) {
         return true;
+    }
+    if is_credit_balance_too_low(status, text) {
+        return false;
     }
     if let Some(body) = &body {
         if any_path(body, &CODE_PATHS, |c| {
@@ -229,6 +247,11 @@ pub fn is_request_invalid(e: &ExecError) -> bool {
     if is_cloudflare(status, &text) || is_invalid_grant(status, &text) || is_model_support(status, &text) {
         return false;
     }
+    // A Fast request's own answer stays request-scoped, as Go's
+    // `claudeFastDirectResponseError` is whatever its body says.
+    if is_credit_balance_too_low(status, &text) {
+        return e.direct;
+    }
     is_request_fault(status, &text)
 }
 
@@ -236,7 +259,11 @@ pub fn is_request_invalid(e: &ExecError) -> bool {
 pub fn is_compact_fault(e: &ExecError) -> bool {
     let status = go_status(e);
     let text = error_text(e);
-    if credential_scoped(e) || is_cloudflare(status, &text) || is_invalid_grant(status, &text) {
+    if credential_scoped(e)
+        || is_cloudflare(status, &text)
+        || is_invalid_grant(status, &text)
+        || is_credit_balance_too_low(status, &text)
+    {
         return false;
     }
     is_request_fault(status, &text) || matches!(status, 400 | 404 | 405 | 409 | 413 | 422 | 501)
@@ -249,6 +276,7 @@ pub fn is_compact_neutral(e: &ExecError) -> bool {
     !(credential_scoped(e)
         || is_cloudflare(status, &text)
         || is_invalid_grant(status, &text)
+        || is_credit_balance_too_low(status, &text)
         || matches!(status, 401 | 402 | 403 | 429))
 }
 
@@ -624,6 +652,40 @@ mod tests {
         let transport = ExecError::local(502, FailureScope::Transport, "reset");
         assert!(!is_request_invalid(&transport) && is_retry_round(&transport));
         assert_eq!(response_status(&transport), 500);
+    }
+
+    /// Go d00267c3 (v8.0.50): Anthropic answers an exhausted API balance with a 400
+    /// `invalid_request_error`, which is a payment failure, not a request fault.
+    #[test]
+    fn exhausted_credit_balance_is_not_a_request_fault() {
+        const MESSAGE: &str = "Your credit balance is too low to access the Anthropic API.";
+        let envelope =
+            |message: &str| serde_json::json!({"error":{"type":"invalid_request_error","message":message}}).to_string();
+        for body in [
+            envelope(MESSAGE),
+            envelope("  YOUR CREDIT BALANCE IS TOO LOW"),
+            serde_json::json!({"type":"invalid_request_error","message":MESSAGE}).to_string(),
+            serde_json::json!({"response":{"error":{"code":"invalid_request_error","message":MESSAGE}}}).to_string(),
+            serde_json::json!({"body":{"error":{"type":"invalid_request_error","message":MESSAGE}}}).to_string(),
+        ] {
+            let e = upstream(400, &body);
+            assert!(!is_request_fault(400, &body), "{body}");
+            assert!(!is_request_invalid(&e) && !skips_cooldown(&e), "{body}");
+            assert!(!is_compact_fault(&e) && !is_compact_neutral(&e), "{body}");
+        }
+        // Only a 400 with a JSON message that starts this way.
+        for (status, body) in [
+            (400, envelope("messages: at least one message is required")),
+            (400, envelope("tool result: Your credit balance is too low")),
+            (400, MESSAGE.to_owned()),
+            (422, envelope(MESSAGE)),
+        ] {
+            assert!(is_request_invalid(&upstream(status, &body)), "{status} {body}");
+        }
+        // A Fast request's error is request-scoped in Go whatever its body says.
+        let mut fast = upstream(400, &envelope(MESSAGE));
+        fast.direct = true;
+        assert!(is_request_invalid(&fast) && skips_cooldown(&fast));
     }
 
     #[test]

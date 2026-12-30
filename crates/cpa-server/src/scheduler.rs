@@ -1486,7 +1486,9 @@ impl Scheduler {
                 level = next;
                 d.max(Duration::from_secs(10))
             })
-        } else if crate::classify::is_invalid_grant(status, &text) {
+        } else if crate::classify::is_invalid_grant(status, &text)
+            || crate::classify::is_credit_balance_too_low(status, &text)
+        {
             (!disabled).then_some(Duration::from_secs(1800))
         } else {
             match status {
@@ -1965,6 +1967,8 @@ pub struct CooldownState {
     pub remaining: Duration,
     /// Until the upstream's stated reset, when the bound cut it (cliproxy-rs only).
     pub recover_in: Option<Duration>,
+    /// The failure was an exhausted Anthropic credit balance, a 400 reported like a 402.
+    pub credit_balance: bool,
     pub level: u32,
     pub status: u16,
     pub quota: bool,
@@ -1981,6 +1985,7 @@ impl Scheduler {
                 model: model.clone(),
                 remaining: s.deadline.saturating_duration_since(now),
                 recover_in: recover_after(s, now),
+                credit_balance: crate::classify::is_credit_balance_too_low(s.status, &s.error),
                 level: s.level,
                 status: s.status,
                 quota: s.quota,
