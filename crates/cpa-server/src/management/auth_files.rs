@@ -387,6 +387,7 @@ fn cooldown_view(cd: &crate::scheduler::CooldownState) -> Value {
         "quota"
     } else {
         match cd.status {
+            400 if cd.credit_balance => "payment_required",
             401 => "unauthorized",
             402 | 403 => "payment_required",
             404 => "not_found",

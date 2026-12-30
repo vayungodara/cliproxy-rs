@@ -26,7 +26,16 @@ enum Mode {
     Transport,
     BeforeCommit,
     AfterCommit,
+    /// The first account's balance is exhausted.
+    CreditBalance,
+    /// Every account's balance is exhausted.
+    NoCredit,
+    /// The first account answers an ordinary `invalid_request_error`.
+    OtherFault,
 }
+
+const CREDIT_BALANCE: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing."}}"#;
+const OTHER_400: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages: at least one message is required"}}"#;
 
 struct Mock {
     mode: Mode,
@@ -38,7 +47,31 @@ struct Mock {
 async fn upstream(State(mock): State<Arc<Mock>>, req: Request) -> Response {
     let token = req.headers()["authorization"].to_str().unwrap().to_owned();
     mock.seen.lock().unwrap().push(token.clone());
+    let streaming = req.headers().get("accept").is_some_and(|v| v == "text/event-stream");
     match mock.mode {
+        Mode::CreditBalance if token == "Bearer fake-a" => (
+            StatusCode::BAD_REQUEST,
+            [("content-type", "application/json")],
+            CREDIT_BALANCE,
+        )
+            .into_response(),
+        Mode::OtherFault if token == "Bearer fake-a" => (
+            StatusCode::BAD_REQUEST,
+            [("content-type", "application/json")],
+            OTHER_400,
+        )
+            .into_response(),
+        Mode::NoCredit => (
+            StatusCode::BAD_REQUEST,
+            [("content-type", "application/json")],
+            CREDIT_BALANCE,
+        )
+            .into_response(),
+        Mode::CreditBalance if streaming => (
+            [("content-type", "text/event-stream")],
+            "data: recovered\n\ndata: {\"type\":\"message_stop\"}\n\n",
+        )
+            .into_response(),
         Mode::Quota if token == "Bearer fake-b" => {
             (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "100")], "second quota").into_response()
         }
@@ -131,8 +164,12 @@ impl Fixture {
             .map(|(i, extra)| {
                 let id = char::from(b'a' + i as u8);
                 let mut metadata = extra.as_object().unwrap().clone();
-                metadata.insert("type".into(), "claude".into());
+                metadata.entry("type").or_insert_with(|| "claude".into());
                 metadata.insert("access_token".into(), format!("fake-{id}").into());
+                // Kimi sends count_tokens upstream through the Claude executor.
+                if metadata["type"] == "kimi" {
+                    metadata.insert("base_url".into(), upstream_url.clone().into());
+                }
                 // The Claude executor below is built on the mock.
                 cpa_server::testing::local(
                     Credential::from_file(Path::new("/mock"), &Path::new("/mock").join(id.to_string()), metadata)
@@ -508,4 +545,124 @@ async fn stopped_bootstrap_failure_skips_bootstrap_retries() {
         proxy.abort();
     }
     upstream.abort();
+}
+
+/// Seconds left on each of `id`'s cooldowns, rounded to the nearest second.
+fn cooldown_seconds(fixture: &Fixture, id: &str) -> Vec<u64> {
+    let cooldowns = fixture.rt.store().cooldowns(id);
+    cooldowns
+        .iter()
+        .map(|c| c.remaining.as_secs_f64().round() as u64)
+        .collect()
+}
+
+#[tokio::test]
+async fn credit_balance_400_cools_the_credential_and_fails_over() {
+    let two = [serde_json::json!({}), serde_json::json!({})];
+    for stream in [false, true] {
+        let fixture = Fixture::new(Mode::CreditBalance, &two, Policy::default()).await;
+        let response = fixture.request(stream).await;
+        assert_eq!(response.status().as_u16(), 200, "stream {stream}");
+        assert!(!response.text().await.unwrap().contains("credit balance"));
+        assert_eq!(fixture.seen(), ["Bearer fake-a", "Bearer fake-b"], "stream {stream}");
+        // Go's payment_required wait.
+        assert_eq!(cooldown_seconds(&fixture, "a"), [1800], "stream {stream}");
+        // The cooled account is not asked again.
+        assert_eq!(fixture.request(stream).await.status().as_u16(), 200);
+        assert_eq!(fixture.seen()[2..], ["Bearer fake-b"], "stream {stream}");
+    }
+}
+
+#[tokio::test]
+async fn credit_balance_with_no_credential_left_returns_the_upstream_error() {
+    for stream in [false, true] {
+        let two = [serde_json::json!({}), serde_json::json!({})];
+        let fixture = Fixture::new(Mode::NoCredit, &two, Policy::default()).await;
+        let response = fixture.request(stream).await;
+        assert_eq!(response.status().as_u16(), 400, "stream {stream}");
+        assert!(
+            response
+                .text()
+                .await
+                .unwrap()
+                .contains("Your credit balance is too low")
+        );
+        assert_eq!(fixture.seen(), ["Bearer fake-a", "Bearer fake-b"], "stream {stream}");
+        // Both are cooling, as after a 402: nothing is sent upstream.
+        let response = fixture.request(stream).await;
+        assert_eq!(response.status().as_u16(), 503, "stream {stream}");
+        assert!(response.text().await.unwrap().contains("auth_unavailable"));
+        assert_eq!(fixture.seen().len(), 2, "stream {stream}");
+    }
+}
+
+#[tokio::test]
+async fn credit_balance_fails_over_with_cooling_disabled() {
+    let off = serde_json::json!({"disable_cooling":true});
+    let policy = Policy {
+        session_affinity: true,
+        ..Policy::default()
+    };
+    let fixture = Fixture::new(Mode::CreditBalance, &[off, serde_json::json!({})], policy).await;
+    let request = || {
+        wreq::Client::new()
+            .post(format!("{}/v1/messages", fixture.url))
+            .header("x-session-id", "one-conversation")
+            .body(r#"{"model":"claude-sonnet-5"}"#)
+            .send()
+    };
+    assert_eq!(request().await.unwrap().status().as_u16(), 200);
+    assert_eq!(fixture.seen(), ["Bearer fake-a", "Bearer fake-b"]);
+    assert!(cooldown_seconds(&fixture, "a").is_empty());
+    // The session is rebound, so the exhausted account is not asked again.
+    assert_eq!(request().await.unwrap().status().as_u16(), 200);
+    assert_eq!(fixture.seen()[2..], ["Bearer fake-b"]);
+}
+
+/// An explicit `request-scoped-errors` rule decides before the built-in rule.
+#[tokio::test]
+async fn credit_balance_follows_request_scoped_error_rules() {
+    for (action, expected_status, expected_attempts, cooled) in [
+        ("stop", 400, 1, false),
+        ("continue", 200, 2, false),
+        ("stop-and-cooldown", 400, 1, true),
+        ("continue-and-cooldown", 200, 2, true),
+    ] {
+        let rule = serde_json::json!({"disable_cooling":true,
+            "request_scoped_errors":[{"status":400,"match":["credit balance"],"action":action}]});
+        let fixture = Fixture::new(Mode::CreditBalance, &[rule, serde_json::json!({})], Policy::default()).await;
+        let status = fixture.request(false).await.status().as_u16();
+        assert_eq!(status, expected_status, "{action}");
+        assert_eq!(fixture.seen().len(), expected_attempts, "{action}");
+        let expected: &[u64] = if cooled { &[1800] } else { &[] };
+        assert_eq!(cooldown_seconds(&fixture, "a"), expected, "{action}");
+    }
+}
+
+#[tokio::test]
+async fn another_invalid_request_error_still_does_not_fail_over() {
+    let two = [serde_json::json!({}), serde_json::json!({})];
+    let fixture = Fixture::new(Mode::OtherFault, &two, Policy::default()).await;
+    let response = fixture.request(false).await;
+    assert_eq!(response.status().as_u16(), 400);
+    assert!(response.text().await.unwrap().contains("at least one message"));
+    assert_eq!(fixture.seen(), ["Bearer fake-a"]);
+    assert!(cooldown_seconds(&fixture, "a").is_empty());
+}
+
+#[tokio::test]
+async fn credit_balance_count_tokens_fails_over() {
+    let kimi = serde_json::json!({"type":"kimi"});
+    let fixture = Fixture::new(Mode::CreditBalance, &[kimi.clone(), kimi], Policy::default()).await;
+    let response = wreq::Client::new()
+        .post(format!("{}/v1/messages/count_tokens", fixture.url))
+        .body(r#"{"model":"kimi-k2.5","messages":[{"role":"user","content":"hi"}]}"#)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let text = response.text().await.unwrap();
+    assert_eq!(status, 200, "{text}");
+    assert_eq!(fixture.seen(), ["Bearer fake-a", "Bearer fake-b"]);
+    assert_eq!(cooldown_seconds(&fixture, "a"), [1800]);
 }

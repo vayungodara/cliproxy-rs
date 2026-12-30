@@ -2564,6 +2564,55 @@ async fn runtime_credential_disable_clears_its_cooldowns() {
     server.abort();
 }
 
+/// Go d00267c3: the cooldown of an exhausted credit balance is reported as
+/// `payment_required`, like a 402.
+#[tokio::test]
+async fn exhausted_credit_balance_cooldown_reports_payment_required() {
+    use cpa_core::credential::Credential;
+    use cpa_core::exec::{ExecError, FailureScope};
+    use cpa_server::runtime::{Outcome, Selection};
+    let f = Fixture::new("credit-balance-cooldown");
+    let id = "aistudio-0123456789abcdef";
+    assert!(f.rt.store().add_runtime(Credential::relay_session(id)));
+    let selection = Selection {
+        provider: "aistudio".into(),
+        model: "gemini-2.5-pro".into(),
+        ..Selection::default()
+    };
+    let mut error = ExecError::local(
+        400,
+        FailureScope::Request,
+        r#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}"#,
+    );
+    error
+        .headers
+        .insert("content-type", "application/json".parse().unwrap());
+    f.rt.store()
+        .select(selection)
+        .unwrap()
+        .complete(Outcome::Failure(error));
+    let (base, server) = f.server().await;
+    let listed: Value = wreq::Client::new()
+        .get(format!("{base}/v8/management/credentials"))
+        .bearer_auth("fake-management-only")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    server.abort();
+    let file = listed["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| file["id"] == id)
+        .unwrap();
+    let cooldown = &file["cooldowns"][0];
+    assert_eq!(cooldown["reason"], "payment_required", "{file}");
+    assert_eq!(cooldown["http_status"], 400, "{file}");
+}
+
 /// Deleting an AI Studio relay credential (no file) answers 404 and never removes a
 /// file in `auth-dir` that shares its ID.
 #[tokio::test]
